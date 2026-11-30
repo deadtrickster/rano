@@ -970,13 +970,15 @@ impl Panel {
     }
 
     /// The queued words held through the attach, once the lane is known: sent queued where the
-    /// daemon has the lane, refused plainly where it does not — the words back in the composer,
-    /// the row that showed them gone, since nothing was sent.
+    /// daemon has the lane; refused plainly where it does not — the whole act back, since
+    /// nothing was sent. The words return to the composer (the last one, which is all a
+    /// one-line composer holds), their rows stay with a note saying they were not sent, and
+    /// the chips and the mark outcomes that send spent return to where they were.
     fn flush_queued(&mut self) {
         if self.queue_lane.is_none() {
             return;
         }
-        let mut refused = Vec::new();
+        let mut refused: Vec<(String, Option<EditorContext>)> = Vec::new();
         self.waiting.retain(|pending| {
             if !pending.queued {
                 return true;
@@ -988,7 +990,7 @@ impl Panel {
                 });
                 return false;
             }
-            refused.push(pending.text.clone());
+            refused.push((pending.text.clone(), pending.context.clone()));
             false
         });
         if refused.is_empty() {
@@ -997,7 +999,7 @@ impl Panel {
         // Every word stays visible with its verdict: the row it was typed into stands, with a
         // note under it saying it was not sent — so the conversation reads as what happened.
         // The composer is one line, so only the last returns to it for retyping.
-        for text in &refused {
+        for (text, _) in &refused {
             let note = Row::Note("not sent: this daemon has no queue lane".to_string());
             match self
                 .rows
@@ -1011,14 +1013,44 @@ impl Panel {
             }
         }
         if self.input.is_empty() {
-            self.input.clone_from(refused.last().unwrap());
+            self.input
+                .clone_from(refused.last().map(|(t, _)| t).unwrap());
             self.cursor = self.input.chars().count();
         }
+        // The rest of the act comes back too. A chip is a place the operator attached with
+        // `M-s` and a mark outcome is a decision they took; both were spent on a send the
+        // daemon never took, so keeping them gone would charge the panel's gap to the operator.
+        // Restored in the order they were spent, and not deduplicated: what was spent is what
+        // there was.
+        let mut spent = (false, false);
+        for (_, context) in &refused {
+            let Some(context) = context else { continue };
+            for reference in &context.refs {
+                if let Some(chip) = Chip::from_reference(reference) {
+                    self.chips.push(chip);
+                }
+            }
+            self.outcomes.extend(context.outcomes.iter().cloned());
+            spent.0 |= !context.refs.is_empty();
+            spent.1 |= !context.outcomes.is_empty();
+        }
+        // The line names what came back: a chip that silently reappears on the composer is a
+        // fact the operator did not see. Every refused prompt's places return, so the plural is
+        // the honest word when more than one prompt was refused.
+        let its = if refused.len() == 1 { "its" } else { "their" };
+        let back = match spent {
+            (false, false) => String::new(),
+            (true, false) => format!(" — {its} chips too"),
+            (false, true) => format!(" — {its} outcomes too"),
+            (true, true) => format!(" — {its} chips and outcomes too"),
+        };
         self.said = if refused.len() == 1 {
-            "this daemon has no queue lane: every prompt steers — the words are back in the composer".to_string()
+            format!(
+                "this daemon has no queue lane: every prompt steers — the words are back in the composer{back}"
+            )
         } else {
             format!(
-                "this daemon has no queue lane: every prompt steers — {} prompts not sent, the last is back in the composer",
+                "this daemon has no queue lane: every prompt steers — {} prompts not sent, the last is back in the composer{back}",
                 refused.len()
             )
         };
@@ -2493,6 +2525,75 @@ mod tests {
             "the word and its verdict, in that order: {:?}",
             panel.rows
         );
+    }
+
+    /// The whole act comes back, not only the words. A queued prompt that carried a place (the
+    /// operator attached it with `M-s`) and a mark's verdict spent both on a send the daemon
+    /// never took, so both return: the chip row and the outcomes queue are where they were, and
+    /// the next prompt carries them again.
+    #[test]
+    fn a_refused_queued_prompt_gives_back_its_chip_and_its_outcome() {
+        let mut panel = opened();
+        assert!(panel.attach_place(&place(), "markdown"));
+        panel
+            .labels
+            .insert("m-1".to_string(), "notes.txt:3-4".to_string());
+        panel.remember_outcomes(&[("m-1".to_string(), Outcome::Rejected)]);
+        panel.input = "after you finish".to_string();
+        panel.send_queued();
+        assert!(
+            panel.chips.is_empty() && panel.outcomes.is_empty(),
+            "the send spent them: {:?} {:?}",
+            panel.chips,
+            panel.outcomes
+        );
+        // A protocol-70 daemon: no lane, so the held prompt is refused.
+        panel.apply(&hello("s-1", "the one"));
+        let _ = panel.take_acts();
+        assert_eq!(panel.input, "after you finish", "the words came back");
+        assert_eq!(
+            panel.chips,
+            vec![Chip::of(&place(), "markdown").expect("a named place")],
+            "the place is back on the composer, exactly as attached"
+        );
+        assert_eq!(
+            panel.outcomes,
+            vec![MarkOutcome {
+                label: "notes.txt:3-4".to_string(),
+                outcome: "rejected".to_string(),
+            }],
+            "the verdict is back to ride the next prompt"
+        );
+        assert!(
+            panel.said.contains("chips") && panel.said.contains("outcomes"),
+            "the line says what came back: {}",
+            panel.said
+        );
+        // And the next prompt carries the whole act: nothing was lost to the refusal.
+        panel.send();
+        let acts = panel.take_acts();
+        let [Act::Prompt { context, .. }] = acts.as_slice() else {
+            panic!("one steer: {acts:?}");
+        };
+        let context = context.as_ref().expect("the act is whole again");
+        assert_eq!(context.refs.len(), 1, "the chip rides again");
+        assert_eq!(context.outcomes.len(), 1, "the verdict rides again");
+    }
+
+    /// The refusal rebuilds the chip from the reference the send wrote, so that round trip is
+    /// the thing that must be exact: path, cursor, selection and its text, the unsaved flag,
+    /// the language. A browser page is not a place this panel attached.
+    #[test]
+    fn a_refused_chip_is_the_chip_that_went() {
+        let chip = Chip::of(&place(), "markdown").expect("a named place");
+        let back = Chip::from_reference(&chip.reference()).expect("the reference names a place");
+        assert_eq!(back, chip, "the round trip is exact");
+        let page = crate::letibot::ContextRef {
+            file: "https://example.com".to_string(),
+            title: "Example".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(Chip::from_reference(&page), None, "a page is not a chip");
     }
 
     /// A late end for an OLDER turn settles nothing: with a newer turn running, the old turn's

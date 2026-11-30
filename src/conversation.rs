@@ -145,6 +145,30 @@ impl Chip {
             title: String::new(),
         }
     }
+
+    /// The chip a sent reference came from, so a send that never left can give the place back.
+    /// Every field `reference` wrote from a chip is here, so the round trip is exact; a page
+    /// (which carries a browser `title`) and an empty file are not places this panel attached.
+    pub fn from_reference(r: &ContextRef) -> Option<Chip> {
+        if r.file.is_empty() || !r.title.is_empty() {
+            return None;
+        }
+        let point = |p: &ContextPos| Point {
+            line: p.line as usize,
+            column: p.column as usize,
+        };
+        Some(Chip {
+            file: PathBuf::from(&r.file),
+            cursor: r.cursor.as_ref().map(point)?,
+            selection: r.range.as_ref().map(|s| Selection {
+                start: point(&s.start),
+                end: point(&s.end),
+                text: r.text.clone(),
+            }),
+            unsaved: r.unsaved,
+            lang: r.lang.clone(),
+        })
+    }
 }
 
 /// Marks one source set on one file, handed to the host to land on a buffer: the editor holds the

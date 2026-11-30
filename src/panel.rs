@@ -33,6 +33,10 @@ use crate::style::Role;
 /// What a place is called on the wire and in the composer: who captured it.
 const ORIGIN: &str = "rano";
 
+/// The refusal for a place whose name cannot cross the wire. `alt-s` and a quick ask say it, so
+/// the two are the same words by construction rather than by two literals agreeing.
+const NOT_SENDABLE: &str = "that file name is not valid UTF-8, so it cannot be sent";
+
 /// A prompt asked for before there was anything to ask: held until the `Hello` lands.
 #[derive(Debug)]
 struct Pending {
@@ -872,7 +876,7 @@ impl Panel {
     pub fn attach_place(&mut self, send: &SendEvent, lang: &str) -> bool {
         let Some(chip) = Chip::of(send, lang) else {
             self.said = if send.path.is_some() {
-                "that file name is not valid UTF-8, so it cannot be sent".to_string()
+                NOT_SENDABLE.to_string()
             } else {
                 "an unnamed buffer has no place to attach".to_string()
             };
@@ -889,6 +893,15 @@ impl Panel {
     /// which has no prompt — the place as a chip and the composer waiting for the words.
     pub fn ask(&mut self, ask: &AskEvent, lang: &str) -> bool {
         let chip = Chip::of(&ask.send, lang);
+        if chip.is_none() && ask.send.path.is_some() {
+            // The place exists but its name cannot cross the wire. An ask about nothing is
+            // not what was asked for, and a place dropped in silence is the mirror of a chip
+            // that silently reappears — so the ask says what the attach says, and nothing goes
+            // out.
+            self.said = NOT_SENDABLE.to_string();
+            self.touch();
+            return false;
+        }
         if ask.prompt.is_empty() {
             if let Some(chip) = chip {
                 self.chips.push(chip);
@@ -2605,7 +2618,9 @@ mod tests {
 
     /// A ref the panel cannot turn back into a chip is not a chip that came back: a refused
     /// prompt that carried only a browser page returns its words and nothing else, and the
-    /// line must not say otherwise.
+    /// line must not say otherwise. No production path builds a titled ref into a `Pending`
+    /// today — the fixture is hand-made — and it is the COUNT that is being pinned, not the
+    /// page: delete the count and this fails, whatever the ref came from.
     #[test]
     fn a_refused_ref_is_not_counted_as_a_chip_that_came_back() {
         let mut panel = opened();
@@ -2658,6 +2673,33 @@ mod tests {
         assert!(
             panel.said.contains("UTF-8"),
             "the line says why, not the unnamed-buffer words: {}",
+            panel.said
+        );
+    }
+
+    /// The same fact, the same sentence: a quick ask about a place whose name cannot be sent
+    /// is refused plainly rather than sent without its place in silence — the ask is ABOUT
+    /// that place, so an ask carrying nothing is not what the operator pressed for.
+    #[test]
+    fn an_ask_about_an_unsendable_place_is_refused_with_the_reason() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut send = place();
+        send.path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/w/bad\xffname.txt",
+        )));
+        let ask = AskEvent {
+            send,
+            preset: "fact-check".to_string(),
+            answer: crate::ask::Answer::Notes,
+            prompt: "Check each claim.".to_string(),
+        };
+        let mut panel = opened();
+        panel.take_acts();
+        assert!(!panel.ask(&ask, "markdown"), "the ask is refused");
+        assert!(panel.take_acts().is_empty(), "nothing went out");
+        assert!(
+            panel.said.contains("UTF-8"),
+            "the same sentence the attach says: {}",
             panel.said
         );
     }

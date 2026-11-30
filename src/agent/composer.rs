@@ -116,8 +116,12 @@ impl BoxTop {
         if q > 0 {
             // A child parked on a cap is not progress: its own fact, in the yellow of work in progress -
             // the register jobs and monitors are always in, and the only yellow a running child brings.
+            // It says what is queued, since a bare count beside the prompt queue lane reads as prompts.
             sep(&mut right);
-            right.push(Span::role(format!("{q} queued"), Role::Pending));
+            right.push(Span::role(
+                format!("{q} subagent{} queued", if q == 1 { "" } else { "s" }),
+                Role::Pending,
+            ));
         }
         if let Some(jobs) = jobs_fact(self.jobs_running, self.jobs_to_a_file) {
             sep(&mut right);
@@ -362,16 +366,16 @@ mod tests {
             subagents_queued: 1,
             ..BoxTop::default()
         };
-        let l = split.line(36);
+        let l = split.line(45);
         assert_eq!(
             l.to_ansi_inside(colour),
             format!(
-                "╭{} \x1b[32m2 subagents running\x1b[0m{dim} · \x1b[33m1 queued\x1b[0m{dim} ─╮",
+                "╭{} \x1b[32m2 subagents running\x1b[0m{dim} · \x1b[33m1 subagent queued\x1b[0m{dim} ─╮",
                 "─"
             )
         );
         assert_eq!(role_of(&l, "running"), Some(Role::Success));
-        assert_eq!(role_of(&l, "queued"), Some(Role::Pending));
+        assert_eq!(role_of(&l, "subagent queued"), Some(Role::Pending));
         // Only parked ones: no running fact, and the parked count carries the legend on its own.
         let parked = BoxTop {
             subagents_queued: 2,
@@ -380,7 +384,10 @@ mod tests {
         .line(30);
         assert_eq!(
             parked.to_ansi_inside(colour),
-            format!("╭{} \x1b[33m2 queued\x1b[0m{dim} ─╮", "─".repeat(17))
+            format!(
+                "╭{} \x1b[33m2 subagents queued\x1b[0m{dim} ─╮",
+                "─".repeat(7)
+            )
         );
         assert!(!parked.plain().contains("running"), "{}", parked.plain());
         // Beside the other facts, in their order: one look per fact, the separators the edge's own.
@@ -391,11 +398,11 @@ mod tests {
             monitors_live: 1,
             ..BoxTop::default()
         };
-        let l = all.line(73);
+        let l = all.line(82);
         assert_eq!(
             l.to_ansi_inside(colour),
             format!(
-                "╭{} \x1b[32m2 subagents running\x1b[0m{dim} · \x1b[33m1 queued\x1b[0m{dim} · \
+                "╭{} \x1b[32m2 subagents running\x1b[0m{dim} · \x1b[33m1 subagent queued\x1b[0m{dim} · \
                  \x1b[33m1 job running\x1b[0m{dim} · \x1b[33m1 monitor watching\x1b[0m{dim} ─╮",
                 "─"
             )
@@ -409,8 +416,8 @@ mod tests {
         }
         // And to a terminal without colour, there is no look to see.
         assert_eq!(
-            split.line(36).to_ansi_inside(crate::style::Palette::None),
-            split.line(36).plain()
+            split.line(45).to_ansi_inside(crate::style::Palette::None),
+            split.line(45).plain()
         );
     }
 

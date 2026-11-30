@@ -234,21 +234,48 @@ fn poll_pid(path: &std::path::Path, screen: &str) -> u32 {
     }
 }
 
-/// Gone means the pid answers nothing, or is a zombie nobody has collected yet: the command's
-/// own parent died with it, so init reaps the child, not this test.
-fn wait_gone(pid: u32) {
+/// Whether this pid is dead. `ESRCH` is gone; `EPERM` is NOT — that pid is alive under
+/// somebody else's uid, and a test that reads "not 0" as gone would pass on a process it
+/// simply cannot signal. A zombie is dead: it runs nothing and holds nothing, and its own
+/// parent died with it, so whoever collects it is not this test's business.
+fn gone(pid: u32) -> bool {
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return proc_state(pid) == "Z";
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The state letter from `/proc/<pid>/stat`, or `?` once the entry is gone: a failure says what
+/// the process was doing, not only that it was still there.
+fn proc_state(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit(')')
+                .next()
+                .and_then(|rest| rest.trim().chars().next())
+                .map(|c| c.to_string())
+        })
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Nothing survives the hangup: both pids must be dead. Polled against a deadline rather than
+/// asserted once, because a process that has exited stays a zombie until someone collects it
+/// and `kill(pid, 0)` answers 0 for a zombie — the invariant is "dead", not "collected by the
+/// time we happened to look". The failure names both pids and both states.
+fn wait_both_gone(sh: u32, grandchild: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if unsafe { libc::kill(pid as i32, 0) } != 0 {
+        if gone(sh) && gone(grandchild) {
             return;
         }
-        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|s| s.rsplit(')').next().unwrap_or_default().starts_with(" Z"))
-            .unwrap_or(true);
-        if zombie {
-            return;
+        if Instant::now() >= deadline {
+            panic!(
+                "the command survived the hangup: sh {sh} is {}, grandchild {grandchild} is {}",
+                proc_state(sh),
+                proc_state(grandchild)
+            );
         }
-        assert!(Instant::now() < deadline, "pid {pid} is still alive");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -333,7 +360,6 @@ fn sighup_stops_a_running_command() {
         Some(128 + libc::SIGHUP),
         "the signal's own exit, as the other tests here expect: {out}"
     );
-    wait_gone(sh);
-    wait_gone(grandchild);
+    wait_both_gone(sh, grandchild);
     let _ = std::fs::remove_dir_all(&dir);
 }

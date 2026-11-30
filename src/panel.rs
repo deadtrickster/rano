@@ -2549,7 +2549,9 @@ mod tests {
     /// The whole act comes back, not only the words. A queued prompt that carried a place (the
     /// operator attached it with `M-s`) and a mark's verdict spent both on a send the daemon
     /// never took, so both return: the chip row and the outcomes queue are where they were, and
-    /// the next prompt carries them again.
+    /// the next prompt carries them again. The edit this fails on is dropping the pushed-chip
+    /// count from `spent`: the line then says "its outcomes too" and stays silent about the
+    /// chip that did come back.
     #[test]
     fn a_refused_queued_prompt_gives_back_its_chip_and_its_outcome() {
         let mut panel = opened();
@@ -2618,8 +2620,9 @@ mod tests {
     /// A ref the panel cannot turn back into a chip is not a chip that came back: a refused
     /// prompt that carried only a browser page returns its words and nothing else, and the
     /// line must not say otherwise. No production path builds a titled ref into a `Pending`
-    /// today — the fixture is hand-made. What this pins is the COUNT: take the count out and a
-    /// page-only context leaves the line claiming "its chips too" over an empty chip row.
+    /// today — the fixture is hand-made. The edit this fails on is counting the refs a send
+    /// carried instead of the chips it pushed: a page-only context then leaves the line
+    /// claiming "its chips too" over an empty chip row.
     #[test]
     fn a_refused_ref_is_not_counted_as_a_chip_that_came_back() {
         let mut panel = opened();

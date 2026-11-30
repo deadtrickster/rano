@@ -894,10 +894,9 @@ impl Panel {
     pub fn ask(&mut self, ask: &AskEvent, lang: &str) -> bool {
         let chip = Chip::of(&ask.send, lang);
         if chip.is_none() && ask.send.path.is_some() {
-            // The place exists but its name cannot cross the wire. An ask about nothing is
-            // not what was asked for, and a place dropped in silence is the mirror of a chip
-            // that silently reappears — so the ask says what the attach says, and nothing goes
-            // out.
+            // The place exists but its name cannot cross the wire, and the ask is ABOUT that
+            // place: sending it with nothing is the silent half of what the said line exists
+            // for. So the ask says what the attach says, and nothing goes out.
             self.said = NOT_SENDABLE.to_string();
             self.touch();
             return false;
@@ -2619,8 +2618,8 @@ mod tests {
     /// A ref the panel cannot turn back into a chip is not a chip that came back: a refused
     /// prompt that carried only a browser page returns its words and nothing else, and the
     /// line must not say otherwise. No production path builds a titled ref into a `Pending`
-    /// today — the fixture is hand-made — and it is the COUNT that is being pinned, not the
-    /// page: delete the count and this fails, whatever the ref came from.
+    /// today — the fixture is hand-made. What this pins is the COUNT: take the count out and a
+    /// page-only context leaves the line claiming "its chips too" over an empty chip row.
     #[test]
     fn a_refused_ref_is_not_counted_as_a_chip_that_came_back() {
         let mut panel = opened();
@@ -2697,6 +2696,7 @@ mod tests {
         panel.take_acts();
         assert!(!panel.ask(&ask, "markdown"), "the ask is refused");
         assert!(panel.take_acts().is_empty(), "nothing went out");
+        assert!(panel.waiting.is_empty(), "and nothing was held back");
         assert!(
             panel.said.contains("UTF-8"),
             "the same sentence the attach says: {}",

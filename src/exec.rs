@@ -2,6 +2,7 @@
 //! and stderr and a reader thread per pipe, so the loop only ever polls.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -59,6 +60,9 @@ pub fn spawn_job(cmd: &str, insert_row: usize) -> std::io::Result<ExecJob> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Its own process group, so stopping it later reaches everything it started: a
+        // plain kill stops `sh` and leaves its children running.
+        .process_group(0)
         .spawn()?;
     let out = child.stdout.take();
     let err = child.stderr.take();
@@ -111,6 +115,31 @@ impl ExecJob {
         let out = self.out.take_text();
         let err = self.err.take_text();
         Some((status.code(), out, err))
+    }
+}
+
+/// A job that goes away stops: dropping the `Child` alone would leave it running, or a
+/// zombie nobody waits for. This is the only way a job is stopped, so a job cannot be
+/// replaced or dropped past it.
+impl Drop for ExecJob {
+    fn drop(&mut self) {
+        // Already waited for: there is nothing here to stop or reap.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = self.child.id() as libc::pid_t;
+        // The negative pid is the process group `spawn_job` put the child in, so this
+        // kills the command and everything it started.
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+            let _ = self.child.kill();
+        }
+        // Reap it off-thread: a child stopped while blocked in IO can hold `wait` open,
+        // and the UI must not pay for that. The reader threads end on their own once the
+        // pipes close.
+        std::thread::spawn(move || {
+            let mut status = 0;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+        });
     }
 }
 

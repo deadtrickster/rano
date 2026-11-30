@@ -23,12 +23,29 @@ impl Editor {
         if cmd.trim().is_empty() {
             return;
         }
+        // A job already in the slot is not overwritten: that orphaned the first child, still
+        // writing into a pipe nobody read. One that has already finished is collected first,
+        // so what it printed lands as the edit it would have been.
+        if self.bs().exec_job.is_some() {
+            self.exec_poll();
+        }
+        let replaced = self.bs_mut().exec_job.take();
         match exec::spawn_job(cmd, self.bs().cursor.row + 1) {
             Ok(job) => {
+                match replaced {
+                    // Dropping it is what stops it: `ExecJob::drop` kills the group.
+                    Some(old) => {
+                        let stopped = old.cmd.clone();
+                        drop(old);
+                        self.flash(&format!("Running: {cmd} — stopped {stopped}"));
+                    }
+                    None => self.flash(&format!("Running: {}", cmd)),
+                }
                 self.bs_mut().exec_job = Some(job);
-                self.flash(&format!("Running: {}", cmd));
             }
             Err(e) => {
+                // Nothing took its place, so the old job keeps running and keeps its slot.
+                self.bs_mut().exec_job = replaced;
                 self.flash(&format!("Error: {}", e));
             }
         }
@@ -44,7 +61,8 @@ impl Editor {
             return false;
         };
         let job = self.bs_mut().exec_job.take().expect("job held above");
-        let cmd = job.cmd;
+        // A `Drop` type cannot give up its fields, so the command text is copied here.
+        let cmd = job.cmd.clone();
         if code == Some(0) {
             if !stdout.trim().is_empty() {
                 let mut lines: Vec<Vec<char>> =
@@ -72,6 +90,15 @@ impl Editor {
             self.flash(&msg);
         }
         true
+    }
+
+    /// Quitting with a command still running: dropping the job stops it — `ExecJob::drop`
+    /// kills its process group and reaps it off the UI thread. Its output was never going
+    /// to be inserted, the buffer is going away, so it is killed rather than waited for.
+    pub fn abort_running_jobs(&mut self) {
+        for bs in &mut self.buffers {
+            bs.exec_job = None;
+        }
     }
 
     // ---------- filter ----------

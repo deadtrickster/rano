@@ -84,6 +84,9 @@ pub fn jobs_fact(running: usize, to_a_file: usize) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BoxTop {
     pub subagents_running: usize,
+    /// The host's own judgement that a live subagent is not getting anywhere - one parked on a
+    /// cap, waiting for a place. The count is the same either way; only its look changes.
+    pub subagents_problem: bool,
     pub jobs_running: usize,
     pub jobs_to_a_file: usize,
     /// Monitors still watching — armed and not yet fired, expired or retired. A monitor used to be
@@ -93,29 +96,40 @@ pub struct BoxTop {
 
 impl BoxTop {
     pub fn line(&self, w: usize) -> Line {
-        let mut facts: Vec<String> = Vec::new();
+        // One span per fact, each with its own look; the separators are the edge's own text, in its
+        // faint register, as the bottom edge draws them.
+        let mut right = Line::default();
+        let sep = |l: &mut Line| {
+            if l.width() > 0 {
+                l.push(Span::raw(" · "));
+            }
+        };
         let n = self.subagents_running;
         if n > 0 {
-            facts.push(format!(
-                "{n} subagent{} running",
-                if n == 1 { "" } else { "s" }
+            // Green while the live children are getting somewhere; the yellow of work in progress
+            // when the host says one is not, which is the register jobs and monitors are always in.
+            let look = if self.subagents_problem {
+                Role::Pending
+            } else {
+                Role::Success
+            };
+            right.push(Span::role(
+                format!("{n} subagent{} running", if n == 1 { "" } else { "s" }),
+                look,
             ));
         }
         if let Some(jobs) = jobs_fact(self.jobs_running, self.jobs_to_a_file) {
-            facts.push(jobs);
+            sep(&mut right);
+            right.push(Span::role(jobs, Role::Pending));
         }
         let m = self.monitors_live;
         if m > 0 {
-            facts.push(format!(
-                "{m} monitor{} watching",
-                if m == 1 { "" } else { "s" }
+            sep(&mut right);
+            right.push(Span::role(
+                format!("{m} monitor{} watching", if m == 1 { "" } else { "s" }),
+                Role::Pending,
             ));
         }
-        let right = if facts.is_empty() {
-            Line::default()
-        } else {
-            Line::styled(facts.join(" · "), Role::Pending)
-        };
         box_edge(w, '╭', '╮', &Line::default(), &right)
     }
 }
@@ -270,6 +284,7 @@ mod tests {
     fn running_work_is_counted_on_the_top_edge() {
         let top = BoxTop {
             subagents_running: 1,
+            subagents_problem: false,
             jobs_running: 2,
             jobs_to_a_file: 1,
             monitors_live: 0,
@@ -286,11 +301,13 @@ mod tests {
             monitors_live: 2,
             ..top
         }
-        .line(120)
-        .plain();
+        .line(120);
         assert!(
-            watching.contains(" · 1 to a file · 2 monitors watching ─╮"),
-            "{watching}"
+            watching
+                .plain()
+                .contains(" · 1 to a file · 2 monitors watching ─╮"),
+            "{}",
+            watching.plain()
         );
         let one = BoxTop {
             monitors_live: 1,
@@ -300,7 +317,9 @@ mod tests {
         .plain();
         assert!(one.contains(" 1 monitor watching ─╮"), "{one}");
         assert_eq!(l.width(), 100);
-        assert_eq!(role_of(&l, "subagent"), Some(Role::Pending));
+        assert_eq!(role_of(&l, "subagent"), Some(Role::Success));
+        assert_eq!(role_of(&l, "job"), Some(Role::Pending));
+        assert_eq!(role_of(&watching, "monitor"), Some(Role::Pending));
         assert_eq!(jobs_fact(1, 0).as_deref(), Some("1 job running"));
         assert_eq!(jobs_fact(0, 0), None);
         assert!(!BoxTop::default().line(100).plain().contains("running"));
@@ -316,9 +335,65 @@ mod tests {
         .line(30);
         assert_eq!(
             l.to_ansi_inside(crate::style::Palette::Colour),
-            "╭─────── \x1b[33m1 subagent running\x1b[0m\x1b[2m ─╮"
+            "╭─────── \x1b[32m1 subagent running\x1b[0m\x1b[2m ─╮"
         );
         assert_eq!(l.style, Style::of(Role::Faint));
+    }
+
+    /// The subagent fact is green while the live children are getting somewhere, and takes the
+    /// yellow of work in progress when the host says one is not. Jobs and monitors are always in
+    /// that register. The words, the separators and the edge are the same in every case.
+    #[test]
+    fn a_subagent_fact_is_green_unless_the_host_says_a_child_is_not_progressing() {
+        let running = BoxTop {
+            subagents_running: 1,
+            ..BoxTop::default()
+        };
+        let parked = BoxTop {
+            subagents_problem: true,
+            ..running
+        };
+        let dim = "\x1b[2m";
+        assert_eq!(
+            running
+                .line(30)
+                .to_ansi_inside(crate::style::Palette::Colour),
+            format!("╭─────── \x1b[32m1 subagent running\x1b[0m{dim} ─╮")
+        );
+        assert_eq!(
+            parked
+                .line(30)
+                .to_ansi_inside(crate::style::Palette::Colour),
+            format!("╭─────── \x1b[33m1 subagent running\x1b[0m{dim} ─╮")
+        );
+        // The same words on the same edge: the flag picks a look, never a text, and says nothing
+        // at all to a terminal without colour.
+        assert_eq!(running.line(30).plain(), parked.line(30).plain());
+        assert_eq!(
+            running.line(30).to_ansi_inside(crate::style::Palette::None),
+            parked.line(30).to_ansi_inside(crate::style::Palette::None)
+        );
+
+        // Beside the other facts: one look per fact, and the separators are the edge's own.
+        let all = BoxTop {
+            subagents_running: 1,
+            subagents_problem: false,
+            jobs_running: 2,
+            jobs_to_a_file: 1,
+            monitors_live: 1,
+        };
+        let l = all.line(80);
+        assert_eq!(
+            l.to_ansi_inside(crate::style::Palette::Colour),
+            "╭───── \x1b[32m1 subagent running\x1b[0m\x1b[2m · \x1b[33m2 jobs running · 1 to a file\x1b[0m\x1b[2m · \x1b[33m1 monitor watching\x1b[0m\x1b[2m ─╮"
+        );
+        // A narrow edge cuts the legend from the right, never wraps it, and the fact keeps its look.
+        for w in [14usize, 20, 30, 40, 60] {
+            let cut = all.line(w);
+            assert_eq!(cut.width(), w, "w={w}");
+            assert!(cut.plain().contains("subag"), "w={w}: {}", cut.plain());
+            assert_eq!(role_of(&cut, "subag"), Some(Role::Success), "w={w}");
+        }
     }
 
     #[test]

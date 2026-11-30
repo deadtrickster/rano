@@ -871,7 +871,11 @@ impl Panel {
     /// operator's to write.
     pub fn attach_place(&mut self, send: &SendEvent, lang: &str) -> bool {
         let Some(chip) = Chip::of(send, lang) else {
-            self.said = "an unnamed buffer has no place to attach".to_string();
+            self.said = if send.path.is_some() {
+                "that file name is not valid UTF-8, so it cannot be sent".to_string()
+            } else {
+                "an unnamed buffer has no place to attach".to_string()
+            };
             self.touch();
             return false;
         };
@@ -1025,13 +1029,16 @@ impl Panel {
         let mut spent = (false, false);
         for (_, context) in &refused {
             let Some(context) = context else { continue };
+            let before = self.chips.len();
             for reference in &context.refs {
                 if let Some(chip) = Chip::from_reference(reference) {
                     self.chips.push(chip);
                 }
             }
             self.outcomes.extend(context.outcomes.iter().cloned());
-            spent.0 |= !context.refs.is_empty();
+            // What counts as back is what was pushed: a ref this panel cannot turn into a chip
+            // (a browser page) must not let the line claim a chip came back.
+            spent.0 |= self.chips.len() > before;
             spent.1 |= !context.outcomes.is_empty();
         }
         // The line names what came back: a chip that silently reappears on the composer is a
@@ -2594,6 +2601,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Chip::from_reference(&page), None, "a page is not a chip");
+    }
+
+    /// A ref the panel cannot turn back into a chip is not a chip that came back: a refused
+    /// prompt that carried only a browser page returns its words and nothing else, and the
+    /// line must not say otherwise.
+    #[test]
+    fn a_refused_ref_is_not_counted_as_a_chip_that_came_back() {
+        let mut panel = opened();
+        panel.waiting.push(Pending {
+            text: "about the page".to_string(),
+            context: Some(EditorContext {
+                origin: "rano".to_string(),
+                refs: vec![crate::letibot::ContextRef {
+                    file: "https://example.com".to_string(),
+                    title: "Example".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            queued: true,
+        });
+        // A protocol-70 daemon: no lane, so the held prompt is refused.
+        panel.apply(&hello("s-1", "the one"));
+        let _ = panel.take_acts();
+        assert_eq!(panel.input, "about the page", "the words came back");
+        assert!(panel.chips.is_empty(), "a page is not a place");
+        assert!(
+            !panel.said.contains("chips"),
+            "the line claims nothing came back but the words: {}",
+            panel.said
+        );
+    }
+
+    /// A file name that is not valid UTF-8 cannot cross the wire — `ContextRef.file` is a
+    /// `String` — so it never becomes a chip: `M-s` refuses plainly rather than attaching a
+    /// place the daemon would be sent a path that names nothing.
+    #[test]
+    fn a_name_that_cannot_be_sent_is_not_a_chip() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut send = place();
+        send.path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/w/bad\xffname.txt",
+        )));
+        assert_eq!(
+            Chip::of(&send, "markdown"),
+            None,
+            "an unsendable name makes no chip"
+        );
+        let mut panel = opened();
+        assert!(
+            !panel.attach_place(&send, "markdown"),
+            "the attach is refused"
+        );
+        assert!(panel.chips.is_empty(), "nothing was attached");
+        assert!(
+            panel.said.contains("UTF-8"),
+            "the line says why, not the unnamed-buffer words: {}",
+            panel.said
+        );
     }
 
     /// A late end for an OLDER turn settles nothing: with a newer turn running, the old turn's

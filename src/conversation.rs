@@ -95,9 +95,14 @@ pub struct Chip {
 
 impl Chip {
     /// The chip a place makes, or `None` for an unnamed buffer: a mark needs a file to land on.
+    /// A name that is not valid UTF-8 is refused too — `ContextRef.file` is a `String`, so the
+    /// place would be attached and then sent as a path that names nothing.
     pub fn of(send: &SendEvent, lang: &str) -> Option<Chip> {
+        let file = send.path.clone()?;
+        // `ContextRef.file` is a `String`, so a name that is not UTF-8 could not be sent.
+        file.to_str()?;
         Some(Chip {
-            file: send.path.clone()?,
+            file,
             cursor: send.cursor,
             selection: send.selection.clone(),
             unsaved: send.modified,
@@ -149,6 +154,8 @@ impl Chip {
     /// The chip a sent reference came from, so a send that never left can give the place back.
     /// Every field `reference` wrote from a chip is here, so the round trip is exact; a page
     /// (which carries a browser `title`) and an empty file are not places this panel attached.
+    /// The boundary is chosen, not missed: a name that is not valid UTF-8 never becomes a chip
+    /// (`Chip::of` refuses it), because `ContextRef.file` is a `String` and could not carry it.
     pub fn from_reference(r: &ContextRef) -> Option<Chip> {
         if r.file.is_empty() || !r.title.is_empty() {
             return None;

@@ -28,11 +28,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 ## Crashes and data loss
 
-- A `^T` command outlives a closed terminal. It runs in its own process group
-  (`src/exec.rs:65`), so hangup no longer reaches it the way it did when the child sat in
-  rano's group, and the SIGHUP/SIGTERM recovery exits with `std::process::exit`
-  (`src/main.rs:567`) without ever reaching the loop's `abort_running_jobs`
-  (`src/main.rs:610`). Drop the jobs on that path too.
 - `^T` and `M-|` have no timeout, and `M-|` blocks the UI on `wait_with_output`
   (`src/exec_ctrl.rs:131`). Move the filter onto the `ExecJob` poll path with a deadline.
   `run_filter` (`src/exec_ctrl.rs:225`) already has the kill-on-deadline shape.

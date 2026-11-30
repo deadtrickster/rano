@@ -560,6 +560,11 @@ fn run(
             // own status. The poll's 200 ms is the most this can lag, and a signal
             // interrupts the wait itself.
             let saved = ed.save_recovery();
+            // The running command goes with the editor here too. It lives in its own process
+            // group, so the hangup never reached it, and the `exit` below skips the stop the
+            // normal way out does — without this line a `^T` outlives the terminal that
+            // started it.
+            ed.abort_running_jobs();
             drop(terminal);
             for path in &saved {
                 eprintln!("rano: recovered {}", path.display());

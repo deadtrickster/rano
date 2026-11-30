@@ -201,3 +201,139 @@ fn sigterm_recovers_an_unnamed_buffer_to_rano_save() {
     assert!(text.contains("RECOVERYZZZ"), "{text:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One write to the pty, as the editor's own input arrives: a chord is one burst.
+fn write_bytes(fd: RawFd, bytes: &[u8]) {
+    unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+}
+
+/// Drain until `needle` is on the glass; false says the deadline passed without it.
+fn until(master: RawFd, needle: &str, out: &mut String) -> bool {
+    let start = Instant::now();
+    while !out.contains(needle) && start.elapsed() < Duration::from_secs(30) {
+        drain(master, out, Duration::from_millis(50));
+    }
+    out.contains(needle)
+}
+
+/// The pid a running command has written to a file, once it gets there.
+fn poll_pid(path: &std::path::Path, screen: &str) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no pid ever written to {}: screen: {screen}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Gone means the pid answers nothing, or is a zombie nobody has collected yet: the command's
+/// own parent died with it, so init reaps the child, not this test.
+fn wait_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if unsafe { libc::kill(pid as i32, 0) } != 0 {
+            return;
+        }
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|s| s.rsplit(')').next().unwrap_or_default().starts_with(" Z"))
+            .unwrap_or(true);
+        if zombie {
+            return;
+        }
+        assert!(Instant::now() < deadline, "pid {pid} is still alive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A `^T` command outlives a hangup. It runs in its own process group, so the terminal's
+/// SIGHUP never reaches it the way it did when the child sat in rano's group, and the
+/// recovery path exits with `std::process::exit` rather than falling through the loop's own
+/// stop. Both the `sh` and the grandchild it started must be gone once rano has exited.
+#[test]
+fn sighup_stops_a_running_command() {
+    let dir = tempdir("exec");
+    let own = dir.join("sh.pid");
+    let kid = dir.join("kid.pid");
+    let Some((master, slave)) = openpty() else {
+        eprintln!("no pty here: the signal test is skipped");
+        return;
+    };
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rano"));
+    cmd.current_dir(&dir)
+        .env("TERM", "xterm-256color")
+        .env_remove("TMUX")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) });
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("rano starts");
+    unsafe {
+        libc::close(slave);
+        libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    let pid = child.id() as i32;
+    let mut out = String::new();
+    assert!(
+        until(master, "Ln 1, Col 1", &mut out),
+        "rano drew its first frame: {out}"
+    );
+    // `^T` opens the Execute prompt; the command line is one burst with Enter last.
+    write_bytes(master, b"\x14");
+    assert!(
+        until(master, "Execute: ", &mut out),
+        "the Execute prompt opened: {out}"
+    );
+    // The temp path has spaces in its name, so each redirect needs its target quoted.
+    let line = format!(
+        "echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait\r",
+        own.display(),
+        kid.display()
+    );
+    write_bytes(master, line.as_bytes());
+    let sh = poll_pid(&own, &out);
+    let grandchild = poll_pid(&kid, &out);
+    assert_eq!(
+        unsafe { libc::kill(grandchild as i32, 0) },
+        0,
+        "the command runs while rano does"
+    );
+    unsafe { libc::kill(pid, libc::SIGHUP) };
+    // The `Child` does the reaping rather than a bare `waitpid`, so nothing is left behind on
+    // any path — including the deadline one, where the process is collected before the
+    // failure is reported.
+    let mut status = child.try_wait().expect("try_wait answers");
+    let start = Instant::now();
+    while status.is_none() && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+        status = child.try_wait().expect("try_wait answers");
+    }
+    let status = match status {
+        Some(st) => st,
+        None => {
+            let _ = child.kill();
+            child.wait().expect("rano is reaped");
+            panic!("rano never exited on its own: {out}")
+        }
+    };
+    assert_eq!(
+        status.code(),
+        Some(128 + libc::SIGHUP),
+        "the signal's own exit, as the other tests here expect: {out}"
+    );
+    wait_gone(sh);
+    wait_gone(grandchild);
+    let _ = std::fs::remove_dir_all(&dir);
+}

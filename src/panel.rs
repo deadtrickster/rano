@@ -3932,6 +3932,9 @@ mod tests {
     }
 
     /// A place as the editor hands it over: a file, a cursor and the marked lines' text.
+    /// Every field carries a non-default value ON PURPOSE: `Chip::of` builds from this, and
+    /// `a_refused_chip_is_the_chip_that_went` compares a chip with the one its `reference`
+    /// rebuilt. A field left at its default there would round-trip wrong and pass.
     fn place() -> SendEvent {
         SendEvent {
             path: Some(PathBuf::from("/w/notes.txt")),
@@ -3942,7 +3945,7 @@ mod tests {
                 text: "one\ntwo".to_string(),
             }),
             modified: true,
-            ask: None,
+            ask: Some("is this claim sourced?".to_string()),
         }
     }
 

@@ -2965,6 +2965,131 @@ fn status_shows_running_command() {
     poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
 }
 
+/// Until the process is gone AND reaped: `kill(pid, 0)` answers 0 for a zombie, so this is
+/// also the proof that `ExecJob::drop` waited rather than orphaned.
+fn wait_until_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(pid as i32, 0) } == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "pid {pid} is still alive or unreaped"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A second `^T` stops the command it replaces. Overwriting `exec_job` left the first child
+/// running, writing into a pipe nobody would ever read again.
+#[test]
+fn a_second_exec_stops_the_command_it_replaces() {
+    let mut ed = test_ed("");
+    ed.do_exec("sleep 30");
+    let first = ed.bs().exec_job.as_ref().expect("a job").child.id();
+    ed.do_exec("sleep 30");
+    let second = ed.bs().exec_job.as_ref().expect("the new job").child.id();
+    assert_ne!(first, second, "the slot holds the new job");
+    wait_until_gone(first);
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("stopped sleep 30"), "the line says so: {st}");
+    ed.abort_running_jobs();
+    wait_until_gone(second);
+}
+
+/// A job that has already finished is collected when a second `^T` replaces it, so what it
+/// printed still lands as the edit it would have been.
+#[test]
+fn replacing_a_finished_exec_keeps_its_output() {
+    let mut ed = test_ed("");
+    ed.do_exec("printf kept");
+    // No `exec_poll` here: the second `^T` does the collecting itself.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let running = ed
+            .bs_mut()
+            .exec_job
+            .as_mut()
+            .map(|j| j.child.try_wait().ok().flatten().is_none())
+            .unwrap_or(false);
+        if !running {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the first job never finished");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ed.do_exec("printf next");
+    assert!(
+        lines(&ed).iter().any(|l| l == "kept"),
+        "the finished command's output landed: {:?}",
+        lines(&ed)
+    );
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    assert!(
+        lines(&ed).iter().any(|l| l == "next"),
+        "and so did the new one's: {:?}",
+        lines(&ed)
+    );
+}
+
+/// Quitting stops a command still running: no child outlives the editor.
+#[test]
+fn quitting_stops_a_running_command() {
+    let mut ed = test_ed("");
+    ed.do_exec("sleep 30");
+    let pid = ed.bs().exec_job.as_ref().expect("a job").child.id();
+    ed.abort_running_jobs();
+    assert!(ed.bs().exec_job.is_none(), "the slot is empty");
+    wait_until_gone(pid);
+}
+
+/// The pid a running command has written to a file, once it gets there.
+fn poll_pid_file(path: &std::path::Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "no pid ever written to {path:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Stopping a job reaches what it started, not just `sh`: the command records its
+/// grandchild's pid, and that pid goes with the job that spawned it.
+#[test]
+fn stopping_a_command_stops_what_it_started() {
+    let dir = temp_dir("exec-group");
+    let pidfile = dir.0.join("grandchild.pid");
+    let mut ed = test_ed("");
+    // The temp path has spaces in it, so the redirect needs it quoted.
+    ed.do_exec(&format!(
+        "sleep 30 & echo $! > '{}'; wait",
+        pidfile.display()
+    ));
+    let grandchild = poll_pid_file(&pidfile);
+    assert_eq!(
+        unsafe { libc::kill(grandchild as i32, 0) },
+        0,
+        "the grandchild runs while its job does"
+    );
+    ed.do_exec("sleep 30"); // replaces the first job, and so drops it
+    wait_until_gone(grandchild);
+    ed.abort_running_jobs();
+}
+
+/// Closing a buffer with a command running stops it too: the job belongs to the buffer, and
+/// outliving it would leave a process nobody can report on or insert the output of.
+#[test]
+fn closing_a_buffer_stops_its_running_command() {
+    let mut ed = named_buffers(&["/tmp/rano_exec_close0", "/tmp/rano_exec_close1"]);
+    ed.do_exec("sleep 30");
+    let pid = ed.bs().exec_job.as_ref().expect("a job").child.id();
+    ed.remove_current_buffer();
+    assert!(ed.bs().exec_job.is_none(), "the job went with its buffer");
+    wait_until_gone(pid);
+}
+
 // `[keys]` in config.toml: what parses, what is refused, and what is said.
 
 /// A `[keys]` line against a SHARED host row is refused — by its parsed keys, so another

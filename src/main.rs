@@ -605,6 +605,9 @@ fn run(
             }
         }
     }
+    // A command still running goes with the editor: its output was never going to be
+    // inserted, and a child left alive outlives the process that started it.
+    ed.abort_running_jobs();
     drop(terminal);
     // The update offer is announced on the way out: installing replaces the running
     // executable, and printing after the terminal is restored lands in scrollback.

@@ -214,7 +214,10 @@ fn kill_group(child: &mut Child) {
 /// replaced or dropped past it.
 impl Drop for ExecJob {
     fn drop(&mut self) {
-        // Already waited for: there is nothing here to stop or reap.
+        // Already waited for: nothing here to stop or reap. Deliberate, not just tidy. A
+        // job that has exited had its output collected, so what is left in its group is
+        // what it detached with `&`, and that was meant to outlive it. Only a job still
+        // running when the slot lets go kills the group.
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }

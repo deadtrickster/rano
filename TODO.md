@@ -31,11 +31,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   with nothing able to reach it: the filter's deadline and Esc both act on the current
   buffer only. Either poll every buffer's job, or stop a job when its buffer is closed
   or left.
-- Once the child has exited, nothing kills its process group. `ExecJob::drop` returns
-  early when `try_wait` already holds a status (`src/exec.rs:218`), which is the guard
-  against a double reap, and `kill_group` is below it. So `^T cmd &` followed by Esc
-  stops nothing that the `&` detached: the grandchild runs on. Narrow, and the same
-  family as the row above - a command with no way to reach it.
 
 ## Editing correctness
 

@@ -3333,8 +3333,8 @@ fn esc_on_an_exited_job_discards_rather_than_stops() {
 ///
 /// The `sleep 30` outlives the test for its remaining seconds. The first `try_wait` to
 /// get there reaps and caches the status, here `wait_child_exited`, in the editor the
-/// idle poll, so `ExecJob::drop` returns before `kill_group`. The guard that prevents a
-/// double reap is what leaves the group alive; see "Crashes and data loss" in TODO.md.
+/// idle poll, so `ExecJob::drop` returns before `kill_group`. That is decided: a detached
+/// grandchild is meant to outlive the command. See the comment in `ExecJob::drop`.
 #[test]
 fn replacing_an_exited_exec_never_says_stopped() {
     let mut ed = test_ed("");

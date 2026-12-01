@@ -40,11 +40,18 @@ impl Editor {
         match exec::spawn_job(cmd, self.bs().cursor.row + 1) {
             Ok(job) => {
                 match replaced {
-                    // Dropping it is what stops it: `ExecJob::drop` kills the group.
-                    Some(old) => {
-                        let stopped = old.cmd.clone();
+                    // Dropping it is what stops it: `ExecJob::drop` kills the group. The
+                    // child can have exited while its readers drain, and then the output
+                    // is what was lost, not a running process: say which.
+                    Some(mut old) => {
+                        let old_cmd = old.cmd.clone();
+                        let word = if matches!(old.child.try_wait(), Ok(Some(_))) {
+                            "discarded"
+                        } else {
+                            "stopped"
+                        };
                         drop(old);
-                        self.flash(&format!("Running: {cmd} — stopped {stopped}"));
+                        self.flash(&format!("Running: {cmd} — {word} {old_cmd}"));
                     }
                     None => self.flash(&format!("Running: {}", cmd)),
                 }

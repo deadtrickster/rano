@@ -3002,20 +3002,7 @@ fn replacing_a_finished_exec_keeps_its_output() {
     let mut ed = test_ed("");
     ed.do_exec("printf kept");
     // No `exec_poll` here: the second `^T` does the collecting itself.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let running = ed
-            .bs_mut()
-            .exec_job
-            .as_mut()
-            .map(|j| j.child.try_wait().ok().flatten().is_none())
-            .unwrap_or(false);
-        if !running {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the first job never finished");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_child_exited(&mut ed);
     ed.do_exec("printf next");
     assert!(
         lines(&ed).iter().any(|l| l == "kept"),
@@ -3328,13 +3315,53 @@ fn esc_on_an_exited_job_discards_rather_than_stops() {
     ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
     ed.bs_mut().cursor = Pos { row: 1, col: 1 };
     ed.do_filter("printf Z");
-    // Let the child finish. Nothing polls it, so the job sits there holding the output.
-    std::thread::sleep(Duration::from_millis(300));
+    // Let the child finish; nothing polls it, so the job sits there holding the output.
+    // Polled, not slept: a fixed budget is what goes red under a parallel `cargo test`
+    // and passes alone.
+    wait_child_exited(&mut ed);
     press(&mut ed, KeyCode::Esc, Mods::NONE);
     assert!(ed.bs().exec_job.is_none(), "the job is gone");
     assert_eq!(lines(&ed), vec!["b", "a"], "the output is thrown away");
     let st = ed.status_text().unwrap();
     assert!(st.contains("Discarded: printf Z"), "status: {st}");
+}
+
+/// A replaced `^T` job is never described as stopped once its child has exited. The
+/// window is real, not a race: a grandchild that inherited the pipe keeps it open, so
+/// `try_finish` holds the job for `READER_GRACE` after the child is gone, and a second
+/// `^T` in that window drops a child that was already dead.
+#[test]
+fn replacing_an_exited_exec_never_says_stopped() {
+    let mut ed = test_ed("");
+    // `sh` exits at once; the backgrounded `sleep` keeps stdout open, so the job stays
+    // in the slot with a child that is already gone.
+    ed.do_exec("sleep 30 &");
+    wait_child_exited(&mut ed);
+    ed.do_exec("printf next");
+    let st = ed.status_text().unwrap();
+    assert!(
+        st.contains("discarded sleep 30 &"),
+        "the dead child is named as discarded: {st}"
+    );
+}
+
+/// Spin until the job in the slot has a child that is gone. Polling `try_wait` rather
+/// than sleeping a fixed time, so a loaded machine costs time and not a red test.
+fn wait_child_exited(ed: &mut Editor) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let running = ed
+            .bs_mut()
+            .exec_job
+            .as_mut()
+            .map(|j| j.child.try_wait().ok().flatten().is_none())
+            .unwrap_or(false);
+        if !running {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the job never finished");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The poll path leaves the UI live, so the region can be typed into, undone or deleted

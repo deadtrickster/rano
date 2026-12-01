@@ -11,8 +11,6 @@ otherwise `M-b`, `M-f` and the rest type letters.
 
 Evidence and the reasoning are in [the review record](docs/review/2026-11-03-release-0.10.md).
 
-- `M-|` blocks the UI with no deadline (`src/exec_ctrl.rs:129`). Move the filter onto the polled
-  job path with a deadline; Esc kills the process group.
 - One overlay state for keys, dispatch, drawing and the cursor, instead of eight independent
   `Option`s whose priority is encoded in `src/keys.rs`, `src/commands.rs` and `src/ui.rs`.
 - Split `write_file` into the bytes to write (formatted and hooked on a clone) and the state after
@@ -25,12 +23,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   (`src/lsp.rs:266`); notice a dead LSP server.
 - Run `cargo test` in the release job, and the ignored `tests/stale_range_sweep.rs` in CI.
 - Wall-clock test budgets (2 s, 10 s) fail under a 32-way parallel `cargo test`; they pass alone.
-
-## Crashes and data loss
-
-- `^T` and `M-|` have no timeout, and `M-|` blocks the UI on `wait_with_output`
-  (`src/exec_ctrl.rs:131`). Move the filter onto the `ExecJob` poll path with a deadline.
-  `run_filter` (`src/exec_ctrl.rs:225`) already has the kill-on-deadline shape.
 
 ## Editing correctness
 

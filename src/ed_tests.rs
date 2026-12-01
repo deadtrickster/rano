@@ -3231,6 +3231,8 @@ fn paste_into_the_filter_prompt_then_enter_does_not_panic() {
     );
     press(&mut ed, KeyCode::Enter, Mods::NONE);
     assert!(ed.prompt.is_none(), "the prompt ran");
+    // Enter starts the job; the poll is what lands it.
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
     assert_eq!(lines(&ed), vec!["a", "b"], "the filter sorted the rows");
 }
 
@@ -3242,6 +3244,174 @@ fn a_filter_without_a_mark_flashes_instead_of_panicking() {
     ed.bs_mut().mark = None;
     ed.do_filter("sort");
     assert_eq!(lines(&ed), vec!["b", "a"], "nothing was filtered");
+}
+
+/// M-| is a job: the command returns with the child still running, and the poll splices
+/// the output over the region as one undo step.
+#[test]
+fn a_filter_lands_when_its_command_finishes() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 1 };
+    ed.do_filter("sort");
+    assert!(
+        ed.bs().exec_job.is_some(),
+        "the call started the job rather than waiting for it"
+    );
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    assert_eq!(lines(&ed), vec!["a", "b"]);
+    assert!(ed.bs().mark.is_none(), "the region is spent");
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Filtered 2 lines"), "status: {st}");
+    press(&mut ed, KeyCode::Char('u'), Mods::ALT);
+    assert_eq!(lines(&ed), vec!["b", "a"], "one undo step puts it back");
+}
+
+/// The reason for the poll path: while the command runs the editor still edits. A
+/// keystroke during a slow filter must reach the buffer, not queue behind the child.
+#[test]
+fn the_editor_still_edits_while_a_filter_runs() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 0, col: 0 };
+    ed.do_filter("sleep 5");
+    press(&mut ed, KeyCode::Char('Z'), Mods::NONE);
+    assert_eq!(lines(&ed)[0], "Zb", "the keystroke landed while it ran");
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Filtering: sleep 5"), "status: {st}");
+    let pid = ed.bs().exec_job.as_ref().expect("a job").child.id();
+    assert!(ed.stop_running_command(), "and it stops on request");
+    wait_until_gone(pid);
+}
+
+/// Esc stops a running command instead of clearing the mark: the process group is
+/// killed, the output is thrown away, and the mark survives the key.
+#[test]
+fn esc_stops_a_running_filter() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 1 };
+    ed.do_filter("sleep 5");
+    let pid = ed.bs().exec_job.as_ref().expect("a job").child.id();
+    press(&mut ed, KeyCode::Esc, Mods::NONE);
+    assert!(ed.bs().exec_job.is_none(), "the job is gone");
+    assert_eq!(lines(&ed), vec!["b", "a"], "nothing was written");
+    assert!(
+        ed.bs().mark.is_some(),
+        "Esc stopped the command, not the mark"
+    );
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Stopped: sleep 5"), "status: {st}");
+    wait_until_gone(pid);
+}
+
+/// The same key stops `^T`, which has no deadline of its own: stopping it by hand is
+/// what makes waiting for it safe.
+#[test]
+fn esc_stops_a_running_exec_command() {
+    let mut ed = test_ed("");
+    ed.do_exec("sleep 5");
+    let pid = ed.bs().exec_job.as_ref().expect("a job").child.id();
+    press(&mut ed, KeyCode::Esc, Mods::NONE);
+    assert!(ed.bs().exec_job.is_none(), "the job is gone");
+    assert_eq!(lines(&ed), vec![""]);
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Stopped: sleep 5"), "status: {st}");
+    wait_until_gone(pid);
+}
+
+/// The poll path leaves the UI live, so the region can be typed into, undone or deleted
+/// while the command runs. Writing the output over that would be data loss.
+#[test]
+fn a_filter_whose_region_moved_while_it_ran_writes_nothing() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 1 };
+    ed.do_filter("sleep 0.2; echo Z");
+    // Typing with the mark still set replaces the region: the rows the command was
+    // given are gone by the time its output arrives.
+    press(&mut ed, KeyCode::Char('!'), Mods::NONE);
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    assert_eq!(lines(&ed), vec!["!"], "the typing wins, not the output");
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Buffer changed"), "and it says why: {st}");
+}
+
+/// An edit that leaves the row count alone is the one the range cannot catch: only the
+/// edit counter says these are not the rows the command was given.
+#[test]
+fn a_filter_does_not_overwrite_text_typed_into_its_region() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 1 };
+    ed.do_filter("sleep 0.2; echo Z");
+    ed.bs_mut().mark = None;
+    press(&mut ed, KeyCode::Char('!'), Mods::NONE);
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    assert_eq!(
+        lines(&ed),
+        vec!["b", "a!"],
+        "the typing wins, not the output"
+    );
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Buffer changed"), "and it says why: {st}");
+}
+
+/// A filter that fails is a flash and no edit: no undo step, nothing spliced.
+#[test]
+fn a_failing_filter_touches_nothing() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 1 };
+    ed.do_filter("echo nope >&2; false");
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    assert_eq!(lines(&ed), vec!["b", "a"]);
+    assert!(ed.bs().undo.is_empty(), "a failure records no undo step");
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Exit code 1: nope"), "status: {st}");
+}
+
+/// One job per slot. A filter asked for while a command runs is refused rather than
+/// silently stopping a command nobody asked to stop.
+#[test]
+fn a_filter_while_a_command_runs_is_refused() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 1 };
+    ed.do_exec("sleep 5");
+    let running = ed.bs().exec_job.as_ref().expect("a job").child.id();
+    ed.do_filter("sort");
+    assert_eq!(
+        ed.bs().exec_job.as_ref().expect("the same job").child.id(),
+        running,
+        "the running command kept its slot"
+    );
+    let st = ed.status_text().unwrap();
+    assert!(
+        st.contains("Already running") && st.contains("Esc stops it"),
+        "status: {st}"
+    );
+    assert_eq!(lines(&ed), vec!["b", "a"]);
+    ed.abort_running_jobs();
+    wait_until_gone(running);
+}
+
+/// The bound is the filter's own, and it kills: a command that never answers is stopped
+/// and the region is left alone. The deadline is injected rather than waited out.
+#[test]
+fn a_filter_past_its_deadline_is_killed_and_says_so() {
+    let mut ed = test_ed("b\na");
+    let mut job =
+        crate::exec::spawn_filter("sleep 30", "b\na\n".into(), 0, 2, Duration::from_millis(50))
+            .expect("spawn sleep");
+    job.spawn_gen = ed.bs().edit_gen;
+    let pid = job.child.id();
+    ed.bs_mut().exec_job = Some(job);
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    assert_eq!(lines(&ed), vec!["b", "a"], "a killed filter writes nothing");
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("timed out"), "status: {st}");
+    wait_until_gone(pid);
 }
 
 /// The mouse is routed by the strip's rectangle: the wheel over the text scrolls the document,
@@ -3340,6 +3510,7 @@ fn filter_region_uppercases() {
     assert!(ed.prompt.is_some());
     press_text(&mut ed, "tr a-z A-Z");
     press(&mut ed, KeyCode::Enter, Mods::NONE);
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
     assert_eq!(lines(&ed), vec!["HELLO", "world"]);
     assert_eq!(ed.bs().cursor, Pos { row: 0, col: 0 });
     assert!(ed.bs().mark.is_none());
@@ -3364,6 +3535,7 @@ fn filter_failure_no_undo() {
     press(&mut ed, KeyCode::Char('|'), Mods::ALT);
     press_text(&mut ed, "false");
     press(&mut ed, KeyCode::Enter, Mods::NONE);
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
     let st = ed.status_text().unwrap();
     assert!(st.contains("Exit code"), "status: {st}");
     assert_eq!(lines(&ed), vec!["hello", "world"]);

@@ -4342,7 +4342,11 @@ impl Editor {
             return Some(s);
         }
         if let Some(job) = &self.bs().exec_job {
-            return Some(format!("Running: {}", job.cmd));
+            let what = match job.sink {
+                crate::exec::Sink::Insert(_) => "Running",
+                crate::exec::Sink::Replace { .. } => "Filtering",
+            };
+            return Some(format!("{what}: {}", job.cmd));
         }
         if let Some(s) = self.mark_status() {
             return Some(s);

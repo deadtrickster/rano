@@ -1,5 +1,6 @@
 //! Execute (^T) and filter (M-|, F6): run external commands and splice their
-//! output back as undoable edits, on top of exec::ExecJob.
+//! output back as undoable edits, on top of exec::ExecJob. Neither one waits: the
+//! loop polls, and the screen stays live while a command runs.
 
 use crate::buffer::Pos;
 use crate::editor::{ActionKind, Editor, normalize, plural};
@@ -7,6 +8,12 @@ use crate::exec;
 use crate::prompt::{Prompt, PromptKind};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// How long `M-|` gives a filter before it is killed. The filter is a keystroke-to-text
+/// path, so a command that never answers must not hold the region, or the thread
+/// feeding its stdin, for good. `^T` is bounded by nothing: that one is waited for.
+const FILTER_DEADLINE: Duration = Duration::from_secs(60);
 
 impl Editor {
     // ---------- exec ----------
@@ -51,18 +58,45 @@ impl Editor {
         }
     }
 
-    /// Poll the active exec job. On completion, insert stdout below the spawn row as
-    /// one undo step, or flash the failure (no step, no invalidation).
+    /// Poll the active job. On completion its output lands as one undo step, inserted
+    /// below the spawn row for `^T` or spliced over the region for `M-|`, or the failure
+    /// is flashed (no step, no invalidation).
     pub(crate) fn exec_poll(&mut self) -> bool {
         let Some(job) = self.bs_mut().exec_job.as_mut() else {
             return false;
         };
-        let Some((code, stdout, stderr)) = job.try_finish() else {
+        let Some((outcome, stdout, stderr)) = job.try_finish() else {
             return false;
         };
         let job = self.bs_mut().exec_job.take().expect("job held above");
-        // A `Drop` type cannot give up its fields, so the command text is copied here.
+        // A `Drop` type cannot give up its fields, so what the landing needs is read out.
         let cmd = job.cmd.clone();
+        match job.sink {
+            exec::Sink::Insert(row) => self.exec_landed(&cmd, outcome, stdout, stderr, row),
+            exec::Sink::Replace { start, end } => {
+                self.filter_landed(&cmd, outcome, stdout, stderr, start, end, job.spawn_gen)
+            }
+        }
+        true
+    }
+
+    /// `^T` finished: insert stdout below the spawn row, or flash the failure.
+    fn exec_landed(
+        &mut self,
+        cmd: &str,
+        outcome: exec::Outcome,
+        stdout: String,
+        stderr: String,
+        row: usize,
+    ) {
+        let code = match outcome {
+            exec::Outcome::Exited(code) => code,
+            // Only the filter carries a bound, so `^T` cannot reach this.
+            exec::Outcome::TimedOut(t) => {
+                self.flash(&format!("Timed out after {t:?}: {cmd}"));
+                return;
+            }
+        };
         if code == Some(0) {
             if !stdout.trim().is_empty() {
                 let mut lines: Vec<Vec<char>> =
@@ -70,7 +104,6 @@ impl Editor {
                 if stdout.ends_with('\n') {
                     lines.pop();
                 }
-                let row = job.insert_row;
                 // empty before-region: pure insertion after the spawn row
                 self.begin_action(ActionKind::Exec, row, row);
                 self.bs_mut().buf.insert_lines_at(row, lines);
@@ -80,15 +113,19 @@ impl Editor {
             }
             self.flash(&format!("Ran: {}", cmd));
         } else {
-            let mut msg = format!("Exit code {}", code.unwrap_or(-1));
-            if let Some(line) = stderr.trim().lines().next()
-                && !line.is_empty()
-            {
-                msg.push_str(": ");
-                msg.push_str(line);
-            }
-            self.flash(&msg);
+            self.flash(&exit_msg(code, &stderr));
         }
+    }
+
+    /// Esc with a command in flight: stop it. Dropping the job kills its process group,
+    /// and the output is thrown away, so the buffer is exactly what it was.
+    pub(crate) fn stop_running_command(&mut self) -> bool {
+        let Some(job) = self.bs_mut().exec_job.take() else {
+            return false;
+        };
+        let cmd = job.cmd.clone();
+        drop(job);
+        self.flash(&format!("Stopped: {cmd}"));
         true
     }
 
@@ -115,8 +152,9 @@ impl Editor {
         });
     }
 
-    /// M-|: pipe the selected whole rows through `sh -c cmd` and splice the output
-    /// back. A failure (spawn or non-zero exit) touches nothing.
+    /// M-|: pipe the selected whole rows through `sh -c cmd` and start a job to splice
+    /// the output back over them. Nothing is waited for here: the poll lands it, or says
+    /// why it will not.
     pub(crate) fn do_filter(&mut self, cmd: &str) {
         let cmd = cmd.trim();
         if cmd.is_empty() {
@@ -128,6 +166,12 @@ impl Editor {
             self.flash("No selection");
             return;
         };
+        if let Some(job) = self.bs().exec_job.as_ref() {
+            // One job per slot. Refusing beats stopping a command nobody asked to stop:
+            // that is what Esc is for.
+            self.flash(&format!("Already running: {} — Esc stops it", job.cmd));
+            return;
+        }
         let (a, b) = normalize(mark, self.bs().cursor);
         let input: String = self
             .bs()
@@ -138,63 +182,79 @@ impl Editor {
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
-        // Writing inline before reading stdout deadlocks past the 64K pipe buffer,
-        // so the stdin writer runs on its own thread.
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                self.flash(&format!("Error: {}", e));
+        match exec::spawn_filter(cmd, input, a.row, b.row + 1, FILTER_DEADLINE) {
+            Ok(mut job) => {
+                // What the rows were, so the poll can tell whether they still are.
+                job.spawn_gen = self.bs().edit_gen;
+                self.bs_mut().exec_job = Some(job);
+                self.flash(&format!("Filtering: {cmd}"));
+            }
+            Err(e) => self.flash(&format!("Error: {}", e)),
+        }
+    }
+
+    /// A finished filter. Everything that did not succeed touches nothing: a non-zero
+    /// exit, the bound running out, or an edit that moved the rows underneath.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the landing needs all of the job"
+    )]
+    fn filter_landed(
+        &mut self,
+        cmd: &str,
+        outcome: exec::Outcome,
+        stdout: String,
+        stderr: String,
+        start: usize,
+        end: usize,
+        spawn_gen: u64,
+    ) {
+        match outcome {
+            exec::Outcome::TimedOut(t) => {
+                self.flash(&format!("Filter timed out after {t:?}: {cmd}"));
                 return;
             }
-        };
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(input.as_bytes());
-        });
-        let out = match child.wait_with_output() {
-            Ok(o) => o,
-            Err(e) => {
-                self.flash(&format!("Error: {}", e));
+            exec::Outcome::Exited(code) if code != Some(0) => {
+                self.flash(&exit_msg(code, &stderr));
                 return;
             }
-        };
-        let code = out.status.code().unwrap_or(-1);
-        if code != 0 {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let mut msg = format!("Exit code {}", code);
-            if let Some(line) = err.trim().lines().next()
-                && !line.is_empty()
-            {
-                msg.push_str(": ");
-                msg.push_str(line);
-            }
-            self.flash(&msg);
+            exec::Outcome::Exited(_) => {}
+        }
+        // The UI stayed live while the command ran, so the region may have been typed
+        // into, undone or deleted since. Writing the output over that is data loss.
+        if self.bs().edit_gen != spawn_gen || end > self.bs().buf.row_count() {
+            self.flash("Buffer changed while filtering; output dropped");
             return;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut lines: Vec<Vec<char>> = text.split('\n').map(|l| l.chars().collect()).collect();
-        if text.ends_with('\n') {
+        let mut lines: Vec<Vec<char>> = stdout.split('\n').map(|l| l.chars().collect()).collect();
+        if stdout.ends_with('\n') {
             lines.pop();
         }
         if lines.is_empty() {
             lines.push(Vec::new());
         }
         let n = lines.len();
-        self.begin_action(ActionKind::Filter, a.row, b.row + 1);
-        self.bs_mut().buf.splice_rows(a.row, b.row + 1, lines);
-        self.bs_mut().cursor = Pos { row: a.row, col: 0 };
+        self.begin_action(ActionKind::Filter, start, end);
+        self.bs_mut().buf.splice_rows(start, end, lines);
+        self.bs_mut().cursor = Pos { row: start, col: 0 };
         self.bs_mut().mark = None;
         self.finish_step();
         self.edit_invalidate();
         self.flash(&format!("Filtered {} line{}", n, plural(n)));
     }
+}
+
+/// The flash for a command that did not succeed: its code, then the first line of what
+/// it complained about.
+fn exit_msg(code: Option<i32>, stderr: &str) -> String {
+    let mut msg = format!("Exit code {}", code.unwrap_or(-1));
+    if let Some(line) = stderr.trim().lines().next()
+        && !line.is_empty()
+    {
+        msg.push_str(": ");
+        msg.push_str(line);
+    }
+    msg
 }
 
 /// Run a program over text with a wall-clock bound, for the save path: a child that

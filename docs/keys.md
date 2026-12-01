@@ -40,15 +40,15 @@ prints them nano's way (^X, M-X). The keys do not change.
 | `M-e` / `M-z` | Redo |
 | `C-j` / `<f10>` | Re-wrap the paragraph to the window width |
 | `M-r` / `<f9>` | Sort the marked lines, or the whole buffer |
-| `C-t` / `<f6>` | Run a shell command. Its stdout is inserted below the cursor when it finishes |
-| `M-|` | Filter the marked lines through a shell command |
+| `C-t` / `<f6>` | Run a shell command. Its stdout is inserted below the cursor when it finishes. It runs in the background; `ESC` stops it |
+| `M-|` | Filter the marked lines through a shell command. It runs in the background, with 60 s to answer; `ESC` stops it |
 
 ## Mark and clipboard
 
 | Key | What it does |
 |---|---|
 | `M-a` / `C-a` | Set or clear the mark. The region runs from it to the cursor |
-| `ESC` | Clear the mark, or cancel a prompt |
+| `ESC` | Stop a running command, clear the mark, or cancel a prompt |
 | `C-k` | Cut the line, or the marked region. Repeat to cut more lines |
 | `M-6` | Copy the line, or the marked region |
 | `C-u` / `C-y` | Paste the cutbuffer at the cursor |

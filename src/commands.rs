@@ -1506,6 +1506,10 @@ impl Editor {
                 self.ask(&id)
             }
             Decision::Run(name) if command(&name).is_none() => return KeyOutcome::Host(name),
+            // Esc with a command in flight stops it first, ahead of everything else Esc
+            // backs out of: a process the editor still holds is the more urgent thing to
+            // cancel, and stopping it leaves the buffer exactly as it was.
+            Decision::Run(name) if name == "deactivate-mark" && self.stop_running_command() => {}
             // The editor hands back a key it has no use for (`keys.rs:8-21`). With no mark, no view
             // and no prompt there is nothing of the editor's to cancel, so Esc belongs to the host:
             // the embedded pane moves focus, and standalone rano ignores `Unhandled`, which is why
@@ -1548,6 +1552,7 @@ impl Editor {
 
     /// Whether Esc has something of the editor's own to back out of — a mark, a view, a prompt.
     /// What is not here belongs to the host: see the `deactivate-mark` arm in the dispatcher.
+    /// A running command is the exception, and is stopped before this is ever asked.
     pub(crate) fn something_to_cancel(&self) -> bool {
         self.bs().mark.is_some()
             || self.info.is_some()

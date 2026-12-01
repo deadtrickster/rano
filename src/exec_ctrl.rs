@@ -120,12 +120,19 @@ impl Editor {
     /// Esc with a command in flight: stop it. Dropping the job kills its process group,
     /// and the output is thrown away, so the buffer is exactly what it was.
     pub(crate) fn stop_running_command(&mut self) -> bool {
-        let Some(job) = self.bs_mut().exec_job.take() else {
+        let Some(mut job) = self.bs_mut().exec_job.take() else {
             return false;
         };
         let cmd = job.cmd.clone();
+        // The child can have exited since the last tick. Then nothing was running to
+        // stop, and the key threw output away, which is the other word.
+        let word = if matches!(job.child.try_wait(), Ok(Some(_))) {
+            "Discarded"
+        } else {
+            "Stopped"
+        };
         drop(job);
-        self.flash(&format!("Stopped: {cmd}"));
+        self.flash(&format!("{word}: {cmd}"));
         true
     }
 

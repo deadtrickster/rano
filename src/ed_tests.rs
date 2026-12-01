@@ -3320,6 +3320,23 @@ fn esc_stops_a_running_exec_command() {
     wait_until_gone(pid);
 }
 
+/// A child can exit before the next poll. Esc then throws its output away rather than
+/// stopping anything, and says so: nothing was running to stop.
+#[test]
+fn esc_on_an_exited_job_discards_rather_than_stops() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 1 };
+    ed.do_filter("printf Z");
+    // Let the child finish. Nothing polls it, so the job sits there holding the output.
+    std::thread::sleep(Duration::from_millis(300));
+    press(&mut ed, KeyCode::Esc, Mods::NONE);
+    assert!(ed.bs().exec_job.is_none(), "the job is gone");
+    assert_eq!(lines(&ed), vec!["b", "a"], "the output is thrown away");
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Discarded: printf Z"), "status: {st}");
+}
+
 /// The poll path leaves the UI live, so the region can be typed into, undone or deleted
 /// while the command runs. Writing the output over that would be data loss.
 #[test]

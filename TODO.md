@@ -24,6 +24,14 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - Run `cargo test` in the release job, and the ignored `tests/stale_range_sweep.rs` in CI.
 - Wall-clock test budgets (2 s, 10 s) fail under a 32-way parallel `cargo test`; they pass alone.
 
+## Crashes and data loss
+
+- The `^T` / `M-|` job slot is per buffer and only the current buffer is polled
+  (`src/host.rs:38`, `src/exec_ctrl.rs:64`). Switching away leaves the command running
+  with nothing able to reach it: the filter's deadline and Esc both act on the current
+  buffer only. Either poll every buffer's job, or stop a job when its buffer is closed
+  or left.
+
 ## Editing correctness
 
 - Replace uses the literal `Buffer::find_next`/`find_all` (`src/search_ctrl.rs:168`, `:201`,

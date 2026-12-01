@@ -3331,10 +3331,10 @@ fn esc_on_an_exited_job_discards_rather_than_stops() {
 /// `try_finish` holds the job for `READER_GRACE` after the child is gone, and a second
 /// `^T` in that window drops a child that was already dead.
 ///
-/// The `sleep 30` outlives the test for its remaining seconds. `do_exec` reaps the child
-/// with `try_wait`, so `ExecJob::drop` sees the cached status and returns early and
-/// `kill_group` never runs: the same guard that prevents a double reap is what leaves the
-/// group alive. See the TODO entry under "Crashes and data loss".
+/// The `sleep 30` outlives the test for its remaining seconds. The first `try_wait` to
+/// get there reaps and caches the status, here `wait_child_exited`, in the editor the
+/// idle poll, so `ExecJob::drop` returns before `kill_group`. The guard that prevents a
+/// double reap is what leaves the group alive; see "Crashes and data loss" in TODO.md.
 #[test]
 fn replacing_an_exited_exec_never_says_stopped() {
     let mut ed = test_ed("");

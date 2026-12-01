@@ -3330,6 +3330,11 @@ fn esc_on_an_exited_job_discards_rather_than_stops() {
 /// window is real, not a race: a grandchild that inherited the pipe keeps it open, so
 /// `try_finish` holds the job for `READER_GRACE` after the child is gone, and a second
 /// `^T` in that window drops a child that was already dead.
+///
+/// The `sleep 30` outlives the test for its remaining seconds. `do_exec` reaps the child
+/// with `try_wait`, so `ExecJob::drop` sees the cached status and returns early and
+/// `kill_group` never runs: the same guard that prevents a double reap is what leaves the
+/// group alive. See the TODO entry under "Crashes and data loss".
 #[test]
 fn replacing_an_exited_exec_never_says_stopped() {
     let mut ed = test_ed("");

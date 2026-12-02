@@ -471,7 +471,7 @@ mod tests {
 
     /// Drive the loop's poll until the load finishes, with a deadline.
     fn finish(ed: &mut Editor) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(10));
         loop {
             assert!(Instant::now() < deadline, "load did not finish");
             let was = ed.loading();
@@ -522,7 +522,7 @@ mod tests {
         ed.start_load(&t.0).expect("start");
         let first = ed.loading_text().expect("loading text");
         assert!(first.starts_with("Reading"), "{first}");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while ed.loading() && ed.loading_text().as_deref() == Some(first.as_str()) {
             assert!(Instant::now() < deadline, "the count never advanced");
             ed.load_poll();
@@ -542,7 +542,7 @@ mod tests {
         let t = Temp::new("edited.txt", body.as_bytes());
         let mut ed = ed();
         ed.start_load(&t.0).expect("start");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while ed.bs().buf.row_count() < 10 {
             assert!(Instant::now() < deadline, "no rows adopted");
             ed.load_poll();
@@ -571,7 +571,7 @@ mod tests {
     /// Start a load and poll until rows have arrived and more are still coming.
     fn start_partial(ed: &mut Editor, t: &Temp) {
         ed.start_load(&t.0).expect("start");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while ed.bs().buf.row_count() < 10 {
             assert!(Instant::now() < deadline, "no rows adopted");
             ed.load_poll();
@@ -760,7 +760,7 @@ mod tests {
         let t = Temp::new("small.txt", b"let x = 1;\n");
         let mut ed = ed();
         ed.start_load(&t.0).expect("start");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while ed.loading() {
             assert!(Instant::now() < deadline);
             ed.load_poll();

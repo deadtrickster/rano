@@ -163,7 +163,7 @@ mod tests {
 
     /// Poll until the scan ends, with a deadline. Returns the final outcome.
     fn drain(job: &mut LineCountJob) -> Counted {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(10));
         loop {
             assert!(Instant::now() < deadline, "the count did not finish");
             match job.poll() {
@@ -244,7 +244,7 @@ mod tests {
         let mut job =
             LineCountJob::spawn(t.path().to_path_buf(), body.len() as u64).expect("spawn");
         job.cancel();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(10));
         let outcome = loop {
             assert!(Instant::now() < deadline, "the cancelled scan never ended");
             match job.poll() {

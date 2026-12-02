@@ -264,7 +264,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn wait_finish(job: &mut ExecJob) -> (Outcome, String, String) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         loop {
             if let Some(r) = job.try_finish() {
                 return r;
@@ -386,7 +386,7 @@ mod tests {
         );
         // The bound SIGKILLs the group; dropping the job is what reaps it.
         drop(job);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while !gone(pid) {
             assert!(Instant::now() < deadline, "pid {pid} is still alive");
             std::thread::sleep(Duration::from_millis(10));

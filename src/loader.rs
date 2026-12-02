@@ -495,7 +495,7 @@ mod docker_tests {
         let t = Temp::new("docker-json.log", body.as_bytes());
         let mut job = LoadJob::spawn(t.path().to_path_buf()).expect("spawn");
         let mut rows: Vec<Vec<char>> = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         loop {
             assert!(Instant::now() < deadline, "the loader did not finish");
             match job.poll(&mut rows) {
@@ -518,7 +518,7 @@ mod docker_tests {
         let t = Temp::new("plain.log", b"2026-10-30 INFO one\nINFO two\n");
         let mut job = LoadJob::spawn(t.path().to_path_buf()).expect("spawn");
         let mut rows: Vec<Vec<char>> = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         loop {
             assert!(Instant::now() < deadline, "the loader did not finish");
             match job.poll(&mut rows) {
@@ -785,7 +785,7 @@ mod tests {
 
     /// Poll until the job finishes, with a deadline. Returns every row.
     fn drain(job: &mut LoadJob) -> (Vec<Vec<char>>, bool, usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(10));
         let mut rows: Vec<Vec<char>> = Vec::new();
         let mut polls = 0usize;
         let crlf;
@@ -954,7 +954,7 @@ mod tests {
         job.cancel();
         // The worker checks the flag between reads; poll until it reports done.
         let mut job = job;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         let mut sink: Vec<Vec<char>> = Vec::new();
         loop {
             assert!(Instant::now() < deadline, "cancel did not take effect");
@@ -980,7 +980,7 @@ mod tests {
         let mut rows: Vec<Vec<char>> = Vec::new();
 
         // The first pass reads everything there is and says so.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         loop {
             assert!(Instant::now() < deadline, "the follower never caught up");
             if let Adopted::CaughtUp { .. } = job.poll(&mut rows) {
@@ -1006,7 +1006,7 @@ mod tests {
 
         f.write_all(b"ee\n").expect("write");
         f.flush().expect("flush");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while rows.len() < 3 {
             assert!(Instant::now() < deadline, "the growth never arrived");
             let _ = job.poll(&mut rows);
@@ -1016,7 +1016,7 @@ mod tests {
 
         f.write_all(b"four\nfive\n").expect("write");
         f.flush().expect("flush");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while rows.len() < 5 {
             assert!(Instant::now() < deadline, "the burst never arrived");
             let _ = job.poll(&mut rows);
@@ -1034,7 +1034,7 @@ mod tests {
         let mut job = LoadJob::spawn_follow_from(t.path().to_path_buf(), 0).expect("spawn");
         assert!(!job.caught_up(), "not before it has read anything");
         let mut rows: Vec<Vec<char>> = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         while !job.caught_up() {
             assert!(Instant::now() < deadline, "never caught up");
             let _ = job.poll(&mut rows);
@@ -1101,7 +1101,7 @@ mod tests {
             let t = Temp::new(name, &body);
             let mut job = LoadJob::spawn(t.path().to_path_buf()).expect("spawn");
             let mut sink = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
             while job.encoding.is_none() {
                 assert!(Instant::now() < deadline, "{name}: never reported");
                 job.poll(&mut sink);
@@ -1120,7 +1120,7 @@ mod tests {
         let t = Temp::new("u16.txt", &bytes);
         let mut job = LoadJob::spawn(t.path().to_path_buf()).expect("spawn");
         let mut sink = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
         loop {
             assert!(Instant::now() < deadline, "never declined");
             match job.poll(&mut sink) {

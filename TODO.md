@@ -20,7 +20,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:310`).
 - Cap the tail window for a newline-free file (`src/loader.rs:234`); notice a dead LSP server.
 - Run `cargo test` in the release job, and the ignored `tests/stale_range_sweep.rs` in CI.
-- Wall-clock test budgets (2 s, 10 s) fail under a 32-way parallel `cargo test`; they pass alone.
 
 ## Editing correctness
 

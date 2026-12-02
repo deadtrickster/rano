@@ -2863,10 +2863,16 @@ impl Editor {
     }
 
     pub(crate) fn do_goto(&mut self, text: &str) {
-        let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-        let n: usize = digits.parse().unwrap_or(1);
-        let n = n.clamp(1, self.bs().buf.row_count());
-        self.bs_mut().cursor = Pos { row: n - 1, col: 0 };
+        // `N` or `N,C`, and nothing else. Keeping every digit, as the old filter did, sent
+        // `1,2` to row 12 and `7x` to row 7. A refused position is better than a wrong one:
+        // the operator reads the status line and believes it.
+        let Some((row, col)) = parse_goto(text) else {
+            self.flash(&format!("Bad position: {}", text.trim()));
+            return;
+        };
+        let row = row.clamp(1, self.bs().buf.row_count());
+        let col = col.clamp(0, self.bs().buf.line_len(row - 1));
+        self.bs_mut().cursor = Pos { row: row - 1, col };
         self.loc_until = Some(Instant::now() + Duration::from_secs(2));
     }
 
@@ -4444,9 +4450,62 @@ impl Editor {
     }
 }
 
+/// `M-g`'s argument: `N` or `N,C`, the row 1-based and the column 0-based, with no room
+/// for anything else. `None` is a refusal the caller flashes rather than a guess, because
+/// a wrong destination looks exactly like a right one once the cursor has moved.
+fn parse_goto(text: &str) -> Option<(usize, usize)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut parts = text.split(',');
+    let row = parts.next()?.trim().parse::<usize>().ok()?;
+    let col = match parts.next() {
+        None => 0,
+        Some(c) => c.trim().parse::<usize>().ok()?,
+    };
+    // A trailing comma or a second one is a mistake about where to go, not a default.
+    if parts.next().is_some() || row == 0 {
+        return None;
+    }
+    Some((row, col))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goto_accepts_a_row_and_a_row_and_column() {
+        assert_eq!(parse_goto("12"), Some((12, 0)));
+        assert_eq!(parse_goto("3,7"), Some((3, 7)));
+        assert_eq!(parse_goto(" 4 , 2 "), Some((4, 2)));
+    }
+
+    #[test]
+    fn goto_refuses_what_is_not_a_position() {
+        // The old code filtered to digits, so every one of these went somewhere: `1,2`
+        // was row 12 and `7x` was row 7.
+        for bad in ["", " ", "0", "0,3", "7x", "1,", "1,2,3", "abc", "-4"] {
+            assert_eq!(parse_goto(bad), None, "{bad:?} is not a position");
+        }
+    }
+
+    #[test]
+    fn goto_column_lands_on_the_column_and_not_a_row_counted_from_it() {
+        let mut ed = view_ed("alpha\nbravo\ncharlie");
+        ed.do_goto("2,3");
+        assert_eq!(ed.bs().cursor, Pos { row: 1, col: 3 });
+        // Out of range is clamped, not refused: the operator asked for a place and the
+        // nearest one is what the buffer has.
+        ed.do_goto("2,900");
+        assert_eq!(ed.bs().cursor, Pos { row: 1, col: 5 });
+        // And a refusal leaves the cursor where it was.
+        let before = ed.bs().cursor;
+        ed.do_goto("1,2,3");
+        assert_eq!(ed.bs().cursor, before, "a refused goto moves nothing");
+        assert!(ed.status_text().unwrap().contains("Bad position"));
+    }
 
     fn view_ed(text: &str) -> Editor {
         let mut buf = Buffer::new();

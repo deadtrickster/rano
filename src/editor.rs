@@ -1342,7 +1342,7 @@ impl Editor {
     /// does: an item's `insertText` may be a snippet, and `insert_char` would put a
     /// raw `\n` inside a row, where the wrap table and the renderer assume one row
     /// holds no newline.
-    fn insert_str_plain(&mut self, s: &str) {
+    pub(crate) fn insert_str_plain(&mut self, s: &str) {
         if self.refuse_read_only("typing") {
             return;
         }
@@ -1351,6 +1351,11 @@ impl Editor {
             .split('\n')
             .map(|l| l.chars().collect())
             .collect();
+        // Nothing to insert is not an edit: paste has this guard, and without it an empty
+        // insert opens an undo step that undoes nothing.
+        if frags.iter().all(|f| f.is_empty()) {
+            return;
+        }
         let (first, last) = match self.sel_span() {
             Some((a, b)) => (a, b + 1),
             None => (self.bs().cursor.row, self.bs().cursor.row + 1),

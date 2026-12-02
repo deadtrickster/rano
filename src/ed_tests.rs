@@ -4007,6 +4007,16 @@ fn paste_text_strips_cr() {
     assert_eq!(lines(&ed), vec!["x", "y"]);
 }
 
+/// Nothing to insert is not an edit. `paste_text` has this guard; the insert that
+/// replaced it did not, so an empty insert opened an undo step that undoes nothing.
+#[test]
+fn an_empty_insert_records_no_undo_step() {
+    let mut ed = test_ed("abc");
+    ed.insert_str_plain("");
+    assert!(ed.bs().undo.is_empty(), "an empty insert recorded a step");
+    assert_eq!(lines(&ed), vec!["abc"]);
+}
+
 // M-| filters the selected rows through an external command.
 
 #[test]

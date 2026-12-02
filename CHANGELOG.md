@@ -39,6 +39,11 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Fixed
 
+- A file whose first bad UTF-8 byte was past the first 64 KiB opened truncated: the rows decoded
+  just before it were dropped with the last batch that never went out, the message named the bad
+  byte's offset inside its row rather than in the file, and once the three-second flash had gone
+  the document read as a whole file. Every decoded row is kept, the offset is the file's, and the
+  status line goes on saying the rest is not shown.
 - A replace pass that never ended. The walk now stops at the match it started at, and
   on any match it has already asked about, which also bounds the case where replacing
   `ab` with `aab` invents matches faster than it consumes them.

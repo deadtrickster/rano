@@ -568,9 +568,23 @@ fn m_p_previews_a_markdown_buffer_as_prose() {
 /// The table preview's rows, trimmed of the text grid's margin: the frame is what
 /// these assertions read, and the margin is another preview's business.
 fn table_rows(ed: &Editor) -> Vec<String> {
-    diff_view_text(ed)
+    // The flash is in the failure: a preview that never opened said why, and that is the
+    // first thing a reader of a red test needs.
+    let flash = ed.status_text().unwrap_or_default();
+    let view = ed
+        .diff_view
+        .as_ref()
+        .unwrap_or_else(|| panic!("no table preview opened; the flash said: {flash}"));
+    view.lines
         .iter()
-        .map(|r| r.trim_start().to_string())
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_str())
+                .collect::<String>()
+                .trim_start()
+                .to_string()
+        })
         .collect()
 }
 

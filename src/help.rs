@@ -322,8 +322,38 @@ impl Editor {
         ] {
             sections.push((title.to_string(), mode_entries(&maps, nano)));
         }
+        // The prompt line's own keys. They are answered in `prompt.rs` and bound in no keymap, so
+        // no command table lists them: a reader wanting to know what the row answers to has only
+        // this card.
+        sections.push(("Prompt line".to_string(), prompt_entries(nano)));
         cards(&sections, width)
     }
+}
+
+/// The keys the prompt line answers to, in the notation the reader writes keys in. Handled in
+/// `prompt.rs` rather than a map, so they are spelled here; the words say what the key does to
+/// the line being typed.
+fn prompt_entries(nano: crate::keymap::Notation) -> Vec<(String, String)> {
+    use crate::term::KeyCode;
+    let k = |keys: &[Key]| notation(nano, keys);
+    vec![
+        (
+            k(&[Key::plain(KeyCode::Up)]),
+            "previous search or command".to_string(),
+        ),
+        (
+            k(&[Key::plain(KeyCode::Down)]),
+            "walk back to what you were typing".to_string(),
+        ),
+        (
+            k(&[Key::plain(KeyCode::Tab)]),
+            "complete a path, then pick one".to_string(),
+        ),
+        (k(&[Key::meta('b')]), "word left".to_string()),
+        (k(&[Key::meta('f')]), "word right".to_string()),
+        (k(&[Key::meta('c')]), "search: match case".to_string()),
+        (k(&[Key::meta('r')]), "search: regex".to_string()),
+    ]
 }
 
 /// A mode's keys, every key per command joined.
@@ -434,6 +464,41 @@ mod tests {
         let title = score("write-out", "Write Out", "Save the buffer.", &t("write")).unwrap();
         let doc = score("write-out", "Write Out", "Save the buffer.", &t("buffer")).unwrap();
         assert!(title > doc);
+    }
+
+    /// The prompt line's keys are on the bindings page. They are answered in `prompt.rs` and
+    /// bound in no keymap, so nothing else would ever show them: the reader who wants to know
+    /// what the row takes has only the help page to read.
+    #[test]
+    fn the_bindings_page_lists_the_prompt_keys() {
+        use crate::buffer::Buffer;
+        let mut ed = Editor::new(Buffer::new(), crate::config::Config::default());
+        ed.text_w = 120;
+        ed.text_h = 40;
+        ed.open_page("All keys", PageKind::Bindings);
+        let page: String = ed
+            .info
+            .as_ref()
+            .expect("the page")
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .flat_map(|s| s.content.chars())
+            .collect();
+        for want in [
+            "Prompt line",
+            "<up>",
+            "<down>",
+            "TAB",
+            "M-b",
+            "M-f",
+            "M-c",
+            "M-r",
+            "word left",
+            "match case",
+        ] {
+            assert!(page.contains(want), "{want:?} is missing from:\n{page}");
+        }
     }
 
     /// The page's key bar keeps whole hints: at a narrow width it drops one rather than cutting

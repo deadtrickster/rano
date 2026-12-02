@@ -2,10 +2,10 @@
 //! parses the byte stream and routes responses to per-request channels and notifications
 //! to a channel the editor drains each tick. Only the subset rano needs is implemented.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -69,6 +69,9 @@ pub struct LspClient {
     /// conflating them desyncs the completion queue.
     completion_ids: Arc<Mutex<HashSet<u64>>>,
     rx: mpsc::Receiver<LspEvent>,
+    /// The server's own words: its stderr and its `window/logMessage`, bounded in memory
+    /// and mirrored to `RANO_LSP_LOG`. The last line is what a dead server's message says.
+    log: Arc<Mutex<ServerLog>>,
     root_uri: String,
     pub doc_uri: Option<String>,
     pub doc_path: Option<PathBuf>,
@@ -269,6 +272,103 @@ fn raw_log_line(log: &mut RawLog, dir: &str, value: &Value) {
     };
     let _ = writeln!(f, "[{dir}] {value}");
     let _ = f.flush();
+}
+
+/// How many lines of a server's stderr are kept in memory.
+const STDERR_TAIL_LINES: usize = 200;
+/// How long one kept line may be: one panic backtrace is megabytes on a single line, and
+/// it must not be the whole buffer.
+const STDERR_LINE_CHARS: usize = 500;
+
+/// The last few lines of a server's stderr, oldest dropped first. Pure - no env, no file -
+/// because the message shown when a server dies reads it, and so does its test.
+struct StderrTail {
+    lines: VecDeque<String>,
+    cap: usize,
+}
+
+impl StderrTail {
+    fn new(cap: usize) -> Self {
+        StderrTail {
+            lines: VecDeque::with_capacity(cap),
+            cap,
+        }
+    }
+
+    /// One line in, the oldest out when the tail is already full.
+    fn push(&mut self, line: &str) {
+        if self.cap == 0 {
+            return;
+        }
+        if self.lines.len() == self.cap {
+            self.lines.pop_front();
+        }
+        self.lines
+            .push_back(line.chars().take(STDERR_LINE_CHARS).collect());
+    }
+
+    fn last(&self) -> Option<&str> {
+        self.lines.back().map(String::as_str)
+    }
+
+    /// The whole tail, oldest first. Only a test reads past the last line.
+    #[cfg(test)]
+    fn lines(&self) -> &VecDeque<String> {
+        &self.lines
+    }
+}
+
+/// Where a server's own words go: the bounded tail, for the message shown when it dies,
+/// and the file `RANO_LSP_LOG` names when that is set. One per client, opened once at
+/// spawn, and shared by whatever reads the server.
+struct ServerLog {
+    tail: StderrTail,
+    file: Option<std::fs::File>,
+}
+
+impl ServerLog {
+    fn new() -> Self {
+        ServerLog {
+            tail: StderrTail::new(STDERR_TAIL_LINES),
+            file: std::env::var_os("RANO_LSP_LOG").and_then(|p| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .ok()
+            }),
+        }
+    }
+
+    /// One line from the server - its stderr, or a `window/logMessage` - to the tail and
+    /// to the file.
+    fn record(&mut self, line: &str) {
+        self.tail.push(line);
+        if let Some(f) = self.file.as_mut() {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Pump the server's stderr into the log. It has to be read whatever becomes of it: a
+/// server that fills a pipe nobody drains blocks on its next write, which is a worse
+/// silence than the one this replaces.
+fn spawn_stderr(stderr: ChildStderr, log: Arc<Mutex<ServerLog>>) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if let Ok(mut l) = log.lock() {
+                l.record(line.trim_end());
+            }
+        }
+    });
 }
 
 fn write_message(w: &mut dyn Write, value: &Value) -> std::io::Result<()> {
@@ -586,12 +686,18 @@ impl LspClient {
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // A server's stderr is the only thing that says why it died, and it used to
+            // be thrown away.
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("LSP: cannot start {bin}: {e}"))?;
 
         let stdin: ChildStdin = child.stdin.take().unwrap();
         let stdout: ChildStdout = child.stdout.take().unwrap();
+        let log = Arc::new(Mutex::new(ServerLog::new()));
+        if let Some(stderr) = child.stderr.take() {
+            spawn_stderr(stderr, log.clone());
+        }
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let completion_ids: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -605,6 +711,7 @@ impl LspClient {
             pending,
             completion_ids,
             rx,
+            log,
             root_uri: path_to_uri(root),
             doc_uri: Some(path_to_uri(doc)),
             doc_path: Some(doc.to_path_buf()),
@@ -659,12 +766,28 @@ impl LspClient {
     ) -> Result<Value, String> {
         let r = match rx.recv_timeout(timeout) {
             Ok(v) => Ok(v),
-            Err(_) => Err("LSP: server did not respond in time".into()),
+            Err(_) => Err(self.no_answer()),
         };
         if let Ok(mut m) = self.pending.lock() {
             m.remove(&id);
         }
         r
+    }
+
+    /// The message for a server that never answered, carrying its last word. A server
+    /// that died answers nothing, and its stderr is the only thing that says why: without
+    /// it every crash reads as a slow server.
+    fn no_answer(&self) -> String {
+        let last = self
+            .log
+            .lock()
+            .ok()
+            .and_then(|l| l.tail.last().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        match last {
+            Some(line) => format!("LSP: server did not respond in time (last stderr: {line})"),
+            None => "LSP: server did not respond in time".into(),
+        }
     }
 
     fn handshake(&mut self, text: &str) -> Result<(), String> {
@@ -886,6 +1009,65 @@ mod tests {
         raw_log_line(&mut log, "->", &json!({ "id": 3 }));
         assert!(!path.exists(), "the file was not opened a second time");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The stderr tail is bounded and drops the oldest first: what a dead server's message
+    /// carries is its last word, not its first.
+    #[test]
+    fn the_stderr_tail_keeps_the_last_lines() {
+        let mut t = StderrTail::new(3);
+        assert_eq!(t.last(), None, "nothing logged, nothing to say");
+        for i in 0..5 {
+            t.push(&format!("line {i}"));
+        }
+        assert_eq!(
+            t.lines().iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["line 2", "line 3", "line 4"],
+            "oldest dropped first"
+        );
+        assert_eq!(t.last(), Some("line 4"));
+        // One panic backtrace is megabytes on a single line; it cannot be the buffer.
+        let mut t = StderrTail::new(2);
+        t.push(&"x".repeat(STDERR_LINE_CHARS * 3));
+        assert_eq!(t.lines()[0].chars().count(), STDERR_LINE_CHARS);
+        // A cap of zero keeps nothing instead of growing anyway.
+        let mut t = StderrTail::new(0);
+        t.push("dropped");
+        assert_eq!(t.last(), None);
+        assert_eq!(t.lines().len(), 0);
+    }
+
+    /// The message the user sees when the server never answers carries the last line of
+    /// its stderr, which is the only thing that says why it stopped answering.
+    #[test]
+    fn a_dead_servers_last_stderr_line_reaches_the_message() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (_, rx) = mpsc::channel();
+        let mut client = test_client(rx, buf);
+        // No sender: `recv_timeout` fails at once, which is what a dead server does.
+        let (tx, answer) = mpsc::channel::<Value>();
+        drop(tx);
+        assert_eq!(
+            client
+                .wait(1, answer, Duration::from_millis(10))
+                .unwrap_err(),
+            "LSP: server did not respond in time",
+            "nothing on stderr yet"
+        );
+
+        client
+            .log
+            .lock()
+            .unwrap()
+            .tail
+            .push("thread 'main' panicked at missing config");
+        let (_, answer) = mpsc::channel::<Value>();
+        assert_eq!(
+            client
+                .wait(2, answer, Duration::from_millis(10))
+                .unwrap_err(),
+            "LSP: server did not respond in time (last stderr: thread 'main' panicked at missing config)"
+        );
     }
 
     #[test]
@@ -1114,6 +1296,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             completion_ids: Arc::new(Mutex::new(HashSet::new())),
             rx,
+            log: Arc::new(Mutex::new(ServerLog::new())),
             root_uri: "file:///tmp".into(),
             doc_uri: None,
             doc_path: None,

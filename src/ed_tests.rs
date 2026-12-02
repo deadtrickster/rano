@@ -3144,6 +3144,36 @@ fn every_keys_refusal_is_said_not_just_the_first() {
     assert!(said.contains("and 3 more on stderr"), "the rest: {said:?}");
 }
 
+/// A bad line of `config.toml` was ignored in silence: a setting that does nothing then looks
+/// exactly like one that was obeyed. Now the flash names the first with its line and counts the
+/// rest, every one is in the list startup prints to stderr, and the lines that did parse stand -
+/// a broken file costs the lines it broke, not the editor.
+#[test]
+fn a_bad_config_line_is_said_and_startup_still_happens() {
+    let cfg = config::parse_config(concat!(
+        "tab_width = wide\n",
+        "wrap = maybe\n",
+        "this is not a setting\n",
+        "tab_width = 3\n",
+    ));
+    let mut buf = crate::buffer::Buffer::new();
+    buf.set_rows(vec![vec!['x']]);
+    let ed = Editor::new(buf, cfg);
+    assert_eq!(ed.config.tab_width, 3, "the good line still counted");
+    // What stderr carries: every unusable line, each with its line number.
+    assert_eq!(ed.config.problems.len(), 3, "{:?}", ed.config.problems);
+    assert!(ed.config.problems[0].contains("config.toml:1"));
+    assert!(ed.config.problems[1].contains("config.toml:2"));
+    assert!(ed.config.problems[2].contains("config.toml:3"));
+    // What the flash says: the first, and the count of the rest.
+    let said = ed.status.as_ref().expect("a flash").text.clone();
+    assert!(
+        said.contains("tab_width needs a number"),
+        "the first: {said:?}"
+    );
+    assert!(said.contains("and 2 more on stderr"), "the rest: {said:?}");
+}
+
 /// A `[keys]` line with no `=` is refused by its line, not dropped: a silent drop is a
 /// binding the operator believes in.
 #[test]

@@ -382,6 +382,11 @@ fn run(
     for p in &ed.config.key_problems {
         eprintln!("rano: {p}");
     }
+    // And every unusable line of the file itself, same place: the flash names one, the record
+    // carries them all.
+    for p in &ed.config.problems {
+        eprintln!("rano: {p}");
+    }
     // A picture is drawn as placeholder cells a terminal may fill with garbage, so
     // M-P is refused by name where the protocol is not kitty.
     ed.push_keymap(host_map());

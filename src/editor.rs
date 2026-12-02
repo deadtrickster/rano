@@ -438,6 +438,18 @@ impl Editor {
         ed.bind_ask();
         // The operator's `[keys]` lines, after every map the editor builds itself.
         ed.apply_key_config();
+        // A line of the config this build cannot use is ignored rather than fatal, but it is not
+        // silent: the flash names the first with its line and counts the rest, and every one goes
+        // on stderr where the `[keys]` refusals already go.
+        if let Some(problem) = ed.config.problems.first().cloned() {
+            let left = ed.config.problems.len() - 1;
+            let text = if left > 0 {
+                format!("{problem} · and {left} more on stderr")
+            } else {
+                problem
+            };
+            ed.flash(&text);
+        }
         if let Some(problem) = ed.config.key_problems.first().cloned() {
             // The flash names the first and counts the rest; every one of them, with its
             // line, is on stderr, where the theme's problems already go.

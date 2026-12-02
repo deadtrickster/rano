@@ -97,7 +97,6 @@ only work around it.
 ## UX
 
 - No `^Z` suspend. Leave the alt screen, stop, restore on SIGCONT.
-- Bad config lines are ignored silently. Warn after startup.
 - Keymaps drive dispatch (`src/keys.rs:193`, `src/keymap.rs`), but the config cannot rebind a key.
 - Help does not list prompt-local keys: Up/Down history, Tab completion, `M-b`/`M-f` word motion,
   `M-C`/`M-R` (`src/help.rs`).

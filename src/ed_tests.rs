@@ -2385,6 +2385,101 @@ fn replace_all_drift() {
     assert_eq!(ed.replace_count, 2);
 }
 
+/// Answering every match has to end the replace. `Buffer::find_next` wraps, so the
+/// scan handed the first match back and asked again, forever - only Esc got out.
+/// The walk starts at the first match after the caret (`find_next` ignores the one
+/// the caret sits on), wraps through the earlier ones, and ends when it comes back.
+#[test]
+fn interactive_replace_ends_after_the_last_match() {
+    let mut ed = test_ed("aa\naa\naa");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "aa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press(&mut ed, KeyCode::Enter, Mods::NONE); // replace with nothing
+    for (i, asked) in [(1usize, 1usize), (2, 2), (0, 3)] {
+        assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+        assert_eq!(
+            ed.replace_pos,
+            Some(Pos { row: i, col: 0 }),
+            "ask {asked} landed on the wrong match"
+        );
+        press(&mut ed, KeyCode::Char('n'), Mods::NONE);
+    }
+    assert!(ed.replace.is_none(), "the replace never ended");
+    assert!(ed.prompt.is_none(), "an ask is still up");
+    assert_eq!(lines(&ed), vec!["aa", "aa", "aa"]);
+    assert!(
+        ed.status_text().unwrap().starts_with("Replaced 0"),
+        "{:?}",
+        ed.status_text()
+    );
+}
+
+/// The same walk answering yes every time: each match is asked about once and
+/// changed once, then the count says so.
+#[test]
+fn interactive_replace_yes_all_asks_each_match_once() {
+    let mut ed = test_ed("aa\naa\naa");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "aa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press_text(&mut ed, "x");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    for _ in 0..3 {
+        assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+        press(&mut ed, KeyCode::Char('y'), Mods::NONE);
+    }
+    assert_eq!(lines(&ed), vec!["x", "x", "x"]);
+    assert_eq!(ed.replace_count, 3);
+    assert!(ed.replace.is_none(), "the replace never ended");
+    assert!(
+        ed.status_text().unwrap().starts_with("Replaced 3"),
+        "{:?}",
+        ed.status_text()
+    );
+}
+
+/// Enter at an ask skips this match like `n` does. Before, Enter was neither a letter
+/// nor a cancel, so `handle_prompt_key` dropped the prompt and left `self.replace`
+/// set: an ask with no prompt and a replace nothing can answer.
+#[test]
+fn replace_ask_enter_skips_the_match() {
+    let mut ed = test_ed("aa\naa");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "aa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(ed.replace_pos, Some(Pos { row: 1, col: 0 }));
+    press(&mut ed, KeyCode::Enter, Mods::NONE); // skip row 1
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+    // Skipped, not sat on: the caret is past the match Enter was answered at.
+    assert_eq!(ed.bs().cursor, Pos { row: 1, col: 2 });
+    assert_eq!(ed.replace_pos, Some(Pos { row: 0, col: 0 }));
+    press(&mut ed, KeyCode::Enter, Mods::NONE); // skip row 0, which comes back to row 1
+    assert!(ed.replace.is_none(), "the replace never ended");
+    assert!(ed.prompt.is_none(), "an ask is still up");
+    assert_eq!(lines(&ed), vec!["aa", "aa"]);
+}
+
+/// A stray letter still ends the replace, and Backspace or an arrow must not: the
+/// ask is a one-key question, and a mis-hit should not lose the walk.
+#[test]
+fn replace_ask_ignores_editing_keys() {
+    let mut ed = test_ed("aa\naa");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "aa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    let pos = ed.replace_pos;
+    press(&mut ed, KeyCode::Backspace, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+    assert_eq!(ed.replace_pos, pos, "Backspace moved the ask");
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+    assert_eq!(ed.replace_pos, pos, "an arrow moved the ask");
+    assert_eq!(lines(&ed), vec!["aa", "aa"]);
+}
+
 // didChange is debounced: the flag clears only after the 300 ms window.
 
 #[test]

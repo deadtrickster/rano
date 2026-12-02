@@ -38,12 +38,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   `:268`) and ignores the `M-C`/`M-R` toggles that search honours through `search::Matcher`
   (`src/search_ctrl.rs:69`). Decided earlier: replace stays literal. Then at least flash a notice
   when replace starts with `search_regex` on. Revisit driving replace from `Matcher`.
-- Interactive replace never ends. `Buffer::find_next` wraps (`src/buffer.rs:470`), so `n` on the
-  last match returns to the first. Remember the start and stop with "Replaced N" on reaching it.
-- ReplaceAsk drops the prompt on any non-char key and leaves `self.replace` set (bare `return;`
-  at `src/prompt.rs:199`). Restore `p` as the Confirm* arms do, or cancel the replace.
-- Completion insert can put a raw `\n` in a row. `insert_str_plain` (`src/editor.rs:1538`)
-  calls `insert_char` per char. Split on `\n` as paste does.
 - `^R` into a non-empty buffer overwrites its `crlf` and `encoding` with the inserted file's
   (`src/editor.rs:3899`). Keep the buffer's. Decide whether mixed EOLs are refused or normalised.
 - `justify` counts chars, not display columns, and drops the indent (`src/editor.rs:4254`).
@@ -53,8 +47,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - `match_bracket` knows 3 pairs, looks ahead 5 chars and ignores strings and comments
   (`src/editor.rs:2762`). Skip string and comment nodes using the parse, fall back to the
   innermost enclosing pair.
-- `do_goto` keeps every digit, so `1,2` goes to 12 (`src/editor.rs:2861`). Parse `N[,C]` and
-  flash on anything else.
 
 ## LSP
 

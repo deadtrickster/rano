@@ -209,6 +209,7 @@ impl Editor {
             PromptKind::ReplaceAsk => {
                 if cancel {
                     self.replace = None;
+                    self.replace_pos = None;
                     self.flash("Replace cancelled");
                     return;
                 }
@@ -216,6 +217,16 @@ impl Editor {
                     self.answer_replace_ask(c);
                     return;
                 }
+                // Enter skips this match, the way `n` does: a bare Return at an ask
+                // should move on, not sit on the same match.
+                if key.code == KeyCode::Enter {
+                    self.answer_replace_ask('n');
+                    return;
+                }
+                // Anything else (Backspace, the arrows, M-b) leaves the ask up, the way
+                // the Confirm* arms do. `p` came in by value, so not restoring it here
+                // closes the prompt and leaves `replace` set with nothing to answer.
+                self.prompt = Some(p);
                 return;
             }
             _ => {}
@@ -273,6 +284,7 @@ impl Editor {
                             self.replace = Some(ReplaceState {
                                 find: p.text,
                                 with: String::new(),
+                                start: None,
                             });
                             self.prompt = Some(Prompt {
                                 kind: PromptKind::ReplaceWith,
@@ -286,6 +298,9 @@ impl Editor {
                             st.with = p.text.clone();
                         }
                         self.replace_count = 0;
+                        // The first ask has no previous match to compare against. A stale
+                        // one from an earlier replace would end this one immediately.
+                        self.replace_pos = None;
                         self.next_replace_ask();
                     }
                     PromptKind::GoTo => self.do_goto(&p.text),

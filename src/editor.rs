@@ -4575,16 +4575,28 @@ fn parse_goto(text: &str) -> Option<(usize, usize)> {
         return None;
     }
     let mut parts = text.split(',');
-    let row = parts.next()?.trim().parse::<usize>().ok()?;
+    let row = parts.next()?.trim();
     let col = match parts.next() {
-        None => 0,
-        Some(c) => c.trim().parse::<usize>().ok()?,
+        None => "0",
+        Some(c) => c.trim(),
     };
+    // Digits and nothing else: `usize::parse` also takes a leading `+`, and `+5` is not
+    // a line anyone means to go to.
+    if !is_digits(row) || !is_digits(col) {
+        return None;
+    }
+    let (row, col) = (row.parse::<usize>().ok()?, col.parse::<usize>().ok()?);
     // A trailing comma or a second one is a mistake about where to go, not a default.
     if parts.next().is_some() || row == 0 {
         return None;
     }
     Some((row, col))
+}
+
+/// Written in digits and nothing else. Empty does not count: `usize::parse` refuses it
+/// anyway, and the caller's refusal is the same flash either way.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -4602,7 +4614,9 @@ mod tests {
     fn goto_refuses_what_is_not_a_position() {
         // The old code filtered to digits, so every one of these went somewhere: `1,2`
         // was row 12 and `7x` was row 7.
-        for bad in ["", " ", "0", "0,3", "7x", "1,", "1,2,3", "abc", "-4"] {
+        for bad in [
+            "", " ", "0", "0,3", "7x", "1,", "1,2,3", "abc", "-4", "+5", "3,+7",
+        ] {
             assert_eq!(parse_goto(bad), None, "{bad:?} is not a position");
         }
     }

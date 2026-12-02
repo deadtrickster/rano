@@ -39,7 +39,7 @@ prints them nano's way (^X, M-X). The keys do not change.
 | `M-u` / `C-z` | Undo. Runs of the same action coalesce into one step |
 | `M-e` / `M-z` | Redo |
 | `C-j` / `<f10>` | Re-wrap the paragraph to the window width |
-| `M-r` / `<f9>` | Sort the marked lines, or the whole buffer |
+| `M-r` / `<f9>` | Sort the marked rows, or the whole buffer. Only rows the selection covers whole; says `Nothing to sort` when that is fewer than two |
 | `C-t` / `<f6>` | Run a shell command. Its stdout is inserted below the cursor when it finishes. It runs in the background; `ESC` stops it |
 | `M-|` | Filter the marked lines through a shell command. It runs in the background, with 60 s to answer; `ESC` stops it |
 
@@ -63,7 +63,7 @@ prints them nano's way (^X, M-X). The keys do not change.
 | `C-b` | Where was |
 | `M-f` | Jump to the next match of the last search |
 | `M-b` | Jump to the previous match |
-| `C-\` / `<f4>` | Replace. `y` / `n` / `a` / `q` per match, `a` replaces from the cursor on |
+| `C-\` / `<f4>` | Replace. `y` / `n` / `a` / `q` per match, Enter skips the one it is on, `a` replaces from the cursor on. One pass: it ends when the scan comes back to where it began |
 
 In the search prompt `M-c` toggles case sensitivity and `M-r` toggles regex, each saying so on
 the status row. Those two are the prompt's own; elsewhere `M-c` copies the file and `M-r` sorts.
@@ -79,7 +79,7 @@ the status row. Those two are the prompt's own; elsewhere `M-c` copies the file 
 | `<pgup>` / `<pgdn>` | Up / down a page |
 | `C-<left>` / `C-<right>`, `M-<left>` / `M-<right>` | Previous / next word |
 | `C-/` / `<f11>` | Go to a line, and a column |
-| `M-]` | Jump to the bracket matching the one at the cursor |
+| `M-]` | Jump to the bracket matching the one at the cursor, or - on no bracket - to the opening bracket of the innermost pair around it |
 | `C-c` | Say where the cursor is |
 
 ## Code

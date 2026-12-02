@@ -3485,7 +3485,14 @@ impl Editor {
 
     /// Open `path` as a folder listing — the dired: read-only, `RET` enters what
     /// the cursor is on, and unsaved edits are never thrown away for it.
+    ///
+    /// Every door to a folder comes through here, and the shipped dired is asked at this
+    /// one door, so `RET` into a subfolder and the command line agree whose listing is on
+    /// screen. `dirview` is the fallback: no plugin, no answer, the Rust listing.
     pub fn open_dir(&mut self, path: &Path) -> bool {
+        if self.ask_providers(path) {
+            return true;
+        }
         let rows = match crate::dirview::rows(path) {
             Ok(rows) => rows,
             Err(e) => {
@@ -4095,14 +4102,15 @@ impl Editor {
             self.set_current(i);
             return true;
         }
+        // A folder is the dired's door, and `open_dir` is where the hooks are asked about
+        // it - once, so a folder is never listed by a plugin and then redrawn by `dirview`.
+        if path.is_dir() {
+            return self.open_dir(&path);
+        }
         // A provider hook asks first; the config's plugin before the builtins, so
         // none shadows it.
         if self.ask_providers(&path) {
             return true;
-        }
-        // A folder opens as a listing: typing a directory should show what is in it.
-        if path.is_dir() {
-            return self.open_dir(&path);
         }
         // A `.log` opens in log mode, a load that reads it on the next tick, so a
         // huge log is never read whole into a buffer.

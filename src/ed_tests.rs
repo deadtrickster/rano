@@ -1425,6 +1425,11 @@ fn a_folder_that_is_not_there_says_so_and_changes_nothing() {
 /// A WAT plugin for the editor tests: `hook` answers a fixed text, without a wasm
 /// toolchain.
 fn wat_hook(hook: &str, out: &str) -> Vec<u8> {
+    wat_hook_arity(hook, out, "i32 i32")
+}
+
+/// The same, at the arity the hook is called at: `on_open` takes two, `provider_open` four.
+fn wat_hook_arity(hook: &str, out: &str, params: &str) -> Vec<u8> {
     let mut body = String::new();
     for (i, b) in out.bytes().enumerate() {
         body.push_str(&format!(
@@ -1438,7 +1443,7 @@ fn wat_hook(hook: &str, out: &str) -> Vec<u8> {
             (memory (export "memory") 4)
             (func (export "rano_abi") (result i32) i32.const 1)
             (func (export "rano_alloc") (param i32) (result i32) i32.const 1024)
-            (func (export "{hook}") (param i32 i32) (result i32)
+            (func (export "{hook}") (param {params}) (result i32)
               {body}
               (i32.store (i32.const 2048) (i32.const 1024))
               (i32.store (i32.const 2052) (i32.const {n}))
@@ -1446,6 +1451,20 @@ fn wat_hook(hook: &str, out: &str) -> Vec<u8> {
         n = out.len()
     );
     wat::parse_str(&src).expect("valid wat")
+}
+
+/// A `provider_open` that fails: the block it answers with is past its own memory, which
+/// the host reads as an errored hook rather than as an answer.
+fn wat_provider_fails() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+            (memory (export "memory") 4)
+            (func (export "rano_abi") (result i32) i32.const 1)
+            (func (export "rano_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "provider_open") (param i32 i32 i32 i32) (result i32)
+              i32.const 1048576))"#,
+    )
+    .expect("valid wat")
 }
 
 /// The open hook: the hook's answer is the text, and opening is a reading, not an
@@ -1601,6 +1620,152 @@ fn a_folder_opens_through_the_typescript_plugin() {
     press(&mut ed, KeyCode::Enter, Mods::NONE);
     assert!(ed.bs().dir.is_none(), "a file opens as a file");
     assert_eq!(lines(&ed), vec!["one"]);
+}
+
+/// The dired ships: with a scripts folder nobody configured, an opened folder is the
+/// builtin's listing, and it is unpacked where a person can see and replace it.
+#[test]
+fn the_shipped_dired_lists_a_folder_with_no_config() {
+    let d = temp_dir("builtin_dired");
+    let scripts = d.0.join("scripts");
+    let folder = d.0.join("folder");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    fs::write(folder.join("one.txt"), "x").unwrap();
+    let mut ed = test_ed("");
+    ed.text_h = 20;
+    ed.load_builtins_from(&scripts);
+    assert!(ed.open_dir(&folder), "a folder is an open");
+    assert_eq!(lines(&ed), vec!["sub/", "one.txt"]);
+    assert!(ed.bs().dir.is_some(), "the listing keys stay on");
+    assert!(ed.bs().read_only, "a listing is a view, not a document");
+    // Whose listing it is: a provider answered, so the status is the view's rather than
+    // `dirview`'s entry count. The two listings are the same rows; only the door differs.
+    let status = ed.status_text().unwrap_or_default();
+    assert!(
+        status.contains("(view)"),
+        "the builtin did not answer: {status}"
+    );
+    assert!(
+        crate::builtin::builtin_dir(&scripts)
+            .join("dired.wasm")
+            .is_file(),
+        "the shipped dired was not unpacked"
+    );
+}
+
+/// One door, so a folder stays the builtin's the whole time it is open: `RET` into a
+/// subfolder, `-` to the parent and `r` to refresh are all `open_dir`.
+#[test]
+fn a_folder_opened_from_a_listing_stays_the_builtin_s() {
+    let d = temp_dir("builtin_dired_nav");
+    let scripts = d.0.join("scripts");
+    let folder = d.0.join("folder");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    fs::write(folder.join("sub").join("deep.txt"), "x").unwrap();
+    fs::write(folder.join("one.txt"), "x").unwrap();
+    let mut ed = test_ed("");
+    ed.text_h = 20;
+    ed.load_builtins_from(&scripts);
+    assert!(ed.open_dir(&folder));
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(
+        ed.bs().buf.name.as_deref(),
+        Some(folder.join("sub").as_path()),
+        "RET entered the subfolder"
+    );
+    let status = ed.status_text().unwrap_or_default();
+    assert!(
+        status.contains("(view)"),
+        "the subfolder went to `dirview`: {status}"
+    );
+    press(&mut ed, KeyCode::Char('-'), Mods::NONE);
+    assert_eq!(ed.bs().buf.name.as_deref(), Some(folder.as_path()));
+    let status = ed.status_text().unwrap_or_default();
+    assert!(
+        status.contains("(view)"),
+        "the parent went to `dirview`: {status}"
+    );
+    press(&mut ed, KeyCode::Char('r'), Mods::NONE);
+    assert_eq!(lines(&ed), vec!["sub/", "one.txt"]);
+    let status = ed.status_text().unwrap_or_default();
+    assert!(
+        status.contains("(view)"),
+        "the refresh went to `dirview`: {status}"
+    );
+}
+
+/// The fallback, first shape: a `built-in/dired.wasm` that will not compile - corrupt
+/// bytes, or one its owner edited into nonsense - is named once, and the folder still
+/// opens as the Rust listing.
+#[test]
+fn a_broken_dired_builtin_still_opens_the_rust_listing() {
+    let d = temp_dir("dired_broken");
+    let scripts = d.0.join("scripts");
+    let folder = d.0.join("folder");
+    let at = crate::builtin::builtin_dir(&scripts);
+    fs::create_dir_all(&at).unwrap();
+    fs::write(at.join("dired.wasm"), b"not wasm at all").unwrap();
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    let mut ed = test_ed("");
+    ed.text_h = 20;
+    ed.load_builtins_from(&scripts);
+    let note = ed.plugin_note.clone().unwrap_or_default();
+    assert!(
+        note.contains("dired.wasm"),
+        "the broken builtin was not named: {note}"
+    );
+    assert!(
+        ed.open_dir(&folder),
+        "a broken builtin is not a failed open"
+    );
+    assert_eq!(lines(&ed), vec!["sub/"], "the rust listing is what opened");
+    assert!(ed.bs().dir.is_some(), "and it is still a dired");
+}
+
+/// The fallback, second shape: the hook was asked and failed. That is a note and the Rust
+/// listing, never an empty buffer.
+#[test]
+fn a_failing_folder_provider_leaves_the_rust_listing() {
+    let d = temp_dir("dired_hook_err");
+    std::fs::create_dir_all(d.0.join("sub")).unwrap();
+    let mut ed = test_ed("");
+    ed.text_h = 20;
+    ed.set_plugin_bytes(&wat_provider_fails(), PathBuf::from("bad_dired.wasm"));
+    assert!(ed.open_dir(&d.0), "a failed hook is not a failed open");
+    assert_eq!(lines(&ed), vec!["sub/"], "the rust listing is what opened");
+    let status = ed.status_text().unwrap_or_default();
+    assert!(
+        status.contains("opened the usual way"),
+        "the failed hook was not said: {status}"
+    );
+}
+
+/// A dired of the reader's own, dropped in `scripts/`, is asked before the shipped one and
+/// is a file the unpacking never writes to: the builtin lives in `built-in/`, beside it.
+#[test]
+fn a_dired_of_your_own_is_asked_before_the_shipped_one() {
+    let d = temp_dir("dired_shadow");
+    let scripts = d.0.join("scripts");
+    let folder = d.0.join("folder");
+    fs::create_dir_all(&scripts).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("one.txt"), "x").unwrap();
+    let mine = scripts.join("dired.wasm");
+    let own = wat_hook_arity("provider_open", "mine\n", "i32 i32 i32 i32");
+    fs::write(&mine, &own).unwrap();
+    let mut ed = test_ed("");
+    ed.text_h = 20;
+    ed.load_scripts_from(&scripts);
+    ed.load_builtins_from(&scripts);
+    assert!(ed.open_dir(&folder));
+    assert_eq!(lines(&ed), vec!["mine"], "the reader's own answers first");
+    assert_eq!(fs::read(&mine).unwrap(), own, "never overwritten");
+    assert!(
+        crate::builtin::builtin_dir(&scripts)
+            .join("dired.wasm")
+            .is_file(),
+        "the shipped one goes beside it, not over it"
+    );
 }
 
 /// The manual is `docs/*.md`, or the build is stale: the text is rebuilt from the

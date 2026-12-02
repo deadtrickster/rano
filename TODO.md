@@ -162,8 +162,6 @@ Engine is wasmtime (decided). No file watching or mtime polling (decided).
 - Bus service, config `bus = true`: name `dev.rano.Editor`, object `/dev/rano/Editor`, interface
   `dev.rano.Plugin1`, methods `Reload()`, `Status()`, `Open(path)`, shipped as a builtin script.
   Measure `zbus` against a Unix socket with the same three messages first.
-- Ship the dired as a builtin. `builtin::ALL` (`src/builtin.rs:50`) has only `MANUAL` and `PDF`.
-  The Rust `dirview` stays the fallback (decided).
 
 ## Agent UI (`src/agent/tree_list.rs`)
 

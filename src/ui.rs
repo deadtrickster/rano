@@ -26,9 +26,10 @@ fn band(buf: &mut Buffer, r: Rect, line: Line, style: Style) {
 }
 
 /// The prompt row, nano-style: the label sits fixed at column 0 and only the
-/// answer scrolls. Returns the row text and the cursor's column.
-fn prompt_text(p: &Prompt, width: usize) -> (String, usize) {
-    let label = prompt_label(p.kind);
+/// answer scrolls. `label` comes from [`prompt_label`], which reads the editor's search
+/// toggles, so it is recomputed with every frame rather than when the prompt opened.
+/// Returns the row text and the cursor's column.
+fn prompt_text(p: &Prompt, width: usize, label: &str) -> (String, usize) {
     let label_len = label.chars().count();
     let avail = width.saturating_sub(label_len + 1);
     let chars: Vec<char> = p.text.chars().collect();
@@ -847,7 +848,11 @@ fn draw_in_alone(buf: &mut Buffer, area: Rect, ed: &Editor, foot_only: bool) -> 
                     }
                 }
             }
-            let (text, _) = prompt_text(p, width as usize);
+            let (text, _) = prompt_text(
+                p,
+                width as usize,
+                &prompt_label(p.kind, ed.search_case_sensitive, ed.search_regex),
+            );
             let mut s: Vec<char> = text.chars().collect();
             s.resize(width as usize, ' ');
             put(
@@ -944,7 +949,11 @@ fn draw_in_alone(buf: &mut Buffer, area: Rect, ed: &Editor, foot_only: bool) -> 
             cursor_at((col as u16).min(width.saturating_sub(1)), status_row);
         } else if ed.info.is_none() && ed.picker.is_none() && ed.diff_view.is_none() {
             if let Some(p) = &ed.prompt {
-                let (_, col) = prompt_text(p, width as usize);
+                let (_, col) = prompt_text(
+                    p,
+                    width as usize,
+                    &prompt_label(p.kind, ed.search_case_sensitive, ed.search_regex),
+                );
                 cursor_at((col as u16).min(width.saturating_sub(1)), status_row);
             } else {
                 let cy = if ed.wrap {
@@ -2036,6 +2045,44 @@ mod tests {
             .collect();
         assert!(line.starts_with("Search: ab"), "{line:?}");
         assert_eq!(t.cursor, Some((PANE.x + 10, row)));
+    }
+
+    /// The search label is built when the row is drawn, not when the prompt opened: `M-C` with
+    /// the prompt already open changes it, and the caret moves with the longer label.
+    #[test]
+    fn the_search_label_shows_a_toggle_pressed_while_the_prompt_is_open() {
+        let mut e = ed("text");
+        e.set_area(PANE.into());
+        e.prompt = Some(Prompt {
+            kind: crate::prompt::PromptKind::Search,
+            text: "ab".into(),
+            cursor: 2,
+        });
+        let row = |e: &Editor| {
+            let t = draw_pane(e);
+            let y = PANE.y + PANE.height - 3;
+            let text: String = (PANE.x..PANE.right())
+                .map(|x| t[(x, y)].symbol.as_str().to_string())
+                .collect();
+            (text, t.cursor)
+        };
+        assert!(row(&e).0.starts_with("Search: ab"), "{:?}", row(&e).0);
+        e.handle_key(crate::term::KeyEvent::alt(crate::term::KeyCode::Char('c')));
+        let (line, cur) = row(&e);
+        assert!(line.starts_with("Search [case]: ab"), "{line:?}");
+        assert_eq!(
+            cur,
+            Some((PANE.x + 17, PANE.y + PANE.height - 3)),
+            "the caret followed the longer label"
+        );
+        e.handle_key(crate::term::KeyEvent::alt(crate::term::KeyCode::Char('r')));
+        let (line, _) = row(&e);
+        assert!(line.starts_with("Search [case] [re]: ab"), "{line:?}");
+        // And off again, both of them: nothing sticks to a label that no longer means it.
+        e.handle_key(crate::term::KeyEvent::alt(crate::term::KeyCode::Char('c')));
+        e.handle_key(crate::term::KeyEvent::alt(crate::term::KeyCode::Char('r')));
+        let (line, _) = row(&e);
+        assert!(line.starts_with("Search: ab"), "{line:?}");
     }
 
     #[test]

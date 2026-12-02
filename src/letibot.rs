@@ -1831,7 +1831,8 @@ mod tests {
         daemon
             .write_all(b"{\"frame\":\"features\",\"accepted\":[\"queue_prompt_v1\"]}\n")
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now()
+            + crate::timing::wait_budget(std::time::Duration::from_secs(5));
         while !client.queue_prompt_accepted() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

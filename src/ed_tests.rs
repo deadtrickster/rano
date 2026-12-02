@@ -3559,7 +3559,7 @@ fn jump_next_diag_empty_flashes() {
 // records none.
 
 fn poll_until(ed: &mut Editor, done: impl Fn(&Editor) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     while !done(ed) {
         assert!(Instant::now() < deadline, "job did not finish in time");
         std::thread::sleep(Duration::from_millis(10));
@@ -3607,7 +3607,7 @@ fn status_shows_running_command() {
 /// Until the process is gone AND reaped: `kill(pid, 0)` answers 0 for a zombie, so this is
 /// also the proof that `ExecJob::drop` waited rather than orphaned.
 fn wait_until_gone(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     while unsafe { libc::kill(pid as i32, 0) } == 0 {
         assert!(
             Instant::now() < deadline,
@@ -3691,7 +3691,7 @@ fn quitting_stops_a_running_command() {
 
 /// The pid a running command has written to a file, once it gets there.
 fn poll_pid_file(path: &std::path::Path) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     loop {
         if let Ok(text) = fs::read_to_string(path)
             && let Ok(pid) = text.trim().parse::<u32>()
@@ -4116,7 +4116,7 @@ fn replacing_an_exited_exec_never_says_stopped() {
 /// Spin until the job in the slot has a child that is gone. Polling `try_wait` rather
 /// than sleeping a fixed time, so a loaded machine costs time and not a red test.
 fn wait_child_exited(ed: &mut Editor) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     loop {
         let running = ed
             .bs_mut()
@@ -4658,7 +4658,7 @@ fn send_command_gets_the_event_as_json_and_in_its_environment() {
         ask: None,
     };
     assert_eq!(send(&e).unwrap(), "Sent line 4, column 2");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     while !out.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -6341,7 +6341,7 @@ fn a_tail_follows_the_growth() {
         .expect("append");
     writeln!(f, "line 6").expect("write");
     f.flush().expect("flush");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     while lines(&ed).len() < 6 {
         assert!(Instant::now() < deadline, "the growth never arrived");
         ed.load_poll();
@@ -6356,7 +6356,7 @@ fn a_tail_follows_the_growth() {
     writeln!(f, "line 7").expect("write");
     writeln!(f, "line 8").expect("write");
     f.flush().expect("flush");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     while lines(&ed).len() < 8 {
         assert!(Instant::now() < deadline, "the burst never arrived");
         ed.load_poll();
@@ -6393,7 +6393,7 @@ fn a_follow_leaves_a_scrolled_away_view_alone() {
         .expect("append");
     writeln!(f, "line {}", n + 1).expect("write");
     f.flush().expect("flush");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     while lines(&ed).len() < want {
         assert!(Instant::now() < deadline, "the growth never arrived");
         ed.load_poll();
@@ -6572,7 +6572,7 @@ fn a_tail_does_not_parse_rows_past_the_settled_boundary() {
         .expect("append");
     writeln!(f, "fn main() {{}}").expect("write");
     f.flush().expect("flush");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::timing::wait_budget(Duration::from_secs(5));
     while lines(&ed).len() < settled + 1 {
         assert!(Instant::now() < deadline, "the growth never arrived");
         ed.load_poll();

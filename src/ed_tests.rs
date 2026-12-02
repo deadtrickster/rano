@@ -5682,7 +5682,7 @@ fn the_extended_wrap_table_agrees_with_a_full_rebuild() {
         // Now the same buffer, forced down the full-rebuild path.
         ed.bs_mut().wrap_extend_from = None;
         ed.bs_mut().wrap_lines = 0;
-        ed.bs_mut().wrap_dirty_row = None;
+        ed.bs_mut().wrap_edit = None;
         ed.ensure_wrap_prefix();
         assert_eq!(
             ed.bs().wrap_prefix.snapshot(),
@@ -5726,7 +5726,7 @@ fn the_incremental_wrap_table_agrees_with_a_full_rebuild() {
             "row {row}: one edited row moved another row's visual row"
         );
         // The same buffer, forced down the full-rebuild path.
-        ed.bs_mut().wrap_dirty_row = None;
+        ed.bs_mut().wrap_edit = None;
         ed.bs_mut().wrap_lines = 0;
         ed.ensure_wrap_prefix();
         assert_eq!(
@@ -5767,6 +5767,7 @@ fn the_wrap_table_answers_what_a_full_rebuild_answers() {
         Type(usize, char),
         Backspace(usize),
         Newline(usize),
+        Delete(usize, bool),
         SetRow(usize, Vec<char>),
         InsertRow(usize, Vec<char>),
         RemoveRow(usize),
@@ -5783,6 +5784,7 @@ fn the_wrap_table_answers_what_a_full_rebuild_answers() {
                 .prop_map(|(row, ch)| Op::Type(row, ch)),
             (0..12usize).prop_map(Op::Backspace),
             (0..12usize).prop_map(Op::Newline),
+            (0..12usize, any::<bool>()).prop_map(|(row, end)| Op::Delete(row, end)),
             (0..12usize, a_row()).prop_map(|(row, chars)| Op::SetRow(row, chars)),
             (0..12usize, a_row()).prop_map(|(row, chars)| Op::InsertRow(row, chars)),
             (0..12usize).prop_map(Op::RemoveRow),
@@ -5821,6 +5823,15 @@ fn the_wrap_table_answers_what_a_full_rebuild_answers() {
                 });
                 ed.bs_mut().cursor = p;
                 ed.newline();
+            }
+            // One row's character, or the join with the next row when the cursor sits at the end.
+            Op::Delete(row, end) => {
+                let p = ed.bs().buf.clamp(Pos {
+                    row: at(*row),
+                    col: if *end { usize::MAX } else { 0 },
+                });
+                ed.bs_mut().cursor = p;
+                ed.delete_at();
             }
             Op::SetRow(row, chars) => {
                 let row = at(*row);
@@ -5936,6 +5947,101 @@ fn the_wrap_table_answers_what_a_full_rebuild_answers() {
             Ok(())
         })
         .expect("the table must answer what a full rebuild answers");
+}
+
+/// A row's geometry is stored per row, so an edit that only moves rows must not measure them
+/// again. A lie in one of those rows is kept by a move and overwritten by a rebuild, which is
+/// the only way a test can see which of the two ran.
+#[test]
+fn enter_moves_the_rows_below_the_split_without_measuring_them() {
+    let text: String = (0..40).map(|i| format!("row {i}\n")).collect();
+    let mut ed = test_ed(&text);
+    ed.show_line_numbers = false;
+    ed.text_w = 12;
+    ed.ensure_wrap_prefix();
+    ed.bs_mut().wrap_rows[30].w = 999;
+
+    ed.bs_mut().cursor = Pos { row: 5, col: 2 };
+    ed.newline();
+    ed.ensure_wrap_prefix();
+
+    assert_eq!(
+        ed.bs().wrap_rows[31].w,
+        999,
+        "Enter measured a row below the split instead of moving it"
+    );
+}
+
+#[test]
+fn joining_two_rows_moves_the_rows_below_without_measuring_them() {
+    let text: String = (0..40).map(|i| format!("row {i}\n")).collect();
+    let mut ed = test_ed(&text);
+    ed.show_line_numbers = false;
+    ed.text_w = 12;
+    ed.ensure_wrap_prefix();
+    ed.bs_mut().wrap_rows[30].w = 999;
+
+    ed.bs_mut().cursor = Pos { row: 5, col: 0 };
+    ed.backspace();
+    ed.ensure_wrap_prefix();
+
+    assert_eq!(
+        ed.bs().wrap_rows[29].w,
+        999,
+        "Backspace measured a row below the join instead of moving it"
+    );
+}
+
+/// Backspacing a one-character row empties it, and the buffer drops the row: the same move, one
+/// row shorter out of the middle of the file.
+#[test]
+fn a_row_that_backspace_removed_costs_the_rows_below_a_move() {
+    let mut rows: Vec<String> = (0..40).map(|_| "x".repeat(12)).collect();
+    rows[5] = "z".to_string();
+    let mut ed = test_ed(&rows.join("\n"));
+    ed.show_line_numbers = false;
+    ed.text_w = 12;
+    ed.ensure_wrap_prefix();
+    ed.bs_mut().wrap_rows[30].w = 999;
+
+    ed.bs_mut().cursor = Pos { row: 5, col: 1 };
+    ed.backspace();
+    ed.ensure_wrap_prefix();
+
+    assert_eq!(
+        ed.bs().buf.row_count(),
+        39,
+        "the emptied row should be gone"
+    );
+    assert_eq!(
+        ed.bs().wrap_rows[29].w,
+        999,
+        "Backspace measured a row below the row it removed"
+    );
+}
+
+/// The table is patched for the edit it was told about, and only that one. Two rows changing
+/// with no frame between them means the first one's row is not in the table, so it must be
+/// rebuilt rather than patched from an edit that only names the second.
+#[test]
+fn a_second_edit_before_a_frame_rebuilds_the_table() {
+    let text: String = (0..20).map(|_| format!("{}\n", "x".repeat(12))).collect();
+    let mut ed = test_ed(&text);
+    ed.show_line_numbers = false;
+    ed.text_w = 12;
+    ed.ensure_wrap_prefix();
+
+    for row in [1, 9] {
+        ed.bs_mut().cursor = Pos { row, col: 0 };
+        ed.insert_char('y');
+    }
+    ed.ensure_wrap_prefix();
+
+    assert_eq!(
+        ed.bs().wrap_prefix.snapshot(),
+        ed.wrap_prefix_reference(),
+        "the table patched the second edit and kept a stale entry for the first"
+    );
 }
 
 /// Every visual row maps back to the buffer row it is a part of, and forward again: the two

@@ -71,6 +71,9 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Changed
 
+- Enter, Backspace and Delete no longer measure every row's wrap in a huge file. Only the
+  rows the edit rewrote are measured, and the rows below them move: 98.7 ms down to 5.2 ms
+  for a newline at 2.6M rows.
 - `wasmtime` 49.0.3 to 49.0.7 and `rustix` 1.1.5 to 1.1.6: thirteen RustSec
   vulnerabilities against wasmtime and one unsound advisory against rustix.
 

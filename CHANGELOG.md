@@ -70,6 +70,8 @@ Changes since `v0.11.0`, all of them on `master`.
 - Inserting nothing recorded an undo step.
 - Panel: a refused queued prompt gives back the whole act, not the words alone; a place
   that cannot be sent is not a chip; a quick ask says why it refused.
+- `docs/keys.md` still listed `C-z` as undo after it became suspend. Undo now reads `M-u`
+  alone, and `C-z` is on the host's page with what it does.
 
 ### Changed
 

@@ -36,7 +36,7 @@ prints them nano's way (^X, M-X). The keys do not change.
 | `DEL` / `C-h` | Delete the character before the cursor |
 | `<delete>` | Delete the character under the cursor |
 | `C-d` | Delete the character under the cursor into the cutbuffer |
-| `M-u` / `C-z` | Undo. Runs of the same action coalesce into one step |
+| `M-u` | Undo. Runs of the same action coalesce into one step |
 | `M-e` / `M-z` | Redo |
 | `C-j` / `<f10>` | Re-wrap the paragraph to the window width |
 | `M-r` / `<f9>` | Sort the marked rows, or the whole buffer. Only rows the selection covers whole; says `Nothing to sort` when that is fewer than two |
@@ -135,6 +135,7 @@ marker.
 |---|---|
 | `M-s` | Send the file, cursor and selection to `send_command` (see [embedding](embedding.md)) |
 | `M-v` | Install the newer release the startup check found |
+| `C-z` | Suspend: the terminal is handed back whole and rano stops. `fg` puts it back, repainted |
 
 ## Quick asks
 

@@ -16,7 +16,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - Split `write_file` into the bytes to write (formatted and hooked on a clone) and the state after
   success; replace `quit_after_save`/`close_after_save` with one enum.
 - Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:310`).
-- Run `cargo test` in the release job, and the ignored `tests/stale_range_sweep.rs` in CI.
 
 ## Editing correctness
 

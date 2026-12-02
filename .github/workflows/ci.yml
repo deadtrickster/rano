@@ -83,6 +83,16 @@ jobs:
       - name: Release build
         run: cargo build --release
 
+      # The sweep that found the stale-range panic is deliberately `#[ignore]`d:
+      # 50 s of debug makes a local `cargo test` something to dread. It still
+      # compiles with every test build, so it cannot rot; here it is paid once,
+      # in the profile that makes it 14 s. `--test` selects this binary alone
+      # because the rest of the ignored set is measurements and documented
+      # failures (see the Test step above). `--nocapture` so the log carries the
+      # corpus size: a sweep that ran nothing also reports success.
+      - name: Stale-range sweep
+        run: cargo test --release --test stale_range_sweep -- --ignored --nocapture
+
       # The binary is the deliverable, so something has to run it. `--export`
       # is the non-interactive path, and it exercises the whole pipeline:
       # open, detect the language, colour the document, write it out.

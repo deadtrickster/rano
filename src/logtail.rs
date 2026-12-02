@@ -173,6 +173,20 @@ impl LogTail {
         Some((k * INDEX_EVERY, byte))
     }
 
+    /// The same index read from the other end, for a caller holding a BYTE and wanting a row
+    /// count: `(rows that begin before `byte`, the offset of the indexed row nearest below it)`,
+    /// or `None` while the file is too short to have an entry.
+    ///
+    /// Exact for an append-only file: the row count is what the bytes below the entry held when
+    /// the entry was written, so a file rewritten below it answers wrong.
+    pub fn index_below(&self, byte: u64) -> Option<(u64, u64)> {
+        let k = self
+            .starts
+            .partition_point(|&start| start <= byte)
+            .checked_sub(1)?;
+        Some((k as u64 * INDEX_EVERY, self.starts[k]))
+    }
+
     /// The last `n` rows, read from the file and returned to be dropped — they exist while
     /// something is drawing them and not before. Reuses `crate::loader::tail_offset`, so a
     /// 2 GiB log's last screenful costs a few hundred KiB of reading.

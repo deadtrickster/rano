@@ -1307,21 +1307,44 @@ impl Editor {
         false
     }
 
+    /// Insert text at the caret as one undo step. Newlines break rows the way paste
+    /// does: an item's `insertText` may be a snippet, and `insert_char` would put a
+    /// raw `\n` inside a row, where the wrap table and the renderer assume one row
+    /// holds no newline.
     fn insert_str_plain(&mut self, s: &str) {
         if self.refuse_read_only("typing") {
             return;
         }
+        let frags: Vec<Vec<char>> = s
+            .replace('\r', "")
+            .split('\n')
+            .map(|l| l.chars().collect())
+            .collect();
         let (first, last) = match self.sel_span() {
             Some((a, b)) => (a, b + 1),
             None => (self.bs().cursor.row, self.bs().cursor.row + 1),
         };
         self.begin_action(ActionKind::Insert, first, last);
         self.delete_selection_if_any();
-        for ch in s.chars() {
-            let bs = self.bs_mut();
-            bs.buf.insert_char(bs.cursor.row, bs.cursor.col, ch);
-            bs.cursor.col += 1;
+        let c = self.bs().cursor;
+        let head = &frags[0];
+        let rest = &frags[1..];
+        let bs = self.bs_mut();
+        bs.buf.merge_inline(c.row, c.col, head);
+        if !rest.is_empty() {
+            bs.buf.insert_lines_at(c.row + 1, rest.to_vec());
         }
+        bs.cursor = if rest.is_empty() {
+            Pos {
+                row: c.row,
+                col: c.col + head.len(),
+            }
+        } else {
+            Pos {
+                row: c.row + rest.len(),
+                col: rest[rest.len() - 1].len(),
+            }
+        };
         self.finish_step();
         self.edit_invalidate();
     }

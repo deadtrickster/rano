@@ -155,6 +155,12 @@ impl Editor {
                     self.complete_response(items);
                     dirty = true;
                 }
+                // `window/showMessage`: the server speaking to the operator, so it is
+                // flashed rather than logged.
+                lsp::LspEvent::ShowMessage(text) => {
+                    self.flash(&text);
+                    dirty = true;
+                }
                 // Server requests are answered inside client.poll().
                 lsp::LspEvent::ServerRequest { .. } => {}
             }

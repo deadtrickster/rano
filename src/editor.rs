@@ -4077,7 +4077,12 @@ impl Editor {
         let name = self.buffer_name(k);
         self.cancel_load();
         self.completion_close();
-        let gone = self.buffers.remove(k);
+        let mut gone = self.buffers.remove(k);
+        // The server is told the document is gone before its client is: a shutdown alone
+        // leaves it holding a document no editor has.
+        if let Some(l) = gone.lsp.as_mut() {
+            l.did_close();
+        }
         drop(gone);
         self.def_back.retain(|e| e.idx != Some(k));
         for e in &mut self.def_back {

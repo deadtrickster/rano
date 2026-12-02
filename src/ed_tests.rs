@@ -565,6 +565,236 @@ fn m_p_previews_a_markdown_buffer_as_prose() {
     assert_eq!(lines(&ed)[0], "# Title");
 }
 
+/// The table preview's rows, trimmed of the text grid's margin: the frame is what
+/// these assertions read, and the margin is another preview's business.
+fn table_rows(ed: &Editor) -> Vec<String> {
+    diff_view_text(ed)
+        .iter()
+        .map(|r| r.trim_start().to_string())
+        .collect()
+}
+
+fn csv_ed(text: &str) -> Editor {
+    let mut ed = test_ed(text);
+    ed.bs_mut().buf.name = Some(PathBuf::from("/tmp/rano_preview.csv"));
+    ed.text_w = 100;
+    ed.text_h = 20;
+    ed
+}
+
+/// A `.csv` previews as a table: a header over a rule, one row per record, and every
+/// column as wide as the widest cell in it.
+#[test]
+fn a_csv_previews_as_a_table() {
+    let mut ed = csv_ed("name,qty\napple,3\npear,12\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let rows = table_rows(&ed);
+    assert_eq!(rows[0], "╔═══════╤═════╗", "{rows:?}");
+    assert_eq!(rows[1], "║ name  │ qty ║", "{rows:?}");
+    assert_eq!(rows[3], "║ apple │ 3   ║", "{rows:?}");
+    assert_eq!(rows[5], "║ pear  │ 12  ║", "{rows:?}");
+    assert_eq!(rows[6], "╚═══════╧═════╝", "{rows:?}");
+    let header = ed.diff_view.as_ref().unwrap().header();
+    assert!(header.contains("Table"), "{header}");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    assert!(ed.diff_view.is_none(), "M-p closes it again");
+    assert_eq!(lines(&ed)[0], "name,qty");
+}
+
+/// A comma inside a quoted field is data, not a column break.
+#[test]
+fn a_csv_quoted_field_with_a_comma_stays_one_cell() {
+    let mut ed = csv_ed("a,b\n\"x, y\",z\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let rows = table_rows(&ed);
+    assert_eq!(rows.len(), 5, "one record, one row: {rows:?}");
+    assert_eq!(rows[3], "║ x, y │ z ║", "{rows:?}");
+}
+
+/// `""` inside a quoted field is one quote, and the field's own quotes are not drawn.
+#[test]
+fn a_csv_unquotes_an_escaped_quote() {
+    let mut ed = csv_ed("a,b\n\"he said \"\"hi\"\"\",z\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let rows = table_rows(&ed);
+    assert_eq!(rows[3], "║ he said \"hi\" │ z ║", "{rows:?}");
+}
+
+/// A newline inside a quoted field belongs to the cell: the record stays one row, and
+/// the cell grows the row's height instead of starting a new record.
+#[test]
+fn a_csv_keeps_a_newline_inside_a_quoted_field_in_its_cell() {
+    let mut ed = csv_ed("a,b\n\"line one\nline two\",z\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let rows = table_rows(&ed);
+    assert_eq!(rows.len(), 6, "two display lines, one record: {rows:?}");
+    assert_eq!(rows[3], "║ line one │ z ║", "{rows:?}");
+    assert_eq!(rows[4], "║ line two │   ║", "{rows:?}");
+}
+
+/// A table aligned by `chars().count()` is ragged the moment a cell holds CJK: every
+/// row must be as wide as the frame's own rule, and the bar between the columns must
+/// sit on the same display column in all of them.
+#[test]
+fn a_csv_table_aligns_a_wide_cjk_cell() {
+    let mut ed = csv_ed("name,qty\n日本語,3\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let rows = table_rows(&ed);
+    assert!(rows[3].contains("日本語"), "{rows:?}");
+    let rule = crate::width::text::width(&rows[0]);
+    for r in &rows {
+        assert_eq!(crate::width::text::width(r), rule, "{rows:?}");
+    }
+    let bar = |r: &str| {
+        crate::width::text::width(&r.chars().take_while(|c| *c != '│').collect::<String>())
+    };
+    // The header and the CJK row hold the same number of characters either side of the bar
+    // and the same number of columns neither: the bar can only agree by measuring columns.
+    assert_eq!(bar(&rows[1]), bar(&rows[3]), "{rows:?}");
+    assert_ne!(
+        rows[1].chars().count(),
+        rows[3].chars().count(),
+        "the pair must disagree in characters: {rows:?}"
+    );
+    for r in &rows[1..rows.len() - 1] {
+        if r.contains('│') {
+            assert_eq!(bar(r), bar(&rows[1]), "{rows:?}");
+        }
+    }
+}
+
+/// A `.csv` with no delimiter in it is a listing, not a table: the preview refuses and
+/// says so rather than drawing a one-column frame around the text.
+#[test]
+fn a_csv_that_is_not_a_table_previews_as_text() {
+    let mut ed = csv_ed("just prose\nand more prose\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let flash = ed.status_text().unwrap_or_default();
+    assert!(ed.diff_view.is_none(), "{flash}");
+    assert!(flash.contains("table"), "the refusal names why: {flash}");
+    assert_eq!(lines(&ed)[0], "just prose");
+}
+
+/// Rows of different widths are not one table: the preview falls back to the text.
+#[test]
+fn a_csv_with_ragged_rows_previews_as_text() {
+    let mut ed = csv_ed("a,b\n1,2,3\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let flash = ed.status_text().unwrap_or_default();
+    assert!(ed.diff_view.is_none(), "{flash}");
+    assert!(flash.contains("table"), "the refusal names why: {flash}");
+}
+
+/// A NUL byte means the file is not text, whatever its name says: no table, no panic.
+#[test]
+fn a_csv_with_a_nul_byte_previews_as_text() {
+    let mut ed = csv_ed("a,b\n1,\x00\n");
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let flash = ed.status_text().unwrap_or_default();
+    assert!(ed.diff_view.is_none(), "{flash}");
+    assert!(flash.contains("table"), "the refusal names why: {flash}");
+}
+
+/// A JSON array of objects is the table: the keys of every object are the columns, in
+/// first-seen order, and a key one object lacks is an empty cell.
+#[test]
+fn a_json_array_of_objects_previews_as_a_table() {
+    let mut ed = test_ed(
+        "[{\"name\":\"apple\",\"qty\":3},{\"name\":\"pear\",\"qty\":12},{\"name\":\"plum\"}]",
+    );
+    ed.bs_mut().buf.name = Some(PathBuf::from("/tmp/rano_preview.json"));
+    ed.text_w = 100;
+    ed.text_h = 20;
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let rows = table_rows(&ed);
+    assert_eq!(rows[1], "║ name  │ qty ║", "{rows:?}");
+    assert_eq!(rows[3], "║ apple │ 3   ║", "{rows:?}");
+    // The grid's rule between the body rows is why the third record is the seventh row.
+    assert_eq!(rows[7], "║ plum  │     ║", "{rows:?}");
+}
+
+/// Everything else JSON is not: a truncated array, an array of scalars, an object of
+/// arrays, an object, a bare scalar. Each says so rather than drawing a frame.
+#[test]
+fn a_json_that_is_not_an_array_of_objects_previews_as_text() {
+    for (tag, text) in [
+        ("truncated", "[{\"a\":1},"),
+        ("empty", ""),
+        ("empty array", "[]"),
+        ("scalars", "[1,2,3]"),
+        ("object of arrays", "{\"a\":[1,2],\"b\":[3,4]}"),
+        ("object", "{\"a\":1,\"b\":2}"),
+        ("scalar", "42"),
+    ] {
+        let mut ed = test_ed(text);
+        ed.bs_mut().buf.name = Some(PathBuf::from("/tmp/rano_preview.json"));
+        ed.text_w = 100;
+        ed.text_h = 20;
+        press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+        let flash = ed.status_text().unwrap_or_default();
+        assert!(ed.diff_view.is_none(), "{tag}: {flash}");
+        assert!(
+            flash.contains("table"),
+            "{tag}: the refusal names why: {flash}"
+        );
+    }
+}
+
+/// A 200k-record CSV previews a bounded window, not the document: the rows drawn are a
+/// constant whatever the file holds, and the last row says the rest is not there.
+#[test]
+fn a_huge_csv_previews_a_screenful_not_the_document() {
+    let mut text = String::from("id,name,qty\n");
+    for i in 0..200_000 {
+        text.push_str(&format!("{i},name{i},{i}\n"));
+    }
+    let mut ed = csv_ed(&text);
+    press(&mut ed, KeyCode::Char('p'), Mods::ALT);
+    let rows = table_rows(&ed);
+    assert!(rows.len() < 2_100, "200k records drew {} rows", rows.len());
+    assert!(
+        rows.last().unwrap().contains("not drawn"),
+        "the view says what is beyond: {:?}",
+        rows.last()
+    );
+    assert!(
+        ed.diff_view
+            .as_ref()
+            .unwrap()
+            .header()
+            .contains("first 1000 rows"),
+        "{}",
+        ed.diff_view.as_ref().unwrap().header()
+    );
+}
+
+/// C-r in a table preview rereads the file it shows, the way it does for markdown: the
+/// record that changed on disk appears, the one that went away does not.
+#[test]
+fn a_table_preview_rereads_the_file_it_shows() {
+    let dir = temp_dir("reload_csv");
+    let file = dir.0.join("data.csv");
+    fs::write(&file, "name,qty\napple,3\n").unwrap();
+    let mut ed = test_ed("name,qty\napple,3\n");
+    ed.bs_mut().buf.name = Some(file.clone());
+    ed.text_w = 100;
+    ed.text_h = 20;
+    ed.toggle_rendered_view();
+    assert!(ed.diff_view.is_some(), "the CSV opened as a table");
+    fs::write(&file, "name,qty\npear,12\n").unwrap();
+    ed.reload_view();
+    let v = ed.diff_view.as_ref().expect("the view survived the reread");
+    let shown: String = (0..40)
+        .map(|i| v.line_text(i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(shown.contains("pear"), "the reread file is drawn: {shown}");
+    assert!(
+        !shown.contains("apple"),
+        "and the stale row is gone: {shown}"
+    );
+}
+
 #[test]
 fn m_p_shows_merge_conflicts_ours_against_theirs() {
     let mut ed = test_ed(

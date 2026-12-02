@@ -599,8 +599,9 @@ fn table_lines(head: &[Vec<Run>], align: &[Align], rows: &[Vec<Vec<Run>>], w: us
 /// wide ones give way first. Water-filling: every column narrower than an
 /// equal share keeps what it wants and the slack is shared among the rest —
 /// an equal cut would take as much off a two-character `n` as off a
-/// sixty-character `status`.
-fn fit_columns(natural: &[usize], available: usize) -> Vec<usize> {
+/// sixty-character `status`. Public to the crate because the table preview (`crate::table`)
+/// fits its columns the same way and must not hold a second copy of the rule.
+pub(crate) fn fit_columns(natural: &[usize], available: usize) -> Vec<usize> {
     let n = natural.len();
     if n == 0 {
         return Vec::new();

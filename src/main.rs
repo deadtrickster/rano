@@ -2175,8 +2175,8 @@ mod panel_tests {
                 || (t.starts_with('F') && t[1..].chars().all(|c| c.is_ascii_digit()) && t.len() > 1)
         };
         let names = [
-            "global", "diff", "save", "patch", "markdown", "picture", "view", "conflict", "review",
-            "dir", "list", "buffers", "page", "palette", "panel", "terminal",
+            "global", "diff", "save", "patch", "markdown", "picture", "table", "view", "conflict",
+            "review", "dir", "list", "buffers", "page", "palette", "panel", "terminal",
         ];
         // The maps as the editor actually has them; the module is private, the field is not.
         let mut ed = editor();

@@ -66,7 +66,6 @@ only work around it.
 
 - No decoder in the binary for machines with no converter on PATH (`image::CONVERTERS`).
   `Source::Picture` and `sync_image` take one unchanged.
-- CSV/JSON table preview: one more `Source` variant (`src/diffview.rs:44`), no new dependency.
 - No key for a larger picture. The box is capped by `image_box` (`src/term/graphics.rs:37`)
   and 30 rows in `image_cells`. Undecided.
 - Animated pictures show their first frame (`{in}[0]`, `src/image.rs:100`).

@@ -51,6 +51,12 @@ pub enum Source {
         name: String,
         change: crate::review::Change,
     },
+    /// A CSV or JSON file read as a table. The records are read once, when the view opens, so
+    /// a resize redraws the window instead of reading the document again.
+    Table {
+        name: String,
+        table: crate::table::Table,
+    },
 }
 
 /// What a text renders as — the one decision `M-p` and `C-r` share, extracted so the
@@ -60,7 +66,10 @@ enum Rendered {
     Conflict,
     Patch,
     Markdown,
-    Nothing,
+    Table(crate::table::Table),
+    /// Nothing renders, and the reason when the NAME promised a shape the text did not keep:
+    /// "not a diff or patch" is the wrong answer to someone who previewed a CSV.
+    Nothing(Option<&'static str>),
 }
 
 fn rendered_kind(named: Option<&std::path::Path>, text: &str, first: Option<&str>) -> Rendered {
@@ -76,12 +85,19 @@ fn rendered_kind(named: Option<&std::path::Path>, text: &str, first: Option<&str
     if crate::syntax::detect(named, first) == Some(Lang::Diff) || looks_like_a_patch(text) {
         return Rendered::Patch;
     }
+    // A table only where the name says one: a text file with commas in it is a text file.
+    let mut table_reason = None;
+    match crate::table::parse(named, text) {
+        crate::table::Parsed::Table(table) => return Rendered::Table(table),
+        crate::table::Parsed::NotATable(why) => table_reason = Some(why),
+        crate::table::Parsed::Nothing => {}
+    }
     // The text is asked about too, not just the name: an answer named after a
     // non-markdown file opens with a heading `detect` passes over.
     if crate::syntax::detect(named, first) == Some(Lang::Markdown) || looks_like_markdown(text) {
         return Rendered::Markdown;
     }
-    Rendered::Nothing
+    Rendered::Nothing(table_reason)
 }
 
 /// A picture named by a rendered document; `alt` and `target` find its row.
@@ -211,6 +227,11 @@ impl DiffView {
                 &cfg,
                 view,
             ),
+            Source::Table { table, .. } => {
+                let mut rows = crate::table::render(table, self.column);
+                indent(&mut rows, self.margin);
+                rows
+            }
         };
         self.width = width;
         self.top = self.top.min(self.lines.len().saturating_sub(1));
@@ -229,6 +250,7 @@ impl DiffView {
             Source::Picture { .. } => "Picture",
             Source::Conflict { .. } => "Conflicts",
             Source::Review { .. } => "Review",
+            Source::Table { .. } => "Table",
         }
     }
 
@@ -255,6 +277,17 @@ impl DiffView {
             Source::Review { name, .. } => format!(
                 " Review {name} ({view})   s: split/unified  a/r: accept/reject  A/R: every hunk  M-s: send your place  Esc: to the text"
             ),
+            Source::Table { name, table } => {
+                let drawn = if table.more {
+                    format!("first {} rows", table.rows.len())
+                } else {
+                    format!("{} rows", table.rows.len())
+                };
+                format!(
+                    " Table {name} ({} columns, {drawn})   Esc: back to the text",
+                    table.head.len()
+                )
+            }
             Source::Conflict {
                 current,
                 sections,
@@ -466,6 +499,7 @@ enum Routed {
     Conflict,
     Patch,
     Markdown,
+    Table(crate::table::Table),
 }
 
 impl Editor {
@@ -643,11 +677,12 @@ impl Editor {
             }),
             Rendered::Patch => self.open_view(Source::Patch { name, text }),
             Rendered::Markdown => self.open_markdown_view(name, text),
-            Rendered::Nothing => {
+            Rendered::Table(table) => self.open_view(Source::Table { name, table }),
+            Rendered::Nothing(reason) => {
                 if !self.show_review() {
-                    self.flash(
+                    self.flash(reason.unwrap_or(
                         "Nothing to render: not a diff or patch, not markdown or a picture, and no merge conflicts",
-                    );
+                    ));
                 }
             }
         }
@@ -708,10 +743,15 @@ impl Editor {
             Rendered::Conflict => Routed::Conflict,
             Rendered::Patch => Routed::Patch,
             Rendered::Markdown => Routed::Markdown,
+            Rendered::Table(table) => Routed::Table(table),
             // The shared decision never answers Picture here — the name check above took
             // it — and Nothing means exactly what it says.
-            _ => {
+            Rendered::Picture | Rendered::Nothing(None) => {
                 self.flash("nothing to render in the reread file");
+                return;
+            }
+            Rendered::Nothing(Some(why)) => {
+                self.flash(why);
                 return;
             }
         };
@@ -744,6 +784,7 @@ impl Editor {
             }),
             Routed::Patch => self.open_view(Source::Patch { name, text }),
             Routed::Markdown => self.open_markdown_view(name, text),
+            Routed::Table(table) => self.open_view(Source::Table { name, table }),
         }
     }
 
@@ -826,6 +867,7 @@ impl Editor {
             Source::Picture { .. } => DiffKind::Picture,
             Source::Conflict { .. } => DiffKind::Conflict,
             Source::Review { .. } => DiffKind::Review,
+            Source::Table { .. } => DiffKind::Table,
         })
     }
 }
@@ -851,6 +893,7 @@ pub(crate) enum DiffKind {
     Picture,
     Conflict,
     Review,
+    Table,
 }
 
 #[derive(Debug, Clone, Copy)]

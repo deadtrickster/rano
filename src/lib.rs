@@ -62,6 +62,9 @@ pub mod rows;
 pub mod send;
 pub mod server;
 pub mod syntax;
+// A CSV or JSON file read as a table, for the preview: the reader written here because no CSV
+// crate is in the tree, and the frame it draws, bounded to a window of records.
+pub mod table;
 // The terminal: raw mode, the row-diffing painter, input decoding, feature detection, kitty
 // graphics and OSC 8 links.
 pub mod term;

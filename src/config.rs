@@ -2,6 +2,7 @@
 //! $XDG_CONFIG_HOME/rano/config.toml. Unknown keys and bad values are ignored - and said, one
 //! line each in [`Config::problems`], so a typo is not invisible.
 
+use crate::rows::IndentScan;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,9 +102,27 @@ impl Config {
 }
 
 /// The buffer's own indent style, or `None` when it has none to speak of: a tab if
-/// any row indents with one, else the GCD of the leading-space runs. One pass: this
-/// runs on every Enter with auto-indent, every Tab and every Backspace.
+/// any row indents with one, else the GCD of the leading-space runs. Read off the row store's
+/// per-chunk summaries, because this runs on every Enter with auto-indent, every Tab and every
+/// Backspace, and a walk of the rows is milliseconds at the sizes the row store exists for.
+///
+/// [`IndentScan::Tabs`] means a tab-first row the walk reaches: a row that drives the GCD to 1
+/// stops the walk, so a tab behind it is not an answer. `detect_indent_walk` below is the same
+/// function row by row, kept as the reference the summaries are tested against.
 pub fn detect_indent(buf: &crate::buffer::Buffer) -> Option<String> {
+    match buf.indent_scan() {
+        IndentScan::Tabs => Some("\t".to_string()),
+        IndentScan::Spaces(unit) => {
+            // Eight or more is not a unit anyone means, and a one-space run usually means
+            // "this row has one space", not "my style is one column".
+            (unit > 1 && unit <= 8).then(|| " ".repeat(unit))
+        }
+    }
+}
+
+/// [`detect_indent`] with the rows walked one by one: the reference, not the implementation.
+#[cfg(test)]
+pub(crate) fn detect_indent_walk(buf: &crate::buffer::Buffer) -> Option<String> {
     let mut unit = 0usize;
     for l in buf.rows() {
         if l.first() == Some(&'\t') {
@@ -111,25 +130,18 @@ pub fn detect_indent(buf: &crate::buffer::Buffer) -> Option<String> {
         }
         let n = l.iter().take_while(|c| **c == ' ').count();
         if n > 0 {
-            unit = if unit == 0 { n } else { gcd(unit, n) };
+            unit = if unit == 0 {
+                n
+            } else {
+                crate::rows::gcd(unit, n)
+            };
             if unit == 1 {
                 // The floor: already 1, and it cannot fall further.
                 break;
             }
         }
     }
-    // Eight or more is not a unit anyone means, and a one-space run usually means
-    // "this row has one space", not "my style is one column".
     (unit > 1 && unit <= 8).then(|| " ".repeat(unit))
-}
-
-fn gcd(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
 }
 
 impl Default for Config {
@@ -790,5 +802,222 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(cfg.tab_width, 3);
         assert!(cfg.multibuffer);
+    }
+
+    /// One row a buffer can hold: nothing, only spaces, a tab or a short run of them first, a run
+    /// of up to twelve spaces, and a first character that is not ASCII.
+    fn a_row() -> impl proptest::prelude::Strategy<Value = Vec<char>> {
+        use proptest::prelude::*;
+        prop_oneof![
+            Just(String::new()),
+            (1..=12usize).prop_map(|n| " ".repeat(n)),
+            "[\t ]{0,4}".prop_map(|lead| format!("{lead}x")),
+            (0..=12usize).prop_map(|n| format!("{}y", " ".repeat(n))),
+            Just("\u{3000}z".to_string()),
+            Just("\u{e9}".to_string()),
+        ]
+        .prop_map(|s| s.chars().collect())
+    }
+
+    /// The scan reads one summary per chunk; the walk reads every row. They must agree on
+    /// everything a buffer can hold, and the corner that makes it hard is real: the walk stops at
+    /// the row that drives the GCD to 1, so a tab behind it is not an answer, and a chunk boundary
+    /// can fall between the two.
+    #[test]
+    fn the_chunk_summary_agrees_with_walking_every_row() {
+        use crate::buffer::Buffer;
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config as Runner, TestRunner};
+
+        /// Short buffers reach the edges; the long arm crosses chunk boundaries.
+        fn buffers() -> impl Strategy<Value = Vec<Vec<char>>> {
+            prop_oneof![
+                prop::collection::vec(a_row(), 0..24),
+                (1000..2200usize).prop_flat_map(|n| prop::collection::vec(a_row(), n..=n)),
+            ]
+        }
+
+        let mut runner = TestRunner::new(Runner::default());
+        runner
+            .run(&buffers(), |lines| {
+                let n = lines.len();
+                let tabs = lines.iter().any(|r| r.first() == Some(&'\t'));
+                let mut buf = Buffer::new();
+                buf.set_rows(lines);
+                prop_assert_eq!(
+                    detect_indent(&buf),
+                    detect_indent_walk(&buf),
+                    "{} rows, a tab first in one: {}",
+                    n,
+                    tabs
+                );
+                Ok(())
+            })
+            .expect("the summary scan and the walk must answer alike");
+    }
+
+    /// Every path that changes a row has to drop the summary of the chunk it touched, and the
+    /// store's own mutators are the only paths there are. This drives them in random order and
+    /// asks the walk after every one.
+    #[test]
+    fn no_edit_leaves_a_stale_summary_behind() {
+        use crate::buffer::Buffer;
+        use crate::rows::CHUNK;
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config as Runner, TestRunner};
+
+        #[derive(Debug, Clone)]
+        enum Edit {
+            Write(usize, usize, char),
+            Set(usize, Vec<char>),
+            Insert(usize, Vec<char>),
+            Remove(usize),
+            Splice(usize, usize),
+            Cut(usize, usize, usize, usize),
+            Push(Vec<char>),
+        }
+
+        fn an_edit() -> impl Strategy<Value = Edit> {
+            use proptest::prelude::*;
+            prop_oneof![
+                (
+                    0..8usize,
+                    0..4usize,
+                    prop_oneof![Just('\t'), Just(' '), Just('x')]
+                )
+                    .prop_map(|(row, col, ch)| Edit::Write(row, col, ch)),
+                (0..8usize, a_row()).prop_map(|(row, chars)| Edit::Set(row, chars)),
+                (0..8usize, a_row()).prop_map(|(at, chars)| Edit::Insert(at, chars)),
+                (0..8usize).prop_map(Edit::Remove),
+                (0..8usize, 0..8usize).prop_map(|(from, to)| Edit::Splice(from, to)),
+                (0..8usize, 0..4usize, 0..8usize, 0..4usize)
+                    .prop_map(|(r1, c1, r2, c2)| Edit::Cut(r1, c1, r2, c2)),
+                a_row().prop_map(Edit::Push),
+            ]
+        }
+
+        fn apply(buf: &mut Buffer, e: Edit) {
+            let n = buf.row_count();
+            // Edits spread over the whole buffer rather than the first few rows, so a long buffer
+            // is edited in a chunk other than the one the walk starts in.
+            let spread = |x: usize| if n == 0 { 0 } else { (x * n / 8).min(n - 1) };
+            // A store with no rows cannot be edited in place: only a row can bring it back.
+            let e = if n == 0 { Edit::Push(Vec::new()) } else { e };
+            match e {
+                Edit::Push(chars) => buf.push_row(chars),
+                Edit::Write(row, col, ch) => {
+                    if let Some(c) = buf.row_mut(spread(row)).get_mut(col) {
+                        *c = ch;
+                    }
+                }
+                Edit::Set(row, chars) => buf.set_row(spread(row), chars),
+                Edit::Insert(at, chars) => buf.insert_row(spread(at), chars),
+                Edit::Remove(row) => {
+                    buf.remove_row(spread(row));
+                }
+                Edit::Splice(from, to) => {
+                    let (a, b) = (spread(from), spread(to));
+                    let (a, b) = (a.min(b), a.max(b));
+                    buf.splice_rows(a, b + 1, vec![vec![' '], vec!['\t'], Vec::new()]);
+                }
+                // The one caller of a range drain on its own, without an insert behind it.
+                Edit::Cut(r1, c1, r2, c2) => {
+                    let a = buf.clamp(crate::buffer::Pos {
+                        row: spread(r1),
+                        col: c1,
+                    });
+                    let b = buf.clamp(crate::buffer::Pos {
+                        row: spread(r2),
+                        col: c2,
+                    });
+                    let (a, b) = if (a.row, a.col) <= (b.row, b.col) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    buf.cut_range(a, b);
+                }
+            }
+        }
+
+        let mut runner = TestRunner::new(Runner::default());
+        runner
+            .run(
+                &(
+                    prop_oneof![
+                        prop::collection::vec(a_row(), 0..40),
+                        (CHUNK + 2..CHUNK + 300)
+                            .prop_flat_map(|n| prop::collection::vec(a_row(), n..=n)),
+                    ],
+                    prop::collection::vec(an_edit(), 1..12),
+                ),
+                |(lines, edits)| {
+                    let mut buf = Buffer::new();
+                    buf.set_rows(lines);
+                    for (k, e) in edits.into_iter().enumerate() {
+                        apply(&mut buf, e);
+                        prop_assert_eq!(
+                            detect_indent(&buf),
+                            detect_indent_walk(&buf),
+                            "after edit {} of {} rows",
+                            k,
+                            buf.row_count()
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .expect("no edit may leave a stale summary behind");
+    }
+
+    /// An edit has to move the answer that `indent_unit` gives, and move only the chunk it landed
+    /// in: the whole point is that a keystroke does not walk the file.
+    #[test]
+    fn an_edit_moves_the_indent_unit_for_the_price_of_one_chunk() {
+        use crate::buffer::Buffer;
+        use crate::rows::CHUNK;
+
+        let mut buf = Buffer::new();
+        buf.set_rows((0..3 * CHUNK).map(|_| "  a".chars().collect()).collect());
+        let cfg = parse_config("indent = auto\nindent_size = 9");
+        assert_eq!(cfg.indent_unit(&buf), "  ");
+        let cold = buf.resummarised_rows();
+        assert_eq!(cold, 3 * CHUNK, "the first scan summarises every row");
+        assert_eq!(cfg.indent_unit(&buf), "  ");
+        assert_eq!(buf.resummarised_rows(), cold, "and the next one reads them");
+
+        // A tab at the start of a row in the middle chunk: the answer is a tab, and the chunks
+        // either side of it were not read again.
+        buf.row_mut(CHUNK + 5)[0] = '\t';
+        assert_eq!(cfg.indent_unit(&buf), "\t");
+        let resummarised = buf.resummarised_rows() - cold;
+        assert_eq!(
+            resummarised, CHUNK,
+            "an edit re-summarised {resummarised} rows, not the one chunk of {CHUNK} it touched"
+        );
+
+        // Back again: the tab stored as a space, and the GCD of the runs is the answer once more.
+        buf.row_mut(CHUNK + 5)[0] = ' ';
+        assert_eq!(cfg.indent_unit(&buf), "  ");
+    }
+
+    /// Four-space indentation, one row changed to three: the GCD falls to one, which is no unit at
+    /// all, so `indent_unit` falls back to the configured size. Nothing may be adjusted in place:
+    /// a GCD cannot be taken back out of an accumulator.
+    #[test]
+    fn a_run_that_breaks_the_gcd_takes_the_unit_to_none() {
+        use crate::buffer::Buffer;
+        use crate::rows::CHUNK;
+
+        let mut rows: Vec<Vec<char>> = (0..CHUNK).map(|_| "    a".chars().collect()).collect();
+        rows.extend((0..CHUNK).map(|_| "        b".chars().collect()));
+        let mut buf = Buffer::new();
+        buf.set_rows(rows);
+        let cfg = parse_config("indent = auto\nindent_size = 3");
+        assert_eq!(cfg.indent_unit(&buf), "    ", "four and eight make four");
+
+        buf.row_mut(CHUNK + 9)[3] = 'x';
+        assert_eq!(detect_indent(&buf), None, "one run of three leaves no unit");
+        assert_eq!(cfg.indent_unit(&buf), "   ", "so the size is the fallback");
     }
 }

@@ -94,9 +94,11 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   `materialize_all()` first.
 - Invalid UTF-8 past the sniffed 64 KiB surfaces as `io::Error(InvalidData)` from `read_row` on
   render, not as `LoadMsg::Failed`. Render must report it, not draw an empty row.
-- `indent_unit` (`src/config.rs:83`, `detect_indent`) walks every row on Enter/Tab/Backspace,
-  ~13 ms at 2.6M rows, and blocks the swap. Decided: a per-chunk histogram of leading widths in
-  the row store, which can land before the swap.
+- `indent_unit` (`src/config.rs:112`, `detect_indent`) walked every row on Enter/Tab/Backspace,
+  ~13 ms at 2.6M rows, and blocked the swap. Done in stage A: every chunk of `Rows`
+  (`src/rows.rs`) carries an `IndentSummary`, so the answer is a fold over the chunks and an edit
+  re-summarises only the chunk it landed in. The swap has to carry that summary into `RowStore`,
+  or the cost comes back with it.
 - Wrap table from the index for narrow rows: `ceil(char_count / view_w)` from byte counts,
   narrow/wide from lead bytes via `width::is_wide_cp` (`src/width.rs:99`).
 - Undo stores whole rows: `UndoStep.before/after: Vec<Vec<char>>` (`src/editor.rs:93`), filled by

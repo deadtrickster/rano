@@ -137,7 +137,8 @@ impl Buffer {
         self.lines.get(r)
     }
 
-    /// Row `r` for writing; panics out of range, as `lines[r] = …` did.
+    /// Row `r` for writing; panics out of range, as `lines[r] = …` did. Taking the borrow is
+    /// itself the edit the row store notices, so nothing that writes through this has to say so.
     pub fn row_mut(&mut self, r: usize) -> &mut Vec<char> {
         &mut self.lines[r]
     }
@@ -145,6 +146,20 @@ impl Buffer {
     /// All rows, in order.
     pub fn rows(&self) -> impl Iterator<Item = &Vec<char>> {
         self.lines.iter()
+    }
+
+    /// What the rows say about indentation, in `O(chunks)`: the row store keeps the leading widths
+    /// of each chunk, so an edit costs one chunk to re-read and not the file. See
+    /// [`crate::rows::Rows::indent_scan`].
+    pub fn indent_scan(&self) -> crate::rows::IndentScan {
+        self.lines.indent_scan()
+    }
+
+    /// Rows re-summarised by the indent scan so far. Test-only: how a test tells a scan that read
+    /// the chunk summaries from one that walked the file.
+    #[cfg(test)]
+    pub(crate) fn resummarised_rows(&self) -> usize {
+        self.lines.resummarised_rows()
     }
 
     /// A copy of rows `[a, b)`: the rows live in chunks, so there is nothing to lend out.

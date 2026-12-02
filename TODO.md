@@ -87,8 +87,11 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   Decided: prepare-then-read (`ensure(a, b)` then borrow), not `RefCell`. O(document) callers
   (`rows_range`, `rows_vec`, `sort_rows_keyed`, export, search, undo capture) call
   `materialize_all()` first.
-- Invalid UTF-8 past the sniffed 64 KiB surfaces as `io::Error(InvalidData)` from `read_row` on
-  render, not as `LoadMsg::Failed`. Render must report it, not draw an empty row.
+- Invalid UTF-8 past the sniffed 64 KiB: the loader stops at that row and says so
+  (`LoadMsg::Failed`, `decode_row` naming the byte's offset in the file), the rows before it are
+  kept, and the status line goes on saying the rest is not shown. `RowStore::read_row`
+  (`src/rows.rs`) is the same case for stage B and has no caller yet: when the swap lands, its
+  error must reach that same report rather than a blank row.
 - `indent_unit` (`src/config.rs:112`, `detect_indent`) walked every row on Enter/Tab/Backspace,
   ~13 ms at 2.6M rows, and blocked the swap. Done in stage A: every chunk of `Rows`
   (`src/rows.rs`) carries an `IndentSummary`, so the answer is a fold over the chunks and an edit

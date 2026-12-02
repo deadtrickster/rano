@@ -3657,6 +3657,7 @@ impl Editor {
                     bs.buf.modified = false;
                     // What is on disk is now the whole buffer.
                     bs.partial = false;
+                    bs.load_error = None;
                     // The file's name changed, so its language may have too.
                     bs.hl.refresh(&bs.buf);
                     refresh_syntax_diags(bs);
@@ -4894,6 +4895,11 @@ impl Editor {
             && f.until > Instant::now()
         {
             return Some(f.text.clone());
+        }
+        // A read that stopped short is a fact about the document, not a moment: it outranks a
+        // position or a late line count, and it stands after the flash that first said it.
+        if let Some(e) = &self.bs().load_error {
+            return Some(e.clone());
         }
         // After the flash: it is a number arriving late, not a state of the screen.
         if let Some(s) = self.counting_text() {

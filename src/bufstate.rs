@@ -96,6 +96,9 @@ pub struct BufferState {
     /// The file is not whole here: a load in flight, pending, cancelled or failed. A
     /// save over the buffer's own path would write back only the part that arrived.
     pub(crate) partial: bool,
+    /// Why the read stopped short, kept past the flash that first said it: a truncated
+    /// document still reads as one after three seconds.
+    pub(crate) load_error: Option<String>,
     /// A file named on the command line but not read yet: it loads when the buffer
     /// first becomes current.
     pub(crate) pending_load: Option<PathBuf>,
@@ -191,6 +194,7 @@ impl BufferState {
             edit_gen: 0,
             load: None,
             partial: false,
+            load_error: None,
             pending_load: None,
             goto: None,
             review: None,

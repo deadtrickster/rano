@@ -216,17 +216,20 @@ impl LoadJob {
 }
 
 /// One row's bytes as characters, in the file's encoding: whole rows at a time, so a split
-/// character just accumulates.
+/// character just accumulates. `at` is where the row begins in the file.
 fn decode_row(
     bytes: &[u8],
     encoding: Option<crate::encoding::Encoding>,
+    at: u64,
 ) -> Result<Vec<char>, String> {
     use crate::encoding::{self, Encoding};
     match encoding.unwrap_or(Encoding::Utf8) {
         Encoding::Cp1252 => Ok(encoding::decode(bytes, Encoding::Cp1252)?.chars().collect()),
         _ => match std::str::from_utf8(bytes) {
             Ok(s) => Ok(s.chars().collect()),
-            Err(e) => Err(format!("not UTF-8 at byte {}", e.valid_up_to())),
+            // Named in the file's bytes: the bad byte's index inside the row sends the reader
+            // to the top of a file whose bad byte is 70 KiB down.
+            Err(e) => Err(format!("not UTF-8 at byte {}", at + e.valid_up_to() as u64)),
         },
     }
 }
@@ -349,6 +352,13 @@ fn send_batch(tx: &mpsc::Sender<LoadMsg>, batch: &mut Vec<Vec<char>>) -> bool {
     tx.send(LoadMsg::Rows(std::mem::take(batch))).is_ok()
 }
 
+/// Stop the read: the rows already decoded are the user's, so they go out before the reason it
+/// stopped. Without this the last incomplete batch (up to 511 rows) vanished with the failure.
+fn fail(tx: &mpsc::Sender<LoadMsg>, batch: &mut Vec<Vec<char>>, why: String) {
+    let _ = send_batch(tx, batch);
+    let _ = tx.send(LoadMsg::Failed(why));
+}
+
 /// The reader thread: one pass, decoding rows as their newlines arrive. In follow mode it waits
 /// at the end and says `CaughtUp` once, holding a half-written row back.
 fn read_all(
@@ -361,6 +371,10 @@ fn read_all(
     use crate::encoding::{self, Encoding, Scope};
     let mut buf = vec![0u8; CHUNK];
     let mut pending: Vec<u8> = Vec::new();
+    // Where `buf`'s first byte came from, and where `pending`'s did: a row that will not
+    // decode is reported by its position in the file.
+    let mut chunk_at: u64 = from;
+    let mut row_at: u64 = from;
     let mut batch: Vec<Vec<char>> = Vec::with_capacity(BATCH);
     let mut crlf = false;
     // The first chunk decides the encoding, from the same 64 KiB prefix.
@@ -397,7 +411,7 @@ fn read_all(
             }
             Ok(n) => n,
             Err(e) => {
-                let _ = tx.send(LoadMsg::Failed(format!("{e}")));
+                fail(tx, &mut batch, format!("{e}"));
                 return;
             }
         };
@@ -438,6 +452,10 @@ fn read_all(
         } else {
             0
         };
+        // A row carried over from the last chunk keeps the start it was given there.
+        if pending.is_empty() {
+            row_at = chunk_at + start as u64;
+        }
         // Split on newlines; everything before the last one is complete rows.
         for (i, b) in chunk.iter().enumerate() {
             if *b != b'\n' {
@@ -451,22 +469,24 @@ fn read_all(
             if docker {
                 docker_rows(&mut unwrap, &pending, &mut batch);
             } else {
-                match decode_row(&pending, encoding) {
+                match decode_row(&pending, encoding, row_at) {
                     Ok(row) => batch.push(row),
                     Err(e) => {
-                        let _ = tx.send(LoadMsg::Failed(e));
+                        fail(tx, &mut batch, e);
                         return;
                     }
                 }
             }
             pending.clear();
             start = i + 1;
+            row_at = chunk_at + start as u64;
             if batch.len() >= BATCH && !send_batch(tx, &mut batch) {
                 return; // the loop is gone; nothing to deliver to
             }
         }
         // The tail of the chunk is a partial row (or the start of one).
         pending.extend_from_slice(&chunk[start..]);
+        chunk_at += n as u64;
     }
     // A file not ending in a newline still has a final row.
     if !pending.is_empty() {
@@ -477,10 +497,10 @@ fn read_all(
         if docker {
             docker_rows(&mut unwrap, &pending, &mut batch);
         } else {
-            match decode_row(&pending, encoding) {
+            match decode_row(&pending, encoding, row_at) {
                 Ok(row) => batch.push(row),
                 Err(e) => {
-                    let _ = tx.send(LoadMsg::Failed(e));
+                    fail(tx, &mut batch, e);
                     return;
                 }
             }

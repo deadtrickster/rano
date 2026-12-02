@@ -50,6 +50,7 @@ impl Editor {
         bs.scroll = 0;
         bs.load = None;
         bs.partial = false;
+        bs.load_error = None;
         bs.tail = None;
         bs.read_only = false;
         bs.lines_before = Some(0);
@@ -89,6 +90,7 @@ impl Editor {
             bs.load = Some(job);
             // Until the whole file has arrived, the buffer is a prefix of it.
             bs.partial = true;
+            bs.load_error = None;
             // A new document: the previous view's flags are cleared.
             bs.tail = None;
             bs.read_only = false;
@@ -271,6 +273,7 @@ impl Editor {
                             bs.buf.crlf = read.crlf;
                             bs.buf.encoding = read.encoding;
                             bs.partial = false;
+                            bs.load_error = None;
                             bs.cursor = crate::buffer::Pos { row: 0, col: 0 };
                             bs.scroll = 0;
                             bs.edit_gen = bs.edit_gen.wrapping_add(1);
@@ -293,6 +296,7 @@ impl Editor {
                     let bs = self.bs_mut();
                     bs.load = None;
                     bs.partial = false;
+                    bs.load_error = None;
                     bs.buf.crlf = crlf;
                     if bs.buf.rows_is_empty() {
                         bs.buf.push_row(Vec::new());
@@ -344,8 +348,15 @@ impl Editor {
             }
             Adopted::Failed(e) => {
                 self.load_saturated = false;
-                self.bs_mut().load = None;
-                self.flash(&format!("Read failed: {e}"));
+                // The flash is three seconds and a truncated file is not: the same words are
+                // kept on the buffer so the status line still says it afterwards.
+                let msg = format!("Read failed: {e} - the rest of the file is not shown");
+                {
+                    let bs = self.bs_mut();
+                    bs.load = None;
+                    bs.load_error = Some(msg.clone());
+                }
+                self.flash(&msg);
                 dirty = true;
             }
         }
@@ -419,6 +430,7 @@ impl Editor {
                 let bs = self.bs_mut();
                 bs.load = None;
                 bs.partial = false;
+                bs.load_error = None;
                 bs.buf = buf;
                 bs.edit_gen = bs.edit_gen.wrapping_add(1);
                 bs.wrap_extend_from = None;
@@ -736,6 +748,126 @@ mod tests {
             status.contains("failed") || status.contains("UTF-16"),
             "the failure is reported, got {status:?}"
         );
+    }
+
+    /// A file whose first 64 KiB is valid UTF-8 and whose next row is not, and the byte offset
+    /// of the bad one in the file.
+    fn bad_row_past_the_sniff(name: &str) -> (Temp, usize) {
+        let mut body = Vec::new();
+        for i in 0..8000 {
+            body.extend_from_slice(format!("row {i:04}\n").as_bytes());
+        }
+        // The encoding is decided from the first chunk, so a bad byte past it is a bad row.
+        assert!(body.len() > 64 * 1024, "the bad row must be past the sniff");
+        let bad_at = body.len() + "bad ".len();
+        body.extend_from_slice(b"bad \xff\xfe bytes\n");
+        body.extend_from_slice(b"after\n");
+        (Temp::new(name, &body), bad_at)
+    }
+
+    /// A row that will not decode stops the read where it is: the rows already decoded are shown,
+    /// and none of them is blank in the bad row's place.
+    #[test]
+    fn the_rows_before_an_undecodable_one_still_arrive() {
+        let (t, _) = bad_row_past_the_sniff("utf8late.txt");
+        let mut ed = ed();
+        ed.start_load(&t.0).expect("start");
+        finish(&mut ed);
+        let read = rows(&ed);
+        assert_eq!(
+            read.len(),
+            8000,
+            "every row before the bad one, and no more"
+        );
+        assert_eq!(read.last().map(String::as_str), Some("row 7999"));
+        assert!(!read.iter().any(String::is_empty), "no row drawn blank");
+    }
+
+    /// The report names the bad byte's offset in the FILE: the row's own index 4 sends the reader
+    /// to the top of a file whose bad byte is 70 KiB down.
+    #[test]
+    fn an_undecodable_row_is_reported_where_it_is_in_the_file() {
+        let (t, bad_at) = bad_row_past_the_sniff("utf8late_at.txt");
+        let mut ed = ed();
+        ed.start_load(&t.0).expect("start");
+        finish(&mut ed);
+        let status = ed.status_text().unwrap_or_default();
+        assert!(
+            status.contains(&format!("not UTF-8 at byte {bad_at}")),
+            "the bad byte's offset in the file ({bad_at}), got {status:?}"
+        );
+        assert!(
+            ed.bs().partial,
+            "a save over the buffer's own path must stay refused"
+        );
+    }
+
+    /// The flash lasts three seconds and the truncation does not: the status line has to still
+    /// say so once the flash has gone.
+    #[test]
+    fn a_failed_read_is_still_said_after_the_flash_has_gone() {
+        let (t, _) = bad_row_past_the_sniff("utf8late_after.txt");
+        let mut ed = ed();
+        ed.start_load(&t.0).expect("start");
+        finish(&mut ed);
+        assert!(
+            flash_text(&ed).contains("Read failed"),
+            "the flash says it first: {:?}",
+            flash_text(&ed)
+        );
+        // The flash expiring is `tick_status` clearing the field; no clock needed.
+        ed.status = None;
+        let status = ed.status_text().unwrap_or_default();
+        assert!(status.contains("Read failed"), "still said: {status:?}");
+        assert!(
+            status.contains("not shown"),
+            "says what is missing: {status:?}"
+        );
+    }
+
+    /// A whole read clears the note, so a good file opened afterwards is not blamed for the last
+    /// one's bad byte.
+    #[test]
+    fn a_whole_read_clears_the_failure_note() {
+        let (bad, _) = bad_row_past_the_sniff("utf8late_then_good.txt");
+        let good = Temp::new("good_after_bad.txt", b"one\ntwo\n");
+        let mut ed = ed();
+        ed.start_load(&bad.0).expect("start");
+        finish(&mut ed);
+        ed.status = None;
+        assert!(!ed.status_text().unwrap_or_default().is_empty());
+        ed.start_load(&good.0).expect("start the good file");
+        finish(&mut ed);
+        ed.status = None;
+        assert!(
+            !ed.status_text().unwrap_or_default().contains("Read failed"),
+            "the note went with the buffer: {:?}",
+            ed.status_text()
+        );
+        assert_eq!(rows(&ed), ["one", "two"]);
+    }
+
+    /// A buffer saved under another name is a whole document of its own, so the note about the
+    /// file it was read from does not follow it.
+    #[test]
+    fn a_save_under_another_name_clears_the_failure_note() {
+        let (t, _) = bad_row_past_the_sniff("utf8late_saveas.txt");
+        let out = std::env::temp_dir().join("rano_loadctrl_utf8late_as.txt");
+        let _ = std::fs::remove_file(&out);
+        let mut ed = ed();
+        ed.start_load(&t.0).expect("start");
+        finish(&mut ed);
+        ed.status = None;
+        assert!(ed.status_text().unwrap_or_default().contains("Read failed"));
+        ed.save_to(out.clone());
+        // The save's own flash, and then what is left of the screen.
+        ed.status = None;
+        assert!(
+            !ed.status_text().unwrap_or_default().contains("Read failed"),
+            "the note went with the partial: {:?}",
+            ed.status_text()
+        );
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

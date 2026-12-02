@@ -6935,6 +6935,98 @@ fn close_modified_buffer_asks_and_n_discards() {
     assert_eq!(lines(&ed), vec!["1"]);
 }
 
+/// Enter is not an answer to the prompts that read a single key. Five of them stay up
+/// and change nothing; the ask reads it as `n` (see `replace_ask_enter_skips_the_match`).
+/// `handle_prompt_key`'s two tables spell that out one variant at a time, and this is
+/// what each of them says.
+#[test]
+fn enter_answers_none_of_the_key_answered_prompts() {
+    // ConfirmSave, from ^X on a modified buffer.
+    let mut ed = test_ed("one");
+    ed.bs_mut().buf.modified = true;
+    press(&mut ed, KeyCode::Char('x'), Mods::CTRL);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmSave));
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(
+        prompt_kind(&ed),
+        Some(PromptKind::ConfirmSave),
+        "Enter kept the question up"
+    );
+    assert!(!ed.quit, "Enter did not quit");
+    assert!(ed.bs().buf.modified, "Enter did not discard the changes");
+    assert_eq!(lines(&ed), vec!["one"]);
+
+    // ConfirmClose, from M-W on a modified buffer.
+    let mut ed = test_ed("one");
+    ed.buffers.push(BufferState::new(buf_with("two")));
+    ed.bs_mut().buf.modified = true;
+    press(&mut ed, KeyCode::Char('w'), Mods::ALT);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmClose));
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmClose));
+    assert_eq!(ed.buffers.len(), 2, "Enter did not close the buffer");
+    assert!(ed.bs().buf.modified);
+
+    // ConfirmOverwrite, from a write onto a file that is not this buffer's.
+    let d = temp_dir("enter_overwrite");
+    let f = d.0.join("there.txt");
+    fs::write(&f, "old\n").unwrap();
+    let mut ed = test_ed("new");
+    ed.do_write(f.display().to_string());
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmOverwrite));
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmOverwrite));
+    assert_eq!(
+        fs::read_to_string(&f).unwrap(),
+        "old\n",
+        "Enter did not write"
+    );
+    assert_eq!(ed.pending_write.as_deref(), Some(f.as_path()));
+
+    // ConfirmExternal, from a save of a file that changed on disk since it was read.
+    let (_d, f, mut ed) = externally_changed("enter_ext");
+    ed.save_to(f.clone());
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmExternal));
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmExternal));
+    assert_eq!(
+        fs::read_to_string(&f).unwrap(),
+        "one\ntwo\nthree from elsewhere\n",
+        "Enter did not overwrite"
+    );
+    assert!(ed.pending_write.is_some(), "the write is still waiting");
+
+    // ConfirmMkdir, from a save whose directory is not there.
+    let d = temp_dir("enter_mkdir");
+    let deep = d.0.join("no/such/dir");
+    let mut ed = test_ed("hello");
+    ed.bs_mut().buf.modified = true;
+    ed.do_write(deep.join("f.txt").display().to_string());
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmMkdir));
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ConfirmMkdir));
+    assert!(!deep.exists(), "Enter made no directory");
+    assert!(ed.pending_dir.is_some(), "the directory is still to make");
+    assert!(ed.bs().buf.modified);
+
+    // ReplaceAsk: the one of the six that Enter does answer, by skipping the match.
+    let mut ed = test_ed("aa\naa");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "aa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+    assert_eq!(ed.replace_pos, Some(Pos { row: 1, col: 0 }));
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+    assert_eq!(
+        ed.replace_pos,
+        Some(Pos { row: 0, col: 0 }),
+        "Enter skipped row 1"
+    );
+    assert_eq!(lines(&ed), vec!["aa", "aa"], "Enter replaced nothing");
+}
+
 #[test]
 fn close_modified_buffer_y_saves_then_closes() {
     let d = temp_dir("close_save");

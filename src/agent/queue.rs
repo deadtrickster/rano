@@ -7,7 +7,7 @@ use crate::render::{Line, Span};
 use crate::style::Role;
 
 use super::pane::{self, PaneLines};
-use super::text::{clean_line, one, trim_to, wrap};
+use super::text::{clean_line, one, trim_to, visible_width, wrap};
 
 /// The head's reading of an entry's state, for its mark: `waiting`, `taken` and `landed` are not
 /// problems; failed, conflict and stale park an entry for a person and are the loud ones.
@@ -81,14 +81,18 @@ impl QueuePane {
         let cursor = self.selected.min(self.entries.len().saturating_sub(1));
         for (i, e) in self.entries.iter().enumerate() {
             let (mark, role) = e.mark.mark();
+            let tail = format!("· {} · {}", clean_line(&e.state), e.age);
+            // The branch is the only part of the row whose length is the daemon's rather than
+            // the pane's, so it is the part that gives. Cutting the tail instead would drop the
+            // state and the age, which are the two facts the row exists to carry.
+            let head = visible_width(pane::mark(i == cursor)) + 1 + visible_width(mark);
+            let room = w.saturating_sub(head + 2 + visible_width(&tail));
+            let branch = trim_to(&clean_line(&e.branch), room);
             out.push_stop(Line::new(vec![
                 Span::raw(format!("{} ", pane::mark(i == cursor))),
                 Span::role(mark, role),
-                Span::raw(format!(" {} ", clean_line(&e.branch))),
-                Span::role(
-                    format!("· {} · {}", clean_line(&e.state), e.age),
-                    Role::Faint,
-                ),
+                Span::raw(format!(" {branch} ")),
+                Span::role(tail, Role::Faint),
             ]));
             let review = match &e.review {
                 ReviewState::NotAsked => " · nobody has reviewed it".to_string(),
@@ -331,6 +335,26 @@ mod tests {
         let c = QueuePane::default().content(120);
         assert!(c.stop_rows.is_empty());
         assert!(plain(&c.lines)[2].contains("A branch lands here"));
+    }
+
+    /// A branch name longer than the pane gives, and the state and the age stay: they are the two
+    /// facts the row exists to carry, and the branch is the part whose length is the daemon's.
+    #[test]
+    fn a_row_too_long_for_the_pane_loses_its_branch_and_not_its_state() {
+        let mut e = entry("m1", MergeMark::Waiting, ReviewState::NotAsked);
+        e.branch = "agent/a-branch-whose-name-nobody-asked-for-being-this-long".into();
+        let p = QueuePane {
+            entries: vec![e],
+            selected: 0,
+        };
+        let rows = plain(&p.content(40).lines);
+        assert_eq!(rows[2], "▸ [ ] agent/a-branch-w… · waiting · 4.0s");
+        // Wide enough, nothing is cut and no ellipsis appears.
+        let wide = plain(&p.content(120).lines);
+        assert_eq!(
+            wide[2],
+            "▸ [ ] agent/a-branch-whose-name-nobody-asked-for-being-this-long · waiting · 4.0s"
+        );
     }
 
     /// An entry the queue no longer holds is said, not drawn empty; one it holds names where the

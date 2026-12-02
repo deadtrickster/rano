@@ -173,7 +173,6 @@ Engine is wasmtime (decided). No file watching or mtime polling (decided).
 
 - `monitors.rs`, `queue.rs` and `config.rs` keep their own renderers because the list has no
   sections or blank lines. If wanted, add a section field and a "detail only while picked" field.
-- `queue.rs` draws no hint when the queue is empty and never cuts its rows to `w`.
 
 ## Todo sync (host side, not rano)
 

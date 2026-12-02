@@ -4,6 +4,48 @@
 //! visual row a buffer row starts at, and the buffer row a visual row falls in - are O(log rows),
 //! and an edit to one row moves one entry instead of re-summing every row below it.
 
+/// The rows one edit rewrote: `old` rows at `at` became `new` rows there. Every row after them is
+/// the row it was, moved, which is why a split or a join need not measure the file again.
+///
+/// A wrong one of these is a wrong table, not a slow one: the rows it does not name are taken as
+/// measured. So an edit that cannot say which rows it rewrote passes none and gets a full rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WrapEdit {
+    /// First row the edit rewrote.
+    pub(crate) at: usize,
+    /// How many rows were there before it.
+    pub(crate) old: usize,
+    /// How many are there now.
+    pub(crate) new: usize,
+}
+
+impl WrapEdit {
+    /// One row's text changed, and no row came or went.
+    pub(crate) fn row(at: usize) -> Self {
+        Self { at, old: 1, new: 1 }
+    }
+
+    /// Row `at` became two rows: Enter, or a paste that held a newline.
+    pub(crate) fn split(at: usize) -> Self {
+        Self { at, old: 1, new: 2 }
+    }
+
+    /// Rows `at` and `at + 1` became one.
+    pub(crate) fn join(at: usize) -> Self {
+        Self { at, old: 2, new: 1 }
+    }
+
+    /// `gone` rows at `at` went. The row that followed them is measured again, because a delete
+    /// that removed a row can carry on into it.
+    pub(crate) fn removed(at: usize, gone: usize) -> Self {
+        Self {
+            at,
+            old: gone + 1,
+            new: 1,
+        }
+    }
+}
+
 /// One entry per buffer row plus the leading zero: `at(r)` is the visual row buffer row `r`
 /// begins at, and it is strictly increasing because every row spans at least one visual row.
 ///
@@ -61,6 +103,10 @@ impl WrapPrefix {
     }
 
     /// Start over from one segment count per row, in one pass.
+    ///
+    /// This is also the door for a change of row count: inserting in the middle of a Fenwick
+    /// tree shifts every index after it, so a row that was split or joined is applied by
+    /// rebuilding from counts the caller already holds, not by moving entries.
     pub fn rebuild<I: IntoIterator<Item = usize>>(&mut self, segs: I) {
         self.tree.clear();
         self.tree.push(0);

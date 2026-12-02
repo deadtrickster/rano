@@ -11,6 +11,7 @@ use crate::term::{MouseButton, MouseEvent, MouseKind, Picture, Pictures, Proto};
 
 use crate::BufferState;
 use crate::RowWrap;
+use crate::WrapEdit;
 use crate::atomic_write::write_atomic;
 use crate::buffer::{Buffer, DiskStamp, Pos};
 use crate::config;
@@ -722,7 +723,7 @@ impl Editor {
     }
 
     /// Rebuild the visual-row prefix table when the buffer or the wrap width
-    /// changed; an edit that names its one changed row re-scans only that row.
+    /// changed; an edit that names the rows it rewrote re-scans only those.
     pub(crate) fn ensure_wrap_prefix(&mut self) {
         if !self.wrap {
             // Nothing maintains the table while wrap is off, so an edit made now would leave the
@@ -733,7 +734,7 @@ impl Editor {
                 bs.wrap_rows.clear();
                 bs.wrap_prefix.clear();
                 bs.wrap_lines = 0;
-                bs.wrap_dirty_row = None;
+                bs.wrap_edit = None;
                 bs.wrap_extend_from = None;
             }
             return;
@@ -771,22 +772,43 @@ impl Editor {
                 return;
             }
         }
-        // The cheap path: same rows, one of them edited.
-        if self.bs().wrap_lines == n
-            && self.bs().wrap_rows.len() == n
-            && self.bs().wrap_prefix.len() == n + 1
-            && let Some(row) = self.bs().wrap_dirty_row
-            && row < n
+        // The rows this edit rewrote, when it could name them: those are measured and the rest
+        // move. The table must cover the rows it was built for, and the edit must be the one
+        // since that build - a second edit would have overwritten the first one's rows here.
+        let bs = self.bs();
+        let covers = bs.wrap_rows.len() == bs.wrap_lines
+            && bs.wrap_prefix.len() == bs.wrap_lines + 1
+            && bs.wrap_key == (bs.edit_gen.wrapping_sub(1), vw);
+        if let Some(edit) = bs.wrap_edit
+            && covers
+            && edit.at + edit.old <= bs.wrap_lines
+            && edit.at + edit.new <= n
+            && bs.wrap_lines - edit.old + edit.new == n
         {
-            let row_wrap = Self::row_wrap_of_line(self.bs().buf.row(row), tw, vw);
-            let segs = Self::segs_of(&row_wrap, vw);
+            if edit.old == 1 && edit.new == 1 {
+                let row_wrap = Self::row_wrap_of_line(self.bs().buf.row(edit.at), tw, vw);
+                let segs = Self::segs_of(&row_wrap, vw);
+                // One row moved, so one entry moves: the tree takes it in O(log rows), where
+                // the table this replaced re-summed every row below the edit.
+                let bs = self.bs_mut();
+                bs.wrap_rows[edit.at] = row_wrap;
+                bs.wrap_prefix.set(edit.at, segs);
+            } else {
+                let fresh: Vec<RowWrap> = (edit.at..edit.at + edit.new)
+                    .map(|r| Self::row_wrap_of_line(self.bs().buf.row(r), tw, vw))
+                    .collect();
+                let bs = self.bs_mut();
+                // The rows below the edit keep their geometry and only move. A Fenwick tree
+                // cannot insert in the middle - every index after it would shift - so the tree
+                // is rebuilt from the geometry kept beside it: O(rows) arithmetic, no row read.
+                bs.wrap_rows.splice(edit.at..edit.at + edit.old, fresh);
+                bs.wrap_prefix
+                    .rebuild(bs.wrap_rows.iter().map(|w| Self::segs_of(w, vw)));
+            }
             let bs = self.bs_mut();
-            bs.wrap_rows[row] = row_wrap;
-            // One row moved, so one entry moves: the tree takes it in O(log rows), where
-            // the table this replaced re-summed every row below the edit.
-            bs.wrap_prefix.set(row, segs);
             bs.wrap_key = key;
-            bs.wrap_dirty_row = None;
+            bs.wrap_lines = n;
+            bs.wrap_edit = None;
             bs.wrap_extend_from = None;
             return;
         }
@@ -803,7 +825,7 @@ impl Editor {
         bs.wrap_rows = rows;
         bs.wrap_key = key;
         bs.wrap_lines = n;
-        bs.wrap_dirty_row = None;
+        bs.wrap_edit = None;
         bs.wrap_extend_from = None;
     }
 
@@ -1130,17 +1152,24 @@ impl Editor {
         // pause.
     }
 
-    /// An edit whose one changed row is known: only that row is re-measured. A
-    /// mistake here is slow, not wrong — the full rebuild is the fallback.
+    /// An edit whose one changed row is known: only that row is re-measured.
     pub(crate) fn edit_invalidate_row(&mut self, row: usize) {
-        self.edit_invalidate_impl(Some(row));
+        self.edit_invalidate_impl(Some(WrapEdit::row(row)));
+    }
+
+    /// An edit that rewrote rows at a known place, and possibly a known number of them: the
+    /// rows it names are measured and the rows after them only move. A wrong `WrapEdit` here
+    /// is a wrong table rather than a slow one, so an edit that cannot say which rows it
+    /// rewrote calls `edit_invalidate` and pays for the rebuild.
+    pub(crate) fn edit_invalidate_rows(&mut self, edit: WrapEdit) {
+        self.edit_invalidate_impl(Some(edit));
     }
 
     pub(crate) fn edit_invalidate(&mut self) {
         self.edit_invalidate_impl(None);
     }
 
-    fn edit_invalidate_impl(&mut self, row: Option<usize>) {
+    fn edit_invalidate_impl(&mut self, edit: Option<WrapEdit>) {
         {
             let bs = self.bs_mut();
             // An edit during a load: stop the rest from landing underneath.
@@ -1153,7 +1182,7 @@ impl Editor {
             bs.search.current = 0;
             bs.edit_gen = bs.edit_gen.wrapping_add(1);
             bs.lsp_dirty = true;
-            bs.wrap_dirty_row = row;
+            bs.wrap_edit = edit;
         }
         // A citation about lines that no longer say what they said is gone; a hunk
         // stays and turns stale, because it is work not yet done.
@@ -2495,7 +2524,7 @@ impl Editor {
             None => (self.bs().cursor.row, self.bs().cursor.row + 1),
         };
         self.begin_action(ActionKind::Newline, first, last);
-        self.delete_selection_if_any();
+        let cut = self.delete_selection_if_any();
         let row = self.bs().cursor.row;
         let col = self.bs().cursor.col;
         // With auto_indent, carry the leading whitespace onto the new row; an
@@ -2537,7 +2566,13 @@ impl Editor {
             };
         }
         self.finish_step();
-        self.edit_invalidate();
+        if cut {
+            // A region went first, so the rows this edit rewrote are not the row Enter split.
+            self.edit_invalidate();
+        } else {
+            // One row split in two: the rows below keep their geometry and move.
+            self.edit_invalidate_rows(WrapEdit::split(row));
+        }
     }
 
     pub(crate) fn backspace(&mut self) {
@@ -2567,6 +2602,7 @@ impl Editor {
             return;
         }
         let mut same_row = false;
+        let rows_before = self.bs().buf.row_count();
         if c.col > 0 {
             same_row = true;
             // Soft tabs: on leading whitespace, backspace eats a whole indent unit.
@@ -2599,11 +2635,15 @@ impl Editor {
             };
         }
         self.finish_step();
-        if same_row {
+        let gone = rows_before.saturating_sub(self.bs().buf.row_count());
+        if !same_row {
+            // Joined two rows: the rows below keep their geometry and move.
+            self.edit_invalidate_rows(WrapEdit::join(c.row - 1));
+        } else if gone == 0 {
             self.edit_invalidate_row(c.row);
         } else {
-            // Joined two rows: the whole table below shifts.
-            self.edit_invalidate();
+            // Backspacing a one-character row empties it, and the buffer drops the row.
+            self.edit_invalidate_rows(WrapEdit::removed(c.row, gone));
         }
         if had_popup {
             self.maybe_request_completion();
@@ -2631,14 +2671,20 @@ impl Editor {
             self.finish_step();
             return;
         }
+        let rows_before = self.bs().buf.row_count();
         let same_row = c.col < self.bs().buf.line_len(c.row);
         self.bs_mut().buf.delete_at(c.row, c.col);
         self.clamp_cursor();
         self.finish_step();
-        if same_row {
+        let gone = rows_before.saturating_sub(self.bs().buf.row_count());
+        if !same_row {
+            // Joined with the next row: the rows below keep their geometry and move.
+            self.edit_invalidate_rows(WrapEdit::join(c.row));
+        } else if gone == 0 {
             self.edit_invalidate_row(c.row);
         } else {
-            self.edit_invalidate();
+            // Deleting a row's last character emptied it, and the buffer drops the row.
+            self.edit_invalidate_rows(WrapEdit::removed(c.row, gone));
         }
     }
 

@@ -227,7 +227,7 @@ fn bench_breakdown() {
         let (t, _) = time(3, || {
             let bs = e.bs_mut();
             bs.edit_gen = bs.edit_gen.wrapping_add(1);
-            bs.wrap_dirty_row = Some(bs.cursor.row);
+            bs.wrap_edit = Some(crate::WrapEdit::row(bs.cursor.row));
             e.ensure_wrap_prefix();
         });
         println!("    {:>22}  {}", "wrap table (re-sum)", ms(t));
@@ -2164,7 +2164,7 @@ fn wrap_table_cost() {
     let t_editor = least(|| {
         let bs = e.bs_mut();
         bs.edit_gen = bs.edit_gen.wrapping_add(1);
-        bs.wrap_dirty_row = Some(row);
+        bs.wrap_edit = Some(crate::WrapEdit::row(row));
         e.ensure_wrap_prefix();
         std::hint::black_box(e.bs().wrap_prefix.total());
     });
@@ -2178,11 +2178,11 @@ fn wrap_table_cost() {
         std::hint::black_box(&tree);
     });
     // And the whole full-rebuild path through the editor, measuring every row included: the
-    // figure a person pays after Enter or a paste, where the table is the small part.
+    // figure a person pays after a paste or any edit that cannot name its rows.
     let t_full_editor = least(|| {
         let bs = e.bs_mut();
         bs.edit_gen = bs.edit_gen.wrapping_add(1);
-        bs.wrap_dirty_row = None;
+        bs.wrap_edit = None;
         bs.wrap_lines = 0;
         e.ensure_wrap_prefix();
         std::hint::black_box(e.bs().wrap_prefix.total());
@@ -2244,4 +2244,187 @@ fn wrap_table_cost() {
     );
     // The answers must still agree, or the numbers above are about different tables.
     assert_eq!(tree.snapshot(), vec_table, "the append paths agree");
+}
+
+/// TODO.md carried "a wrap table updated per row: `newline` and other unnamed edits rebuild every
+/// row". At 2.6M rows this prices Enter and the Backspace that joins two rows through the editor,
+/// splits that cost into the row measuring and the tree's own arithmetic, and counts the rows a
+/// newline really changes - the rebuild throws away 2.6M measurements to replace two.
+///
+/// ```text
+/// cargo test --release --lib -- --exact bench::wrap_row_change_cost --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "builds a 2.6M-row buffer and measures it; run explicitly with --ignored --nocapture"]
+fn wrap_row_change_cost() {
+    use crate::buffer::Pos;
+
+    /// The least of five samples: contention only ever makes a sample slower.
+    fn least<F: FnMut()>(mut f: F) -> u128 {
+        let mut best = u128::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            f();
+            best = best.min(t.elapsed().as_nanos());
+        }
+        best
+    }
+
+    /// What `ensure_wrap_prefix` asks of a row, without reading its text again.
+    fn segs_of(row_wrap: &crate::RowWrap, vw: usize) -> usize {
+        match &row_wrap.segs {
+            Some(s) => s.len(),
+            None => row_wrap.w.div_ceil(vw).max(1),
+        }
+    }
+
+    const ROWS: usize = 2_600_000;
+    // Short lines, and a long one every seventh row, so the table is not a table of ones.
+    let text: String = (0..ROWS)
+        .map(|i| {
+            let body = if i % 7 == 0 {
+                "y".repeat(200)
+            } else {
+                "x".repeat(i % 40)
+            };
+            format!("line {i} {body}\n")
+        })
+        .collect();
+    let mut e = Editor::new(
+        Buffer::from_text(&text, None, crate::encoding::Encoding::Utf8),
+        config::Config::default(),
+    );
+    e.text_w = 120;
+    e.text_h = 36;
+    e.show_line_numbers = false;
+    e.ensure_wrap_prefix();
+    let vw = e.view_w();
+    let rows = e.bs().buf.row_count();
+    assert_eq!(rows, ROWS, "the fixture");
+    let at = rows / 2;
+    // Mid-row, so the split makes two rows of ordinary length.
+    let col = (e.bs().buf.row(at).len() / 2).max(1);
+
+    // The table as it stands, before any edit: what a shift has to reproduce.
+    let old_rows = e.bs().wrap_rows.clone();
+
+    // One newline, alone, for the shape: every row but the split one keeps its geometry and
+    // moves down by one.
+    e.bs_mut().cursor = Pos { row: at, col };
+    e.newline();
+    e.ensure_wrap_prefix();
+    let after_newline = e.bs().wrap_rows.clone();
+    let after_newline_prefix = e.bs().wrap_prefix.snapshot();
+    let split_at = at;
+    let unchanged_above = old_rows[..split_at] == after_newline[..split_at];
+    let shifted_tail_agrees = old_rows[split_at + 1..] == after_newline[split_at + 2..];
+
+    // The keystroke: a newline, then the frame's table work, which is the whole of what Enter
+    // costs the table. A row of its own, so the five samples do not split one another.
+    let timed_at = at + 500_000;
+    let timed_col = (e.bs().buf.row(timed_at).len() / 2).max(1);
+    let t_newline = least(|| {
+        e.bs_mut().cursor = Pos {
+            row: timed_at,
+            col: timed_col,
+        };
+        e.newline();
+        e.ensure_wrap_prefix();
+        std::hint::black_box(e.bs().wrap_prefix.total());
+    });
+    // The join: Backspace at column 0 of a row, which is two rows becoming one. Distinct rows
+    // per sample, so every sample joins two rows nobody has joined before.
+    let mut joins = (1..=6).map(|k| at + k * 1000).collect::<Vec<usize>>();
+    let t_join = least(|| {
+        let row = joins.pop().unwrap_or(at);
+        e.bs_mut().cursor = Pos { row, col: 0 };
+        e.backspace();
+        e.ensure_wrap_prefix();
+        std::hint::black_box(e.bs().wrap_prefix.total());
+    });
+
+    // The two ways of pricing the rebuild: the row measuring alone, and the tree's arithmetic.
+    let t_measure = least(|| {
+        std::hint::black_box(e.wrap_prefix_reference());
+    });
+    let segs = after_newline
+        .iter()
+        .map(|w| segs_of(w, vw))
+        .collect::<Vec<usize>>();
+    let mut tree = crate::WrapPrefix::default();
+    let t_tree = least(|| {
+        tree.rebuild(segs.iter().copied());
+        std::hint::black_box(tree.total());
+    });
+
+    // The shape a fix would take: move the rows once, then rebuild the tree from the geometry
+    // the table already holds, which reads no row's text.
+    let mut scratch_rows = old_rows.clone();
+    let fresh = (
+        crate::RowWrap { segs: None, w: 20 },
+        crate::RowWrap { segs: None, w: 7 },
+    );
+    let t_splice = least(|| {
+        scratch_rows.splice(split_at..split_at + 1, [fresh.0.clone(), fresh.1.clone()]);
+        tree.rebuild(scratch_rows.iter().map(|w| segs_of(w, vw)));
+        std::hint::black_box(tree.total());
+    });
+    assert!(
+        unchanged_above,
+        "a newline changed the geometry of a row above the split"
+    );
+    assert!(
+        shifted_tail_agrees,
+        "a newline changed the geometry of a row below the split"
+    );
+    // The splice really does answer what the rebuild answered, on the real split rows.
+    let mut spliced = old_rows.clone();
+    let split = [
+        after_newline[split_at].clone(),
+        after_newline[split_at + 1].clone(),
+    ];
+    spliced.splice(split_at..split_at + 1, split);
+    let mut check = crate::WrapPrefix::default();
+    check.rebuild(spliced.iter().map(|w| segs_of(w, vw)));
+    assert_eq!(
+        check.snapshot(),
+        after_newline_prefix,
+        "the splice path answers what the full rebuild answers"
+    );
+
+    let ms = |ns: u128| ns as f64 / 1e6;
+    println!("\nwrap table after a row-count change - {rows} rows, view width {vw}\n");
+    println!(
+        "{:<48} {:>10.3}",
+        "newline, whole editor path",
+        ms(t_newline)
+    );
+    println!("{:<48} {:>10.3}", "backspace joining two rows", ms(t_join));
+    println!(
+        "{:<48} {:>10.3}",
+        "  ... measuring every row alone",
+        ms(t_measure)
+    );
+    println!(
+        "{:<48} {:>10.3}",
+        "  ... the tree's rebuild alone",
+        ms(t_tree)
+    );
+    println!(
+        "{:<48} {:>10.3}",
+        "the splice path: move the tail, rebuild",
+        ms(t_splice)
+    );
+    println!(
+        "{:<48} {:>10.3}x",
+        "newline / the splice path",
+        ms(t_newline) / ms(t_splice).max(f64::MIN_POSITIVE)
+    );
+    println!(
+        "\na newline measured two rows of {}; the {} above it and the {} below kept theirs",
+        after_newline.len(),
+        split_at,
+        after_newline.len() - split_at - 2
+    );
+    println!();
 }

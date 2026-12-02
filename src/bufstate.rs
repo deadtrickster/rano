@@ -12,7 +12,7 @@ use crate::exec;
 use crate::lsp;
 use crate::search_ctrl::SearchState;
 use crate::syntax;
-use crate::wrapidx::WrapPrefix;
+use crate::wrapidx::{WrapEdit, WrapPrefix};
 
 /// Soft-wrap segment starts for a non-simple row: `(char index, display column)`
 /// per segment, so callers need not recompute `seg * view_w`.
@@ -80,11 +80,13 @@ pub struct BufferState {
     /// as `wrap_prefix`.
     pub(crate) wrap_rows: Vec<RowWrap>,
     pub(crate) wrap_key: (u64, usize),
-    /// Row count the table was built for: a change forces a full rebuild.
+    /// Row count the table was built for. A change of count is carried by the edit that
+    /// made it, or else forces a full rebuild.
     pub(crate) wrap_lines: usize,
-    /// The one row whose content changed, when an edit can name it; None rebuilds in
-    /// full.
-    pub(crate) wrap_dirty_row: Option<usize>,
+    /// The rows the last edit rewrote, when the edit could name them; None rebuilds in
+    /// full. A row-count change is carried by the rows after `at` moving, not by their
+    /// being measured again.
+    pub(crate) wrap_edit: Option<WrapEdit>,
     /// An append changed the buffer: the first `k` rows are untouched, so the table
     /// extends from `k` instead of rebuilding.
     pub(crate) wrap_extend_from: Option<usize>,
@@ -184,7 +186,7 @@ impl BufferState {
             wrap_rows: Vec::new(),
             wrap_key: (0, 0),
             wrap_lines: 0,
-            wrap_dirty_row: None,
+            wrap_edit: None,
             wrap_extend_from: None,
             edit_gen: 0,
             load: None,

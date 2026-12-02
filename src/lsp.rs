@@ -50,6 +50,9 @@ pub enum LspEvent {
     },
     /// The result of a `textDocument/completion` request.
     Completion(Vec<CompletionItem>),
+    /// A `window/showMessage`: the server's word for the operator, flashed in the editor.
+    /// Its `window/logMessage` sibling goes to `ServerLog` instead of to an event.
+    ShowMessage(String),
     /// A request the server sent us (a method, an id and its params): the client must
     /// answer it. The answer is by method - see [`server_response`].
     ServerRequest {
@@ -595,10 +598,38 @@ fn server_response(method: &str, params: &Value, folders: &Value) -> Value {
     }
 }
 
+/// What a notification from the server means to us. Everything else - progress reports,
+/// and the methods of a server speaking some dialect we do not - needs nothing.
+#[derive(Debug)]
+enum ServerNote {
+    Diagnostics {
+        uri: String,
+        diags: Vec<Diagnostic>,
+    },
+    /// `window/showMessage`: for the operator.
+    Show(String),
+    /// `window/logMessage`: for the log, next to the server's stderr.
+    Log(String),
+}
+
+fn server_notification(method: &str, params: &Value) -> Option<ServerNote> {
+    let message = || params["message"].as_str().unwrap_or("").to_string();
+    match method {
+        "textDocument/publishDiagnostics" => Some(ServerNote::Diagnostics {
+            uri: params["uri"].as_str().unwrap_or("").to_string(),
+            diags: parse_diagnostics(&params["diagnostics"]),
+        }),
+        "window/showMessage" => Some(ServerNote::Show(message())),
+        "window/logMessage" => Some(ServerNote::Log(message())),
+        _ => None,
+    }
+}
+
 fn spawn_reader(
     stdout: ChildStdout,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     completion_ids: Arc<Mutex<HashSet<u64>>>,
+    log: Arc<Mutex<ServerLog>>,
     tx: mpsc::Sender<LspEvent>,
 ) {
     std::thread::spawn(move || {
@@ -616,15 +647,21 @@ fn spawn_reader(
                     });
                 }
                 // A notification from the server (method, no id).
-                (Some(m), None) => {
-                    if m == "textDocument/publishDiagnostics" {
-                        let uri = v["params"]["uri"].as_str().unwrap_or("").to_string();
-                        let diags = parse_diagnostics(&v["params"]["diagnostics"]);
+                (Some(m), None) => match server_notification(m, &v["params"]) {
+                    Some(ServerNote::Diagnostics { uri, diags }) => {
                         let _ = tx.send(LspEvent::Diagnostics { uri, diags });
                     }
-                    // Other notifications (logMessage, showMessage, progress)
-                    // are not surfaced yet.
-                }
+                    Some(ServerNote::Show(text)) => {
+                        let _ = tx.send(LspEvent::ShowMessage(text));
+                    }
+                    // The server's own words, in the same place as its stderr.
+                    Some(ServerNote::Log(text)) => {
+                        if let Ok(mut l) = log.lock() {
+                            l.record(&text);
+                        }
+                    }
+                    None => {}
+                },
                 // A response to one of our requests: with a pending waiter it is
                 // synchronous (handshake, shutdown); everything else rano sends is
                 // completion.
@@ -675,6 +712,45 @@ fn did_change_params(uri: &str, version: i32, old_end: (u64, u64), text: &str) -
     })
 }
 
+/// The `initialize` params. What we declare is what a server offers: a capability left
+/// out is a feature the server never sends, so the three rano has keys for are spelled out
+/// instead of left to a server's guess about what a client this small can show.
+fn initialize_params(process_id: u32, root_uri: &str, folders: &Value) -> Value {
+    json!({
+        "processId": process_id,
+        "rootUri": root_uri,
+        "workspaceFolders": folders,
+        "capabilities": {
+            "textDocument": {
+                "publishDiagnostics": { "relatedInformation": true },
+                "synchronization": {},
+                // Snippets are accepted because `strip_snippet` flattens them, and
+                // `contextSupport` because the trigger character is what a `.` asks with.
+                "completion": {
+                    "dynamicRegistration": true,
+                    "contextSupport": true,
+                    "completionItem": {
+                        "snippetSupport": true,
+                        "commitCharactersSupport": true,
+                        "documentationFormat": [ "markdown", "plaintext" ],
+                        "deprecatedSupport": true,
+                        "preselectSupport": true
+                    }
+                },
+                "definition": { "dynamicRegistration": true, "linkSupport": true },
+                "hover": {
+                    "dynamicRegistration": true,
+                    "contentFormat": [ "markdown", "plaintext" ]
+                }
+            },
+            // The server asks for a progress token, sends `$/progress`, and gets silence:
+            // declaring it is what stops it reporting through `showMessage` instead.
+            "window": { "workDoneProgress": true },
+            "workspace": { "workspaceFolders": true, "configuration": true }
+        }
+    })
+}
+
 impl LspClient {
     /// Spawn the server for `lang` rooted at `root`, open `doc` with `text`,
     /// and complete the initialize handshake.
@@ -702,7 +778,13 @@ impl LspClient {
             Arc::new(Mutex::new(HashMap::new()));
         let completion_ids: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
         let (tx, rx) = mpsc::channel();
-        spawn_reader(stdout, pending.clone(), completion_ids.clone(), tx);
+        spawn_reader(
+            stdout,
+            pending.clone(),
+            completion_ids.clone(),
+            log.clone(),
+            tx,
+        );
 
         let mut client = Self {
             child,
@@ -791,22 +873,8 @@ impl LspClient {
     }
 
     fn handshake(&mut self, text: &str) -> Result<(), String> {
-        let root_name = Path::new(&self.root_uri)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let params = json!({
-            "processId": std::process::id(),
-            "rootUri": self.root_uri,
-            "workspaceFolders": [{ "uri": self.root_uri, "name": root_name }],
-            "capabilities": {
-                "textDocument": {
-                    "publishDiagnostics": { "relatedInformation": true },
-                    "synchronization": {}
-                },
-                "workspace": {}
-            }
-        });
+        let folders = self.workspace_folders();
+        let params = initialize_params(std::process::id(), &self.root_uri, &folders);
         let (id, rx) = self.request("initialize", params);
         let result = self.wait(id, rx, Duration::from_secs(15))?;
         if result.get("capabilities").is_none() {
@@ -844,6 +912,21 @@ impl LspClient {
         let params = did_change_params(&uri, self.doc_version, self.sent_end, text);
         self.sent_end = text_end(text);
         self.notify("textDocument/didChange", params);
+    }
+
+    /// Tell the server the document is gone. A shutdown alone leaves it holding a document
+    /// no editor has, and a reopened file arrives as a second one with the same URI.
+    pub fn did_close(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        let Some(uri) = self.doc_uri.clone() else {
+            return;
+        };
+        self.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": uri } }),
+        );
     }
 
     /// Drain the notifications the reader thread delivered, and answer any request the
@@ -1248,6 +1331,108 @@ mod tests {
             json!({ "line": 0, "character": 0 })
         );
         assert_eq!(v["contentChanges"][0]["text"], "abc\ndef\n");
+    }
+
+    /// The four capabilities rano has keys for must be in what it declares: a server
+    /// offers what the client said it can show.
+    #[test]
+    fn initialize_declares_the_features_rano_uses() {
+        let folders = json!([{ "uri": "file:///proj", "name": "proj" }]);
+        let p = initialize_params(42, "file:///proj", &folders);
+        assert_eq!(p["processId"], 42);
+        assert_eq!(p["rootUri"], "file:///proj");
+        assert_eq!(p["workspaceFolders"], folders);
+        let td = &p["capabilities"]["textDocument"];
+        for key in [
+            "completion",
+            "definition",
+            "hover",
+            "publishDiagnostics",
+            "synchronization",
+        ] {
+            assert!(td[key].is_object(), "{key} declared: {p}");
+        }
+        assert_eq!(
+            td["completion"]["completionItem"]["snippetSupport"], true,
+            "snippets are flattened by `strip_snippet`, so accepting them is honest"
+        );
+        assert_eq!(
+            td["hover"]["contentFormat"],
+            json!(["markdown", "plaintext"])
+        );
+        assert_eq!(p["capabilities"]["window"]["workDoneProgress"], true);
+        // The two server requests answered by method are the two declared for here.
+        assert_eq!(p["capabilities"]["workspace"]["workspaceFolders"], true);
+        assert_eq!(p["capabilities"]["workspace"]["configuration"], true);
+    }
+
+    /// Which notifications reach the editor, which reach the log, and which are dropped.
+    #[test]
+    fn a_notification_is_routed_by_method() {
+        let note = server_notification(
+            "window/showMessage",
+            &json!({ "type": 3, "message": "indexing" }),
+        );
+        assert!(
+            matches!(&note, Some(ServerNote::Show(t)) if t == "indexing"),
+            "showMessage is for the operator: {note:?}"
+        );
+        let note = server_notification(
+            "window/logMessage",
+            &json!({ "type": 1, "message": "crates not found" }),
+        );
+        assert!(
+            matches!(&note, Some(ServerNote::Log(t)) if t == "crates not found"),
+            "logMessage is for the log: {note:?}"
+        );
+        match server_notification(
+            "textDocument/publishDiagnostics",
+            &json!({ "uri": "file:///a.rs", "diagnostics": [ { "message": "boom" } ] }),
+        ) {
+            Some(ServerNote::Diagnostics { uri, diags }) => {
+                assert_eq!(uri, "file:///a.rs");
+                assert_eq!(diags.len(), 1);
+            }
+            other => panic!("diagnostics expected, got {other:?}"),
+        }
+        // A message with no text is still a message; an unknown method is nothing.
+        assert!(
+            matches!(server_notification("window/showMessage", &Value::Null),
+                Some(ServerNote::Show(t)) if t.is_empty())
+        );
+        assert!(server_notification("$/progress", &json!({})).is_none());
+        assert!(server_notification("textDocument/didSave", &json!({})).is_none());
+    }
+
+    /// Closing a document is said to the server, not just implied by the client going
+    /// away: a reopened file must not become a second document with the same URI.
+    #[test]
+    fn did_close_says_the_document_is_gone() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (_, rx) = mpsc::channel();
+        let mut client = test_client(rx, buf.clone());
+        client.initialized = true;
+        client.doc_uri = Some("file:///tmp/x.rs".into());
+        client.did_close();
+        let written = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            written.contains("\"method\":\"textDocument/didClose\""),
+            "got: {written}"
+        );
+        assert!(written.contains("file:///tmp/x.rs"), "got: {written}");
+        // Drop would otherwise wait 2 s for a shutdown answer `cat` never sends.
+        client.initialized = false;
+
+        // Before the handshake the server has no document to close.
+        let buf2 = Arc::new(Mutex::new(Vec::new()));
+        let (_, rx2) = mpsc::channel();
+        let mut before = test_client(rx2, buf2.clone());
+        before.doc_uri = Some("file:///tmp/x.rs".into());
+        before.did_close();
+        assert!(
+            buf2.lock().unwrap().is_empty(),
+            "no didClose before initialize"
+        );
     }
 
     #[test]

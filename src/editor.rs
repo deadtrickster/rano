@@ -3027,7 +3027,9 @@ impl Editor {
             return;
         };
         let row = row.clamp(1, self.bs().buf.row_count());
-        let col = col.clamp(0, self.bs().buf.line_len(row - 1));
+        // Both numbers are 1-based, so the caret lands on the character the reader was told
+        // to count to: `2,3` and the status row's `Col 3` are the same place.
+        let col = (col - 1).min(self.bs().buf.line_len(row - 1));
         self.bs_mut().cursor = Pos { row: row - 1, col };
         self.loc_until = Some(Instant::now() + Duration::from_secs(2));
     }
@@ -4661,9 +4663,10 @@ impl Editor {
     }
 }
 
-/// `M-g`'s argument: `N` or `N,C`, the row 1-based and the column 0-based, with no room
-/// for anything else. `None` is a refusal the caller flashes rather than a guess, because
-/// a wrong destination looks exactly like a right one once the cursor has moved.
+/// `C-/`'s argument: `N` or `N,C`, both 1-based - the same numbers the status row shows, so the
+/// column typed is the column read back. No room for anything else: `None` is a refusal the
+/// caller flashes rather than a guess, because a wrong destination looks exactly like a right
+/// one once the cursor has moved.
 fn parse_goto(text: &str) -> Option<(usize, usize)> {
     let text = text.trim();
     if text.is_empty() {
@@ -4672,7 +4675,7 @@ fn parse_goto(text: &str) -> Option<(usize, usize)> {
     let mut parts = text.split(',');
     let row = parts.next()?.trim();
     let col = match parts.next() {
-        None => "0",
+        None => "1",
         Some(c) => c.trim(),
     };
     // Digits and nothing else: `usize::parse` also takes a leading `+`, and `+5` is not
@@ -4681,8 +4684,9 @@ fn parse_goto(text: &str) -> Option<(usize, usize)> {
         return None;
     }
     let (row, col) = (row.parse::<usize>().ok()?, col.parse::<usize>().ok()?);
-    // A trailing comma or a second one is a mistake about where to go, not a default.
-    if parts.next().is_some() || row == 0 {
+    // A trailing comma or a second one is a mistake about where to go, not a default. Column 0
+    // is the same kind of mistake: counting starts at 1, here and on the status row.
+    if parts.next().is_some() || row == 0 || col == 0 {
         return None;
     }
     Some((row, col))
@@ -4700,7 +4704,7 @@ mod tests {
 
     #[test]
     fn goto_accepts_a_row_and_a_row_and_column() {
-        assert_eq!(parse_goto("12"), Some((12, 0)));
+        assert_eq!(parse_goto("12"), Some((12, 1)));
         assert_eq!(parse_goto("3,7"), Some((3, 7)));
         assert_eq!(parse_goto(" 4 , 2 "), Some((4, 2)));
     }
@@ -4710,7 +4714,7 @@ mod tests {
         // The old code filtered to digits, so every one of these went somewhere: `1,2`
         // was row 12 and `7x` was row 7.
         for bad in [
-            "", " ", "0", "0,3", "7x", "1,", "1,2,3", "abc", "-4", "+5", "3,+7",
+            "", " ", "0", "0,3", "2,0", "7x", "1,", "1,2,3", "abc", "-4", "+5", "3,+7",
         ] {
             assert_eq!(parse_goto(bad), None, "{bad:?} is not a position");
         }
@@ -4720,7 +4724,10 @@ mod tests {
     fn goto_column_lands_on_the_column_and_not_a_row_counted_from_it() {
         let mut ed = view_ed("alpha\nbravo\ncharlie");
         ed.do_goto("2,3");
-        assert_eq!(ed.bs().cursor, Pos { row: 1, col: 3 });
+        assert_eq!(ed.bs().cursor, Pos { row: 1, col: 2 });
+        // The number typed is the number the status row then shows - the reason the argument
+        // counts from 1.
+        assert_eq!(ed.position().column, 3);
         // Out of range is clamped, not refused: the operator asked for a place and the
         // nearest one is what the buffer has.
         ed.do_goto("2,900");

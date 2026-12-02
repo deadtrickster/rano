@@ -47,8 +47,8 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 - Replace uses the literal `Buffer::find_next`/`find_all` (`src/search_ctrl.rs:168`, `:201`,
   `:268`) and ignores the `M-C`/`M-R` toggles that search honours through `search::Matcher`
-  (`src/search_ctrl.rs:69`). Decided earlier: replace stays literal. Then at least flash a notice
-  when replace starts with `search_regex` on. Revisit driving replace from `Matcher`.
+  (`src/search_ctrl.rs:69`). Decided earlier: replace stays literal, and the replace prompt now
+  says `Find [literal]:` when `M-R` is on. Undecided: driving replace from `Matcher`.
 
 ## LSP
 

@@ -959,15 +959,146 @@ mod tests {
 
 // Rows: stage A — chunked, and eager. Every row is resident, so no row can be silently blank.
 
+use std::cell::Cell;
 use std::ops::{Index, IndexMut, RangeBounds};
+
+/// Greatest common divisor, which is the fold [`IndentSummary`] is built from. `pub(crate)` for
+/// the reference scan in `config` that the summary is differential-tested against.
+pub(crate) fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+/// What one chunk's rows say about indentation.
+///
+/// The GCD of a set is the GCD of the GCDs of any partition of it, so folding these across the
+/// chunks gives the whole-buffer answer without touching a row. The one fact that is not a plain
+/// monoid is the tab: the scan stops at the row that drives the running GCD to 1, so a tab behind
+/// that row is never reached. Each chunk therefore records where its GCD stood when it first saw
+/// a tab, and [`Rows::indent_scan`] decides with the GCD of the chunks before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct IndentSummary {
+    /// Some row of this chunk starts with a tab.
+    tab_first: bool,
+    /// The running GCD just before that first tab-first row; 0 when nothing before it indented.
+    /// Only meaningful when `tab_first`.
+    gcd_before_tab: usize,
+    /// The GCD of every leading-space run in the chunk; 0 when no row has one.
+    gcd: usize,
+}
+
+/// What a scan of the rows concluded about indentation. See [`Rows::indent_scan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndentScan {
+    /// A row indents with a tab.
+    Tabs,
+    /// The GCD of the leading-space runs; 0 when no row indents at all.
+    Spaces(usize),
+}
+
+/// A chunk's leading widths: an immediate tab, and the GCD of the leading-space runs.
+fn summarize(rows: &[Vec<char>]) -> IndentSummary {
+    let mut unit = 0usize;
+    let mut before_tab: Option<usize> = None;
+    for row in rows {
+        if row.first() == Some(&'\t') {
+            before_tab.get_or_insert(unit);
+            // A row that opens with a tab opens with no spaces, so it adds nothing to the GCD.
+            continue;
+        }
+        let n = row.iter().take_while(|c| **c == ' ').count();
+        if n > 0 {
+            unit = if unit == 0 { n } else { gcd(unit, n) };
+        }
+    }
+    IndentSummary {
+        tab_first: before_tab.is_some(),
+        gcd_before_tab: before_tab.unwrap_or(0),
+        gcd: unit,
+    }
+}
+
+/// One chunk of the eager store's rows, and the summary of their leading widths. Not the
+/// file-backed store's chunk type, which has its own bookkeeping.
+///
+/// The cache lives with the rows so that every path which changes them - or hands one out to be
+/// changed - drops it: there is no "remember to invalidate" left to forget.
+#[derive(Debug, Clone, Default)]
+struct RowChunk {
+    rows: Vec<Vec<char>>,
+    /// `None` while the rows have changed since the summary was computed.
+    indent: Cell<Option<IndentSummary>>,
+}
+
+impl RowChunk {
+    fn from_rows(rows: Vec<Vec<char>>) -> Self {
+        Self {
+            rows,
+            indent: Cell::new(None),
+        }
+    }
+
+    fn push(&mut self, row: Vec<char>) {
+        self.indent.set(None);
+        self.rows.push(row);
+    }
+
+    fn insert(&mut self, i: usize, row: Vec<char>) {
+        self.indent.set(None);
+        self.rows.insert(i, row);
+    }
+
+    fn remove(&mut self, i: usize) -> Vec<char> {
+        self.indent.set(None);
+        self.rows.remove(i)
+    }
+
+    fn drain_rows<R: RangeBounds<usize>>(&mut self, r: R) -> std::vec::Drain<'_, Vec<char>> {
+        self.indent.set(None);
+        self.rows.drain(r)
+    }
+
+    /// Empty the chunk, returning its rows.
+    fn take_rows(&mut self) -> Vec<Vec<char>> {
+        self.indent.set(None);
+        std::mem::take(&mut self.rows)
+    }
+
+    /// Split everything from `at` off into a new chunk. Neither half keeps the summary: it is the
+    /// whole chunk's, and a GCD is not divisible.
+    fn split_off(&mut self, at: usize) -> Self {
+        self.indent.set(None);
+        Self::from_rows(self.rows.split_off(at))
+    }
+
+    /// Row `i` for writing. The borrow is the mutation: what the caller writes is invisible here,
+    /// so the summary goes whether or not anything is written.
+    fn get_mut(&mut self, i: usize) -> Option<&mut Vec<char>> {
+        self.indent.set(None);
+        self.rows.get_mut(i)
+    }
+
+    fn row_mut(&mut self, i: usize) -> &mut Vec<char> {
+        self.indent.set(None);
+        &mut self.rows[i]
+    }
+}
 
 /// Rows in chunks, every row resident.
 #[derive(Debug, Clone, Default)]
 pub struct Rows {
-    chunks: Vec<Vec<Vec<char>>>,
+    chunks: Vec<RowChunk>,
     /// First row index of each chunk. Parallel to `chunks`.
     base: Vec<usize>,
     len: usize,
+    /// Rows re-summarised by [`Rows::indent_scan`] since the store was made. Test-only, and the
+    /// only way to see that a scan read the summaries rather than the rows.
+    #[cfg(test)]
+    resummarised_rows: Cell<usize>,
 }
 
 impl Rows {
@@ -985,7 +1116,7 @@ impl Rows {
             let chunk: Vec<Vec<char>> = it.by_ref().take(CHUNK).collect();
             out.base.push(out.len);
             out.len += chunk.len();
-            out.chunks.push(chunk);
+            out.chunks.push(RowChunk::from_rows(chunk));
         }
         out
     }
@@ -1009,7 +1140,7 @@ impl Rows {
             return None;
         }
         let (c, i) = self.locate(r);
-        self.chunks[c].get(i)
+        self.chunks[c].rows.get(i)
     }
 
     pub fn get_mut(&mut self, r: usize) -> Option<&mut Vec<char>> {
@@ -1025,7 +1156,7 @@ impl Rows {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Vec<char>> {
-        self.chunks.iter().flatten()
+        self.chunks.iter().flat_map(|c| c.rows.iter())
     }
 
     /// A copy of rows `[a, b)`: deliberately a copy, since the rows are in chunks and every
@@ -1040,20 +1171,64 @@ impl Rows {
         let (c0, i0) = self.locate(a);
         let (c1, i1) = self.locate(b - 1);
         if c0 == c1 {
-            out.extend(self.chunks[c0][i0..=i1].iter().cloned());
+            out.extend(self.chunks[c0].rows[i0..=i1].iter().cloned());
             return out;
         }
-        out.extend(self.chunks[c0][i0..].iter().cloned());
+        out.extend(self.chunks[c0].rows[i0..].iter().cloned());
         for chunk in &self.chunks[c0 + 1..c1] {
-            out.extend(chunk.iter().cloned());
+            out.extend(chunk.rows.iter().cloned());
         }
-        out.extend(self.chunks[c1][..=i1].iter().cloned());
+        out.extend(self.chunks[c1].rows[..=i1].iter().cloned());
         out
     }
 
     /// Everything, as a flat Vec. The escape hatch the O(document) callers use.
     pub fn to_vec(&self) -> Vec<Vec<char>> {
         self.iter().cloned().collect()
+    }
+
+    /// What these rows say about indentation, folded from the per-chunk summaries: O(chunks) once
+    /// every chunk is summarised, and a row edit re-summarises only the chunk it landed in.
+    pub fn indent_scan(&self) -> IndentScan {
+        let mut unit = 0usize;
+        for c in &self.chunks {
+            let s = self.summary_of(c);
+            if s.tab_first {
+                // A tab the walk reaches is the answer. One behind the row that drives the running
+                // GCD to 1 is not: that row stops the walk before it.
+                return if gcd(unit, s.gcd_before_tab) == 1 {
+                    IndentScan::Spaces(1)
+                } else {
+                    IndentScan::Tabs
+                };
+            }
+            unit = gcd(unit, s.gcd);
+            if unit == 1 {
+                // The walk's own floor: it stops here, so no later chunk's tab can be an answer.
+                return IndentScan::Spaces(1);
+            }
+        }
+        IndentScan::Spaces(unit)
+    }
+
+    /// This chunk's summary, computed and cached whenever its rows have changed since.
+    fn summary_of(&self, c: &RowChunk) -> IndentSummary {
+        if let Some(s) = c.indent.get() {
+            return s;
+        }
+        let s = summarize(&c.rows);
+        #[cfg(test)]
+        self.resummarised_rows
+            .set(self.resummarised_rows.get() + c.rows.len());
+        c.indent.set(Some(s));
+        s
+    }
+
+    /// Rows re-summarised so far. Test-only: it is how a test tells a scan that read the summaries
+    /// from one that walked the file.
+    #[cfg(test)]
+    pub(crate) fn resummarised_rows(&self) -> usize {
+        self.resummarised_rows.get()
     }
 
     /// Add `delta` to the base of every chunk after `c`.
@@ -1063,17 +1238,19 @@ impl Rows {
         }
     }
 
-    /// Drop empty chunks and recompute `base`. Used after a range removal.
+    /// Drop empty chunks and recompute `base`. Used after a range removal. The chunks it keeps
+    /// travel with their own summaries, which is why the callers only have to invalidate the ones
+    /// they drained.
     fn compact(&mut self) {
         let mut base = Vec::with_capacity(self.chunks.len());
         let mut at = 0usize;
-        let mut kept: Vec<Vec<Vec<char>>> = Vec::with_capacity(self.chunks.len());
+        let mut kept: Vec<RowChunk> = Vec::with_capacity(self.chunks.len());
         for chunk in self.chunks.drain(..) {
-            if chunk.is_empty() {
+            if chunk.rows.is_empty() {
                 continue;
             }
             base.push(at);
-            at += chunk.len();
+            at += chunk.rows.len();
             kept.push(chunk);
         }
         self.chunks = kept;
@@ -1083,7 +1260,7 @@ impl Rows {
 
     pub fn push(&mut self, row: Vec<char>) {
         if self.chunks.is_empty() {
-            self.chunks.push(Vec::new());
+            self.chunks.push(RowChunk::default());
             self.base.push(0);
         }
         let c = self.chunks.len() - 1;
@@ -1101,14 +1278,14 @@ impl Rows {
         self.chunks[c].insert(i, row);
         self.len += 1;
         self.shift(c, 1);
-        if self.chunks[c].len() > 2 * CHUNK {
+        if self.chunks[c].rows.len() > 2 * CHUNK {
             self.split(c);
         }
     }
 
     /// Halve a chunk that has grown past `2 * CHUNK`.
     fn split(&mut self, c: usize) {
-        let half = self.chunks[c].len() / 2;
+        let half = self.chunks[c].rows.len() / 2;
         let tail = self.chunks[c].split_off(half);
         let base = self.base[c] + half;
         self.chunks.insert(c + 1, tail);
@@ -1123,7 +1300,7 @@ impl Rows {
         let out = self.chunks[c].remove(i);
         self.len -= 1;
         self.shift(c, -1);
-        if self.chunks[c].is_empty() && self.chunks.len() > 1 {
+        if self.chunks[c].rows.is_empty() && self.chunks.len() > 1 {
             self.chunks.remove(c);
             self.base.remove(c);
         }
@@ -1160,13 +1337,13 @@ impl Rows {
         let (c1, i1) = self.locate(end - 1);
         let mut out = Vec::with_capacity(end - start);
         if c0 == c1 {
-            out.extend(self.chunks[c0].drain(i0..=i1));
+            out.extend(self.chunks[c0].drain_rows(i0..=i1));
         } else {
-            out.extend(self.chunks[c0].drain(i0..));
+            out.extend(self.chunks[c0].drain_rows(i0..));
             for chunk in &mut self.chunks[c0 + 1..c1] {
-                out.extend(std::mem::take(chunk));
+                out.extend(chunk.take_rows());
             }
-            out.extend(self.chunks[c1].drain(..=i1));
+            out.extend(self.chunks[c1].drain_rows(..=i1));
         }
         self.compact();
         out
@@ -1234,14 +1411,14 @@ impl Index<usize> for Rows {
     type Output = Vec<char>;
     fn index(&self, r: usize) -> &Vec<char> {
         let (c, i) = self.locate(r);
-        &self.chunks[c][i]
+        &self.chunks[c].rows[i]
     }
 }
 
 impl IndexMut<usize> for Rows {
     fn index_mut(&mut self, r: usize) -> &mut Vec<char> {
         let (c, i) = self.locate(r);
-        &mut self.chunks[c][i]
+        self.chunks[c].row_mut(i)
     }
 }
 
@@ -1555,5 +1732,129 @@ mod rows_tests {
         assert!(r.is_empty());
         r.extend((0..3).map(|i| format!("e{i}").chars().collect()));
         assert_eq!(shape(&r), ["e0", "e1", "e2"]);
+    }
+
+    /// The two facts the summary exists to keep: a tab is the answer while the walk is still
+    /// running, and a tab behind the row that drives the GCD to 1 is not, because the walk has
+    /// already stopped.
+    #[test]
+    fn a_tab_counts_only_while_the_walk_is_still_running() {
+        let rows = |lines: &[&str]| -> Rows {
+            Rows::from_vec(lines.iter().map(|l| l.chars().collect()).collect())
+        };
+
+        assert_eq!(rows(&["a", "b"]).indent_scan(), IndentScan::Spaces(0));
+        assert_eq!(rows(&["a", "\tb"]).indent_scan(), IndentScan::Tabs);
+        assert_eq!(
+            rows(&["    a", "        b", "    c"]).indent_scan(),
+            IndentScan::Spaces(4)
+        );
+        // A single space takes the GCD to its floor, and the walk stops there.
+        assert_eq!(
+            rows(&["  a", " b", "\tc"]).indent_scan(),
+            IndentScan::Spaces(1)
+        );
+        // The same rows with the tab first: this time the walk reaches it.
+        assert_eq!(rows(&["\tc", "  a", " b"]).indent_scan(), IndentScan::Tabs);
+        // An empty row and a row of spaces only are both just widths.
+        assert_eq!(
+            rows(&["", "  ", "    x"]).indent_scan(),
+            IndentScan::Spaces(2)
+        );
+    }
+
+    /// The same corner across a chunk boundary, where a fold that only OR'd the tabs would find
+    /// one the walk never reached.
+    #[test]
+    fn a_tab_in_a_later_chunk_is_not_seen_after_the_gcd_reaches_one() {
+        let two_spaces = |n: usize| (0..n).map(|_| "  a".chars().collect::<Vec<char>>());
+        let tabs = |n: usize| (0..n).map(|_| "\tc".chars().collect::<Vec<char>>());
+
+        let mut lines: Vec<Vec<char>> = two_spaces(CHUNK).collect();
+        lines.push(" b".chars().collect());
+        lines.extend(tabs(CHUNK));
+        assert_eq!(Rows::from_vec(lines).indent_scan(), IndentScan::Spaces(1));
+
+        let mut lines: Vec<Vec<char>> = two_spaces(CHUNK).collect();
+        lines.extend(tabs(CHUNK));
+        assert_eq!(Rows::from_vec(lines).indent_scan(), IndentScan::Tabs);
+    }
+
+    /// A row edit must reach the answer, and must cost one chunk rather than the file: the chunk
+    /// the row landed in is summarised again and no other chunk is read.
+    #[test]
+    fn an_edit_resummarises_the_chunk_it_landed_in_and_no_other() {
+        let mut r = Rows::from_vec((0..3 * CHUNK).map(|_| "  a".chars().collect()).collect());
+        assert_eq!(r.indent_scan(), IndentScan::Spaces(2));
+        let cold = r.resummarised_rows();
+        assert_eq!(cold, 3 * CHUNK, "the first scan summarises every row");
+        assert_eq!(r.indent_scan(), IndentScan::Spaces(2));
+        assert_eq!(
+            r.resummarised_rows(),
+            cold,
+            "the second one reads summaries"
+        );
+
+        // `IndexMut` is the path a keystroke takes; the borrow alone must invalidate.
+        r[CHUNK + 7][0] = '\t';
+        assert_eq!(r.indent_scan(), IndentScan::Tabs);
+        let resummarised = r.resummarised_rows() - cold;
+        assert_eq!(
+            resummarised, CHUNK,
+            "an edit re-summarised {resummarised} rows, not the one chunk of {CHUNK} it touched"
+        );
+
+        // The GCD is not invertible, so the chunk is recomputed: four and eight make four, and
+        // one run of three takes it to one, which is no unit at all.
+        let mut r = Rows::from_vec((0..3 * CHUNK).map(|_| "    a".chars().collect()).collect());
+        assert_eq!(r.indent_scan(), IndentScan::Spaces(4));
+        let cold = r.resummarised_rows();
+        r[CHUNK + 7][3] = 'x';
+        assert_eq!(r.indent_scan(), IndentScan::Spaces(1));
+        let resummarised = r.resummarised_rows() - cold;
+        assert_eq!(resummarised, CHUNK, "still one chunk: {resummarised} rows");
+    }
+
+    /// A split divides a chunk's rows between two, and a summary is not divisible: both halves
+    /// have to be summarised again rather than share the old one.
+    #[test]
+    fn a_chunk_that_splits_is_summarised_again_on_both_sides() {
+        let mut r = Rows::from_vec(
+            (0..2 * CHUNK + 4)
+                .map(|_| "    a".chars().collect())
+                .collect(),
+        );
+        assert_eq!(r.indent_scan(), IndentScan::Spaces(4));
+        for _ in 0..(CHUNK + 4) {
+            r.insert(0, "  b".chars().collect());
+        }
+        assert!(r.chunks.len() > 2, "the store should have split");
+        // Four and two make two; a half that kept the whole chunk's summary would still say four.
+        assert_eq!(r.indent_scan(), IndentScan::Spaces(2));
+        assert_eq!(r.len(), 3 * CHUNK + 8);
+    }
+
+    /// A range removal changes a chunk's rows without any row-level write behind it, so the drain
+    /// itself has to drop the summary of the chunks it took rows from.
+    #[test]
+    fn a_range_removal_drops_the_summary_of_the_chunk_it_drained() {
+        let mut r = Rows::from_vec((0..CHUNK).map(|_| "    a".chars().collect()).collect());
+        r.extend((0..500).map(|_| "  b".chars().collect()));
+        r.extend((0..(CHUNK - 500)).map(|_| "    c".chars().collect()));
+        assert_eq!(
+            r.indent_scan(),
+            IndentScan::Spaces(2),
+            "four and two make two"
+        );
+
+        // Take the two-space rows out of the second chunk and nothing else: no other chunk is
+        // touched, and no row is written, so only the drain can invalidate what it changed.
+        r.drain(CHUNK, CHUNK + 500);
+        assert_eq!(r.len(), 2 * CHUNK - 500);
+        assert_eq!(
+            r.indent_scan(),
+            IndentScan::Spaces(4),
+            "four is all that is left"
+        );
     }
 }

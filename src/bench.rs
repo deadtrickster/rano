@@ -1992,3 +1992,74 @@ fn the_wrap_table_costs_one_rowwrap_and_a_prefix_per_row() {
         "a plain row should need no segment vector"
     );
 }
+
+/// TODO.md carried "`indent_unit` walks every row on Enter/Tab/Backspace, ~13 ms at 2.6M rows".
+/// The row store now keeps a leading-width summary per chunk, so the answer is a fold over the
+/// chunks, plus one chunk's re-read when a row has changed. This prices both at the size TODO.md
+/// names, on buffers with four- and eight-space runs: GCD 4, which is the walk's worst case
+/// because it never reaches its floor of 1 and stops early.
+///
+/// ```text
+/// cargo test --release --lib -- --exact bench::indent_detection_cost --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "builds a 2.6M-row buffer and measures it; run explicitly with --ignored --nocapture"]
+fn indent_detection_cost() {
+    use crate::config::{detect_indent, detect_indent_walk};
+    use std::time::Instant;
+
+    const ROWS: usize = 2_600_000;
+
+    /// The least of five samples, in milliseconds: contention only ever makes one slower, so the
+    /// smallest is the one closest to what the code costs.
+    fn least_ms(mut f: impl FnMut()) -> f64 {
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let t = Instant::now();
+            f();
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        best
+    }
+
+    let mut lines: Vec<Vec<char>> = Vec::with_capacity(ROWS);
+    for i in 0..ROWS {
+        let n = if i % 2 == 0 { 4 } else { 8 };
+        let mut row = vec![' '; n];
+        row.extend("let x = 1;".chars());
+        lines.push(row);
+    }
+    let mut buf = Buffer::new();
+    buf.set_rows(lines);
+
+    let (cold_answer, cold) = {
+        let t = Instant::now();
+        let answer = detect_indent(&buf);
+        (answer, t.elapsed().as_secs_f64() * 1e3)
+    };
+    let walk = least_ms(|| {
+        std::hint::black_box(detect_indent_walk(&buf));
+    });
+    let warm = least_ms(|| {
+        std::hint::black_box(detect_indent(&buf));
+    });
+    // The keystroke: a row changes, so the chunk it lives in is summarised again before the fold.
+    let edited = least_ms(|| {
+        buf.row_mut(ROWS / 2)[0] = ' ';
+        std::hint::black_box(detect_indent(&buf));
+    });
+    let rows = buf.row_count();
+    let chunks = rows.div_ceil(crate::rows::CHUNK);
+
+    println!("\ndetecting the indent unit at {rows} rows, {chunks} chunks ({cold_answer:?})");
+    println!("  every row, the walk it used to do      {walk:9.3} ms");
+    println!("  the chunk summaries, warm              {warm:9.3} ms");
+    println!("  one row edited, then the summaries     {edited:9.3} ms");
+    println!("  the very first scan, nothing cached    {cold:9.3} ms");
+    println!(
+        "  {:.0}x for reading summaries, {:.0}x for a keystroke",
+        walk / warm,
+        walk / edited
+    );
+    println!();
+}

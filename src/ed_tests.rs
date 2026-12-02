@@ -2393,6 +2393,135 @@ fn undo_limit_trims() {
     assert!(ed.bs().undo.len() <= 500);
 }
 
+/// A step holds whole rows, so 500 of them is nothing on a short file and gigabytes on a long
+/// one: the step count alone bounds no memory a person would call a limit. The byte budget drops
+/// the oldest steps and keeps the newest, which are the ones still likely to be undone.
+#[test]
+fn the_undo_history_is_capped_in_bytes_and_not_only_in_steps() {
+    // 200 rows of 5000 characters: one whole-buffer sort snapshots 4 MB before and 4 MB after, so
+    // the 64 MiB budget is spent in nine steps while the 500-step cap is nowhere near being hit.
+    let text = (0..200)
+        .map(|i| format!("{:05}", 200 - i) + &"x".repeat(4995))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut ed = test_ed(&text);
+    for _ in 0..12 {
+        ed.sort_lines();
+    }
+    let (u, r) = held_bytes(ed.bs());
+    assert_eq!(
+        (ed.bs().undo_bytes, ed.bs().redo_bytes),
+        (u, r),
+        "after 12 sorts the figures are {} and {} but the stacks hold {u} and {r}",
+        ed.bs().undo_bytes,
+        ed.bs().redo_bytes
+    );
+    assert!(
+        ed.bs().undo_bytes <= Editor::UNDO_BYTES,
+        "the undo history holds {} bytes, over the {} budget",
+        ed.bs().undo_bytes,
+        Editor::UNDO_BYTES
+    );
+    assert!(
+        ed.bs().undo.len() < 12,
+        "the byte budget dropped nothing: {} steps for {} bytes",
+        ed.bs().undo.len(),
+        ed.bs().undo_bytes
+    );
+    // The newest step always stays, so the last edit is still undoable.
+    assert!(!ed.bs().undo.is_empty(), "the newest step went too");
+
+    ed.undo();
+    assert_eq!(ed.bs().buf.row_count(), 200, "undo lost a row");
+
+    // Undo everything. Each press moves a step from one stack to the other, which is where the
+    // figure can be left behind: `push_redo` charges the redo side, and only the pop can clear
+    // the undo side.
+    for _ in 0..12 {
+        ed.undo();
+    }
+    let (u, r) = held_bytes(ed.bs());
+    assert_eq!(
+        (ed.bs().undo_bytes, ed.bs().redo_bytes),
+        (u, r),
+        "after undoing all of it the figures are {} and {} but the stacks hold {u} and {r}",
+        ed.bs().undo_bytes,
+        ed.bs().redo_bytes
+    );
+    assert_eq!(ed.bs().redo.len(), 8, "eight kept, eight undoable");
+    assert!(ed.bs().undo.is_empty(), "undoing left steps behind");
+    assert!(
+        ed.bs().redo_bytes <= Editor::UNDO_BYTES,
+        "the redo stack holds {} bytes, over budget",
+        ed.bs().redo_bytes
+    );
+
+    // And back the other way, which is the same move in mirror image.
+    for _ in 0..12 {
+        ed.redo();
+    }
+    let (u, r) = held_bytes(ed.bs());
+    assert_eq!(
+        (ed.bs().undo_bytes, ed.bs().redo_bytes),
+        (u, r),
+        "after redoing all of it the figures are {} and {} but the stacks hold {u} and {r}",
+        ed.bs().undo_bytes,
+        ed.bs().redo_bytes
+    );
+    assert_eq!(ed.bs().undo.len(), 8);
+    assert!(ed.bs().redo.is_empty());
+}
+
+/// The figure the budget runs on, summed from the steps actually in the two stacks. The budget
+/// evicts on the figures `BufferState` keeps, so those must equal this after every move.
+fn held_bytes(bs: &BufferState) -> (usize, usize) {
+    let undo = bs.undo.iter().map(Editor::step_bytes).sum();
+    let redo = bs.redo.iter().map(Editor::step_bytes).sum();
+    (undo, redo)
+}
+
+/// `undo` pops from one stack and `push_redo` charges the other, so a pop that does not move the
+/// figure leaves it counting a step the stack no longer holds. After N cycles the figure is N+1
+/// times the step, and the budget starts evicting real history to pay for bytes that are not
+/// there - a smaller regression than the one it fixes, and a worse one to find.
+#[test]
+fn undo_and_redo_move_the_byte_figure_with_the_step() {
+    // 50 rows of 2000 characters: one sort step is ~800 KB, far under the budget, so nothing is
+    // evicted here and any drift in the figure is the pop's, not the trim's.
+    let text = (0..50)
+        .map(|i| format!("{:03}", 50 - i) + &"y".repeat(1997))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut ed = test_ed(&text);
+    ed.sort_lines();
+    let one = Editor::step_bytes(ed.bs().undo.back().expect("the sort made a step"));
+    assert!(one > 0, "the step holds nothing to count");
+    for cycle in 0..6 {
+        ed.undo();
+        let (u, r) = held_bytes(ed.bs());
+        assert_eq!(
+            (ed.bs().undo_bytes, ed.bs().redo_bytes),
+            (u, r),
+            "cycle {cycle} after undo: figures {} and {}, stacks hold {u} and {r}",
+            ed.bs().undo_bytes,
+            ed.bs().redo_bytes
+        );
+        ed.redo();
+        let (u, r) = held_bytes(ed.bs());
+        assert_eq!(
+            (ed.bs().undo_bytes, ed.bs().redo_bytes),
+            (u, r),
+            "cycle {cycle} after redo: figures {} and {}, stacks hold {u} and {r}",
+            ed.bs().undo_bytes,
+            ed.bs().redo_bytes
+        );
+    }
+    // Six cycles on one step leave one step, counted once, and an empty redo side.
+    assert_eq!(ed.bs().undo.len(), 1);
+    assert_eq!(ed.bs().undo_bytes, one, "the figure grew with the cycles");
+    assert_eq!(ed.bs().redo_bytes, 0, "redo kept a figure it popped");
+}
+
 #[test]
 fn undo_selection_overwrite() {
     let mut ed = test_ed("abcd");

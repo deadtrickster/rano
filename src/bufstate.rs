@@ -99,6 +99,10 @@ pub struct BufferState {
     pub review: Option<crate::review::Change>,
     pub(crate) undo: VecDeque<UndoStep>,
     pub(crate) redo: VecDeque<UndoStep>,
+    /// What each stack holds, in bytes, so the undo budget is a memory cap and not only a step
+    /// count. Moved with the stack it names: every push, pop and clear of one moves the other.
+    pub(crate) undo_bytes: usize,
+    pub(crate) redo_bytes: usize,
     pub(crate) pending: Option<UndoStep>,
     pub(crate) last_kind: Option<ActionKind>,
 }
@@ -184,6 +188,8 @@ impl BufferState {
             review: None,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
+            undo_bytes: 0,
+            redo_bytes: 0,
             pending: None,
             last_kind: None,
         };

@@ -114,8 +114,9 @@ impl LogTail {
                 self.encoding = crate::encoding::detect(&buf[..n], scope);
             }
             // Two passes over the bytes: the row's HEAD only matters right after a newline,
-            // while the search for the next newline is a whole-chunk `position` — a branch per
-            // byte for both measured far slower.
+            // while the search for the next newline is a whole-chunk scan - a branch per byte
+            // for both measured far slower. `memchr` is the same scan with the vectorised body
+            // the standard library's `position` does not have.
             let mut i = 0usize;
             while i < n {
                 if (self.head_len as usize) < HEAD && buf[i] != b'\n' {
@@ -124,7 +125,7 @@ impl LogTail {
                     i += 1;
                     continue;
                 }
-                match buf[i..n].iter().position(|b| *b == b'\n') {
+                match memchr::memchr(b'\n', &buf[i..n]) {
                     Some(k) => {
                         self.end_row();
                         self.row_start = pos + (i + k) as u64 + 1;
@@ -227,10 +228,7 @@ impl LogTail {
 fn split_rows(bytes: &[u8], encoding: crate::encoding::Encoding) -> Vec<Vec<char>> {
     let mut out = Vec::new();
     let mut start = 0usize;
-    for (i, b) in bytes.iter().enumerate() {
-        if *b != b'\n' {
-            continue;
-        }
+    for i in memchr::memchr_iter(b'\n', bytes) {
         let mut row = &bytes[start..i];
         if let Some(p) = row.strip_suffix(b"\r") {
             row = p;

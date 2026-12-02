@@ -2428,3 +2428,141 @@ fn wrap_row_change_cost() {
     );
     println!();
 }
+
+/// TODO.md carried "the wrap table from the index for narrow rows". What a row costs the table
+/// depends on what is in it: a row of one-column characters answers by arithmetic, and a row with
+/// a tab, a combining mark or a wide glyph is walked as clusters. This prices both on three
+/// 2.6M-row buffers of the same geometry, one per content, through the ASCII-only rule and
+/// through the widened one - so the two numbers come from one process, as `wrap_table_cost` does.
+///
+/// ```text
+/// cargo test --release --lib -- --exact bench::wrap_measure_cost_by_content --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "builds three 2.6M-row buffers and measures them; run explicitly with --ignored --nocapture"]
+fn wrap_measure_cost_by_content() {
+    /// The least of five samples: contention only ever makes a sample slower.
+    fn least<F: FnMut()>(mut f: F) -> u128 {
+        let mut best = u128::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            f();
+            best = best.min(t.elapsed().as_nanos());
+        }
+        best
+    }
+
+    /// `wrap_prefix_reference` with the simplicity rule as a parameter: `ascii_only` is the rule
+    /// that shipped (ASCII and no tab), the other is the tree's. Everything after the rule is the
+    /// same either way, so the difference between the two columns is the rule alone.
+    fn measure(buf: &Buffer, vw: usize, tw: usize, ascii_only: bool) -> (Vec<usize>, usize, usize) {
+        let mut prefix = Vec::with_capacity(buf.row_count() + 1);
+        prefix.push(0);
+        let mut affine = 0;
+        let mut widths = 0usize;
+        for line in buf.rows() {
+            let simple = if ascii_only {
+                line.iter().all(|&c| c.is_ascii() && c != '\t')
+            } else {
+                width::is_simple(line)
+            };
+            let segs = if simple {
+                affine += 1;
+                line.len().div_ceil(vw).max(1)
+            } else {
+                // `row_wrap_of_line` also stores the row's display width, which is a second
+                // cluster walk: price it, or the rows that walk look cheaper than they are.
+                widths = widths.wrapping_add(width::width(line, tw));
+                width::segments(line, tw, vw).len()
+            };
+            prefix.push(*prefix.last().unwrap() + segs);
+        }
+        std::hint::black_box(widths);
+        (prefix, affine, widths)
+    }
+
+    const ROWS: usize = 2_600_000;
+    // The same geometry in every fixture: short lines, one long row in seven. Only the characters
+    // change, so the three rows of the table measure the content and nothing else.
+    let shapes = [
+        ("ASCII", 'x', 'y'),
+        ("narrow, one column, non-ASCII", 'é', 'è'),
+        ("wide, two columns", '中', '文'),
+    ];
+    let ms = |ns: u128| ns as f64 / 1e6;
+    println!("\nthe wrap table's row measuring at {ROWS} rows, view width 120\n");
+    println!(
+        "{:<34} {:>10} {:>10} {:>8} {:>6} {:>6}",
+        "content", "shipped ms", "widened ms", "change", "arith", "arith"
+    );
+    println!(
+        "{:<34} {:>10} {:>10} {:>8} {:>6} {:>6}",
+        "", "", "", "w / s", "shipped", "widened"
+    );
+    for (label, short, long) in shapes {
+        let text: String = (0..ROWS)
+            .map(|i| {
+                let body = if i % 7 == 0 {
+                    long.to_string().repeat(200)
+                } else {
+                    short.to_string().repeat(i % 40)
+                };
+                format!("line {i} {body}\n")
+            })
+            .collect();
+        let mut e = Editor::new(
+            Buffer::from_text(&text, None, crate::encoding::Encoding::Utf8),
+            config::Config::default(),
+        );
+        e.text_w = 120;
+        e.text_h = 36;
+        e.show_line_numbers = false;
+        e.ensure_wrap_prefix();
+        let vw = e.view_w();
+        let tw = e.tab_width.max(1);
+        assert_eq!(e.bs().buf.row_count(), ROWS, "{label}: the fixture");
+        let buf = &e.bs().buf;
+        let (shipped, affine_shipped, _) = measure(buf, vw, tw, true);
+        let (widened, affine, _) = measure(buf, vw, tw, false);
+        // The tree's own measuring, which is what the widened column must be a price for.
+        assert_eq!(
+            widened,
+            e.wrap_prefix_reference(),
+            "{label}: the copy above must measure what the tree measures"
+        );
+        // The two rules may disagree about which rows need measuring; they must never disagree
+        // about how many visual rows a row has, and that is what the change rests on.
+        assert_eq!(
+            shipped, widened,
+            "{label}: the two rules must measure the same table"
+        );
+        // What the widened rule does with these rows, held to the definition of "one column and
+        // no tab" rather than to a count. These fixtures carry no control character, which the
+        // affine path has always counted as a column.
+        let blocked = buf
+            .rows()
+            .filter(|r| r.iter().any(|&c| c == '\t' || width::char_width(c) != 1))
+            .count();
+        assert_eq!(
+            affine + blocked,
+            ROWS,
+            "{label}: the rows the arithmetic path refused"
+        );
+        let t_shipped = least(|| {
+            std::hint::black_box(measure(buf, vw, tw, true).0);
+        });
+        let t_widened = least(|| {
+            std::hint::black_box(measure(buf, vw, tw, false).0);
+        });
+        println!(
+            "{:<34} {:>9.3} {:>10.3} {:>7.2}x {:>6} {:>7}",
+            label,
+            ms(t_shipped),
+            ms(t_widened),
+            ms(t_widened) / ms(t_shipped).max(f64::MIN_POSITIVE),
+            affine_shipped,
+            affine
+        );
+    }
+    println!();
+}

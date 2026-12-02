@@ -96,8 +96,14 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   (`src/rows.rs`) carries an `IndentSummary`, so the answer is a fold over the chunks and an edit
   re-summarises only the chunk it landed in. The swap has to carry that summary into `RowStore`,
   or the cost comes back with it.
-- Wrap table from the index for narrow rows: `ceil(char_count / view_w)` from byte counts,
-  narrow/wide from lead bytes via `width::is_wide_cp` (`src/width.rs:99`).
+- Wrap measuring for narrow rows. The row arrives as `&[char]`, so its character count was always
+  `len()` and the arithmetic `ceil(len / view_w)` was already what an ASCII row got; what cost the
+  table a cluster walk was any non-ASCII character in it. Done: `width::is_simple_prefix`
+  (`src/width.rs:115`) scans for "any byte at or above 0x80, any tab" four operations a character
+  and asks `is_one_column` only about the non-ASCII ones, so an accented or Cyrillic row stores no
+  segments either, and a wide row still walks its clusters. The row's "narrow/wide from lead
+  bytes" is not a thing UTF-8 can settle: a 2-byte lead byte is a combining mark as readily as a
+  letter (`0xCC` against `0xC3`), and `is_wide_cp` takes a codepoint.
 - Undo stores whole rows: `UndoStep.before/after: Vec<Vec<char>>` (`src/editor.rs:93`), filled by
   `begin_action` (`:1338`) and `current_after` (`:1418`). About 31 ms of a 33.5 ms keystroke on a
   20.9 MB single row. Store `(row, char_range, text)` deltas. `coalesce_kind` tests "both steps

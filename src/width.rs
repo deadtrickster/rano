@@ -93,15 +93,50 @@ pub fn is_simple(chars: &[char]) -> bool {
     is_simple_prefix(chars, usize::MAX)
 }
 
+/// One column, and its own cluster: the property that lets a row's wrap segments be arithmetic.
+///
+/// [`char_width`] answers the same question, but it asks both range tables in turn, and a
+/// codepoint below the first table entry is in neither. `every_codepoint_agrees_with_char_width`
+/// holds this to [`char_width`] over the whole code space, so the two shortcuts below cannot rot.
+fn is_one_column(c: char) -> bool {
+    let u = c as u32;
+    if u < 0x0300 {
+        // The zero-width table starts at U+0300 and the wide one at U+1100.
+        return !is_control(u);
+    }
+    if u < 0x1100 {
+        return !is_zero_width(u);
+    }
+    !is_zero_width(u) && !is_wide(u)
+}
+
 /// [`is_simple`] over the first `limit` characters, for rows where the scan is the cost: a row
 /// longer than `limit` whose prefix is ordinary is assumed ordinary throughout.
 pub fn is_simple_prefix(chars: &[char], limit: usize) -> bool {
-    // ASCII and not a tab: the answer `char_width(c) == 1` gives, without the range checks. A
-    // one-column non-ASCII character answers false — conservative, and what makes the scan
-    // cheap.
-    chars[..limit.min(chars.len())]
+    let chars = &chars[..limit.min(chars.len())];
+    // One pass for both answers, four operations a character and no branch of its own: is any
+    // byte at or above 0x80, and is any character a tab. The high bit of `(y - 1) & !y` is set
+    // only when `y` is zero, so `tab` collects the tabs without a compare.
+    let mut high = 0u32;
+    let mut tab = 0u32;
+    for &c in chars {
+        let c = c as u32;
+        high |= c;
+        let y = c ^ 9;
+        tab |= (y.wrapping_sub(1) & !y) & 0x8000_0000;
+    }
+    if tab != 0 {
+        return false;
+    }
+    if high < 0x80 {
+        return true;
+    }
+    // A one-column character is as good as an ASCII letter, and the ASCII ones above were
+    // settled already; a combining mark, a wide glyph or a C1 control needs the cluster walk.
+    chars
         .iter()
-        .all(|&c| c.is_ascii() && c != '\t')
+        .filter(|c| !c.is_ascii())
+        .all(|&c| is_one_column(c))
 }
 
 /// One cluster: where it starts, and the display column its first cell sits at.
@@ -270,11 +305,87 @@ mod tests {
         late_tab[5_000] = '\t';
         assert!(is_simple_prefix(&late_tab, 4_000), "the bound stops first");
         assert!(!is_simple(&late_tab), "the full scan sees it");
-        assert!(!is_simple_prefix(&cs("café"), 100));
+        // One column each, but not ASCII: still affine, which is what the table's arithmetic
+        // needs and what an ASCII-only test threw away.
+        assert!(is_simple_prefix(&cs("café"), 100));
+        assert!(is_simple_prefix(&cs("еда и λόγος"), 100));
         assert!(!is_simple_prefix(&cs("a\tb"), 100));
         assert!(!is_simple_prefix(&cs("中日"), 100));
+        assert!(
+            !is_simple_prefix(&cs("e\u{301}x"), 100),
+            "a mark adds no column"
+        );
+        assert!(
+            !is_simple_prefix(&cs("\u{85}"), 100),
+            "a C1 control adds none"
+        );
+        assert!(!is_simple_prefix(&cs("😀"), 100));
+        assert!(
+            !is_simple_prefix(&cs("\u{200d}"), 100),
+            "a joiner is zero width"
+        );
         assert!(is_simple_prefix(&[], 100));
         assert!(is_simple_prefix(&cs("\t"), 0));
+    }
+
+    /// The two shortcuts in `is_one_column` are only as good as the tables they skip, so every
+    /// codepoint is asked both ways. This is what keeps a table edit from silently widening the
+    /// affine path into a row whose characters are not one column.
+    #[test]
+    fn every_codepoint_agrees_with_char_width() {
+        for u in 0..=0x10FFFFu32 {
+            if let Some(c) = char::from_u32(u) {
+                assert_eq!(is_one_column(c), char_width(c) == 1, "U+{u:04X}");
+            }
+        }
+    }
+
+    /// The scan is the whole of what decides a row needs no measuring, so it must say yes to
+    /// exactly the rows whose characters are one column each and neither a tab nor a control - and
+    /// the arithmetic it spares the row must be what the cluster walk would have answered. The
+    /// table and the renderer both read char index as display column on the strength of it.
+    #[test]
+    fn the_affine_answer_is_what_the_cluster_walk_answers() {
+        use proptest::prelude::*;
+        let a_char = prop_oneof![
+            Just('a'),
+            Just(' '),
+            Just('0'),
+            Just('é'),
+            Just('ж'),
+            Just('Ω'),
+            Just('中'),
+            Just('😀'),
+            Just('\u{301}'),
+            Just('\t'),
+            Just('\u{85}'),
+            Just('\u{200d}'),
+            Just('\u{feff}'),
+            Just('\u{1f1eb}'),
+            any::<char>(),
+        ];
+        let mut runner = proptest::test_runner::TestRunner::new(Default::default());
+        runner
+            .run(&prop::collection::vec(a_char, 0..48), |row| {
+                // A control character is the one place the two answer differently on purpose: the
+                // affine path has counted one as a column since before `char_width` existed.
+                prop_assume!(!row.iter().any(|&c| c.is_control() && c != '\t'));
+                let vw = 1 + row.len() % 13;
+                let one_column = row.iter().all(|&c| c != '\t' && char_width(c) == 1);
+                prop_assert_eq!(is_simple(&row), one_column, "row {:?}", row);
+                if one_column {
+                    prop_assert_eq!(
+                        row.len().div_ceil(vw).max(1),
+                        segments(&row, 4, vw).len(),
+                        "row {:?} at view width {}",
+                        row,
+                        vw
+                    );
+                    prop_assert_eq!(width(&row, 4), row.len(), "row {:?}", row);
+                }
+                Ok(())
+            })
+            .expect("a simple row's arithmetic must be what the walk answers");
     }
 
     #[test]

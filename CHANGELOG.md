@@ -83,6 +83,10 @@ Changes since `v0.11.0`, all of them on `master`.
 - Enter, Backspace and Delete no longer measure every row's wrap in a huge file. Only the
   rows the edit rewrote are measured, and the rows below them move: 98.7 ms down to 5.2 ms
   for a newline at 2.6M rows.
+- A full rebuild of the wrap table measures a row of one-column characters without walking its
+  text, and counts an accented or Cyrillic row as one column each where it used to walk the row as
+  clusters. Measuring 2.6M rows: ASCII 58 to 27 ms, accented Latin 5.4 s to 138 ms, and a row with
+  a wide character in it is unchanged.
 - `wasmtime` 49.0.3 to 49.0.7 and `rustix` 1.1.5 to 1.1.6: thirteen RustSec
   vulnerabilities against wasmtime and one unsound advisory against rustix.
 

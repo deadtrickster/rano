@@ -42,9 +42,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 ## LSP
 
 - `didChange` sends the whole document (`src/lsp.rs:694`). Send ranges when the server allows.
-- `LspClient::shutdown` runs on the UI thread and waits up to 2 s: on close
-  (`src/lsp_ctrl.rs:73`) and when a stale handshake client is dropped (`src/lsp_ctrl.rs:142`,
-  `src/lsp.rs:797`). Hand it to a background thread.
 - `M-.` blocks for up to 3 s (`src/editor.rs:1782`). Make it async like completion.
 
 ### Completion junk on the repo path

@@ -2427,7 +2427,7 @@ fn lsp_adopt_stale_silent() {
 
 // ---------- completion (LSP) ----------
 
-use crate::editor::{CompletionPopup, completion_prefix};
+use crate::editor::{COMPLETION_DEADLINE, CompletionPopup, PendingCompletion, completion_prefix};
 
 fn citem(label: &str, kind: u64) -> lsp::CompletionItem {
     lsp::CompletionItem {
@@ -2446,6 +2446,11 @@ fn popup(items: Vec<lsp::CompletionItem>, row: usize, col: usize) -> CompletionP
         row,
         col,
     }
+}
+
+/// A request in flight: `complete_response` answers it under this id and no other.
+fn pend(id: u64, row: usize, prefix: &str) -> PendingCompletion {
+    PendingCompletion::new(id, row, prefix)
 }
 
 #[test]
@@ -2469,7 +2474,7 @@ fn completion_response_prefix_first_then_fuzzy() {
     // follow.
     let mut ed = test_ed("x\nis\n");
     ed.bs_mut().cursor = Pos { row: 1, col: 2 };
-    ed.completion_q.push_back((1, "is".to_string()));
+    ed.completion_q.push_back(pend(1, 1, "is"));
     ed.completion = Some(popup(Vec::new(), 1, 0));
     // sortText carries the server's ranking: exact matches first here.
     let it = |label: &str, sort: &str| {
@@ -2477,13 +2482,16 @@ fn completion_response_prefix_first_then_fuzzy() {
         c.sort = sort.to_string();
         c
     };
-    ed.complete_response(vec![
-        it("into_raw_parts", "3"),
-        it("is_empty", "1"),
-        it("__is_long", "4"),
-        it("as_bytes", "5"),
-        it("is_ascii", "2"),
-    ]);
+    ed.complete_response(
+        1,
+        vec![
+            it("into_raw_parts", "3"),
+            it("is_empty", "1"),
+            it("__is_long", "4"),
+            it("as_bytes", "5"),
+            it("is_ascii", "2"),
+        ],
+    );
     let p = ed.completion.as_ref().unwrap();
     let labels: Vec<_> = p.items.iter().map(|i| i.label.as_str()).collect();
     // "into_raw_parts" is a subsequence match (i…s), after the exact ones;
@@ -2497,9 +2505,9 @@ fn completion_response_prefix_first_then_fuzzy() {
     // Empty prefix (right after `.`): the server's list is kept as-is.
     let mut ed2 = test_ed("x.\n");
     ed2.bs_mut().cursor = Pos { row: 0, col: 2 };
-    ed2.completion_q.push_back((0, String::new()));
+    ed2.completion_q.push_back(pend(2, 0, ""));
     ed2.completion = Some(popup(Vec::new(), 0, 0));
-    ed2.complete_response(vec![citem("into_raw_parts", 6), citem("zz", 6)]);
+    ed2.complete_response(2, vec![citem("into_raw_parts", 6), citem("zz", 6)]);
     assert_eq!(ed2.completion.as_ref().unwrap().items.len(), 2);
 }
 
@@ -2509,9 +2517,9 @@ fn completion_fallback_junk_parks_popup_and_retries() {
     // not applied; the same items in a word context are legitimate.
     let mut ed = test_ed("text.\n");
     ed.bs_mut().cursor = Pos { row: 0, col: 5 };
-    ed.completion_q.push_back((0, String::new()));
+    ed.completion_q.push_back(pend(3, 0, ""));
     ed.completion = Some(popup(Vec::new(), 0, 5));
-    ed.complete_response(vec![citem("crate::", 0), citem("text", 6)]);
+    ed.complete_response(3, vec![citem("crate::", 0), citem("text", 6)]);
     assert!(
         ed.completion.as_ref().unwrap().items.is_empty(),
         "fallback junk parked"
@@ -2527,17 +2535,17 @@ fn completion_fallback_junk_parks_popup_and_retries() {
     // Word context: path items are legitimate.
     let mut ed2 = test_ed("cra\n");
     ed2.bs_mut().cursor = Pos { row: 0, col: 3 };
-    ed2.completion_q.push_back((0, "cra".to_string()));
+    ed2.completion_q.push_back(pend(4, 0, "cra"));
     ed2.completion = Some(popup(Vec::new(), 0, 0));
-    ed2.complete_response(vec![citem("crate::", 0)]);
+    ed2.complete_response(4, vec![citem("crate::", 0)]);
     assert_eq!(ed2.completion.as_ref().unwrap().items.len(), 1);
     // A good dot-context response resets the retry state.
     let mut ed3 = test_ed("text.\n");
     ed3.bs_mut().cursor = Pos { row: 0, col: 5 };
-    ed3.completion_q.push_back((0, String::new()));
+    ed3.completion_q.push_back(pend(5, 0, ""));
     ed3.completion = Some(popup(Vec::new(), 0, 5));
     ed3.completion_retries = 3;
-    ed3.complete_response(vec![citem("is_empty", 1)]);
+    ed3.complete_response(5, vec![citem("is_empty", 1)]);
     assert_eq!(ed3.completion.as_ref().unwrap().items.len(), 1);
     assert!(ed3.completion_retry.is_none());
     assert_eq!(ed3.completion_retries, 0);
@@ -2548,28 +2556,28 @@ fn completion_response_stale_or_missing_popup() {
     // Response for an older keystroke: dropped, popup untouched.
     let mut ed = test_ed("ab\n");
     ed.bs_mut().cursor = Pos { row: 0, col: 2 };
-    ed.completion_q.push_back((0, "a".to_string()));
+    ed.completion_q.push_back(pend(6, 0, "a"));
     ed.completion = Some(popup(vec![citem("ab", 6)], 0, 0));
-    ed.complete_response(vec![citem("abc", 6)]);
+    ed.complete_response(6, vec![citem("abc", 6)]);
     let p = ed.completion.as_ref().unwrap();
     assert_eq!(p.items.len(), 1, "stale response must not replace items");
     // Response for a different row than the cursor: popup closed.
     let mut ed2 = test_ed("ab\n");
-    ed2.completion_q.push_back((0, "ab".to_string()));
+    ed2.completion_q.push_back(pend(7, 0, "ab"));
     ed2.completion = Some(popup(Vec::new(), 5, 0));
-    ed2.complete_response(vec![citem("ab", 6)]);
+    ed2.complete_response(7, vec![citem("ab", 6)]);
     assert!(ed2.completion.is_none());
     // Matched context but no popup open at all: ignored, queue cleared.
     let mut ed3 = test_ed("ab\n");
     ed3.bs_mut().cursor = Pos { row: 0, col: 2 };
-    ed3.completion_q.push_back((0, "ab".to_string()));
-    ed3.complete_response(vec![citem("ab", 6)]);
+    ed3.completion_q.push_back(pend(8, 0, "ab"));
+    ed3.complete_response(8, vec![citem("ab", 6)]);
     assert!(ed3.completion.is_none());
     assert!(ed3.completion_q.is_empty());
     // No request in flight: response ignored.
     let mut ed4 = test_ed("ab\n");
     ed4.completion = Some(popup(Vec::new(), 0, 0));
-    ed4.complete_response(vec![citem("ab", 6)]);
+    ed4.complete_response(9, vec![citem("ab", 6)]);
     assert!(ed4.completion_q.is_empty());
 }
 
@@ -2577,10 +2585,74 @@ fn completion_response_stale_or_missing_popup() {
 fn completion_response_no_matches_closes() {
     let mut ed = test_ed("zz\n");
     ed.bs_mut().cursor = Pos { row: 0, col: 2 };
-    ed.completion_q.push_back((0, "zz".to_string()));
+    ed.completion_q.push_back(pend(10, 0, "zz"));
     ed.completion = Some(popup(Vec::new(), 0, 0));
-    ed.complete_response(vec![]);
+    ed.complete_response(10, vec![]);
     assert!(ed.completion.is_none());
+}
+
+#[test]
+fn completion_response_lands_on_the_request_its_id_names() {
+    // Two requests in flight and the server answers the second one first: the answer
+    // is read against the second request's context, not the first one's.
+    let mut ed = test_ed("pri\nis\n");
+    ed.bs_mut().cursor = Pos { row: 1, col: 2 };
+    ed.completion_q.push_back(pend(1, 0, "pri"));
+    ed.completion_q.push_back(pend(2, 1, "is"));
+    ed.completion = Some(popup(Vec::new(), 1, 0));
+    ed.complete_response(2, vec![citem("is_empty", 6), citem("zz", 6)]);
+    let p = ed.completion.as_ref().unwrap();
+    assert_eq!(
+        p.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+        vec!["is_empty"],
+        "the second answer applied to the second request"
+    );
+    // The unanswered request is still in flight, unshifted and answerable.
+    assert_eq!(ed.completion_q.len(), 1, "the first request still pending");
+    assert_eq!(ed.completion_q.front().unwrap().id, 1);
+}
+
+#[test]
+fn completion_response_for_an_unknown_id_changes_nothing() {
+    // An answer for a request that was never sent - or was pruned and its id
+    // forgotten - is dropped, not applied to whatever entry is at the front.
+    let mut ed = test_ed("is\n");
+    ed.bs_mut().cursor = Pos { row: 0, col: 2 };
+    ed.completion_q.push_back(pend(1, 0, "is"));
+    ed.completion = Some(popup(Vec::new(), 0, 0));
+    ed.complete_response(99, vec![citem("is_empty", 6)]);
+    assert!(
+        ed.completion.as_ref().unwrap().items.is_empty(),
+        "an answer for a request nobody sent must not land"
+    );
+    assert_eq!(ed.completion_q.len(), 1, "the pending request survives it");
+}
+
+#[test]
+fn completion_answer_after_the_deadline_is_dropped() {
+    // A request the server has not answered by the deadline is pruned: its late
+    // answer finds nothing to land on, and the request behind it is untouched.
+    let mut ed = test_ed("is\n");
+    ed.bs_mut().cursor = Pos { row: 0, col: 2 };
+    let mut stale = pend(1, 0, "is");
+    stale.sent = Instant::now() - COMPLETION_DEADLINE;
+    ed.completion_q.push_back(stale);
+    ed.completion_q.push_back(pend(2, 0, "is"));
+    ed.completion = Some(popup(Vec::new(), 0, 0));
+    ed.complete_response(1, vec![citem("is_empty", 6)]);
+    assert!(
+        ed.completion.as_ref().unwrap().items.is_empty(),
+        "a late answer to an expired request must not land"
+    );
+    assert_eq!(
+        ed.completion_q.len(),
+        1,
+        "the expired entry pruned, the live one kept"
+    );
+    assert_eq!(ed.completion_q.front().unwrap().id, 2);
+    // The live request still answers, against the same context.
+    ed.complete_response(2, vec![citem("is_ascii", 6)]);
+    assert_eq!(ed.completion.as_ref().unwrap().items.len(), 1);
 }
 
 #[test]

@@ -285,8 +285,9 @@ pub struct Editor {
     pub hist_idx: Option<usize>,
     pub hist_draft: String,
     pub completion: Option<CompletionPopup>,
-    /// Context each in-flight completion request was made for; a stale response is junk.
-    pub(crate) completion_q: VecDeque<(usize, String)>,
+    /// Each in-flight completion request, keyed by its id: a stale response is junk, and
+    /// so is a fresh one read against the wrong request.
+    pub(crate) completion_q: VecDeque<PendingCompletion>,
     /// Until rust-analyzer has scanned a fresh crate it answers member
     /// completions with path junk; those are re-requested on this timer.
     pub(crate) completion_retry: Option<Instant>,
@@ -311,6 +312,32 @@ pub struct CompletionPopup {
     pub row: usize,
     pub col: usize,
 }
+
+/// One `textDocument/completion` in flight: the context it was asked for and when it was
+/// sent. The id is what matches an answer to its own request, however the server orders
+/// them, and the time is what lets an unanswered one expire without moving the others.
+pub(crate) struct PendingCompletion {
+    pub(crate) id: u64,
+    pub(crate) row: usize,
+    pub(crate) prefix: String,
+    pub(crate) sent: Instant,
+}
+
+impl PendingCompletion {
+    pub(crate) fn new(id: u64, row: usize, prefix: impl Into<String>) -> Self {
+        PendingCompletion {
+            id,
+            row,
+            prefix: prefix.into(),
+            sent: Instant::now(),
+        }
+    }
+}
+
+/// How long an unanswered completion request is kept. Past it a late answer is dropped
+/// rather than applied to whatever the popup is showing by then, and the entry stops
+/// holding a slot: an answer that never comes must not cost a later one its context.
+pub(crate) const COMPLETION_DEADLINE: Duration = Duration::from_secs(10);
 
 fn fuzzy_match(hay: &str, needle: &str) -> bool {
     let mut rest = hay.chars();
@@ -1349,8 +1376,15 @@ impl Editor {
         }
         let uri = l.doc_uri.clone().unwrap_or_default();
         let line = bs.buf.row_opt(cur.row).cloned().unwrap_or_default();
-        l.request_completion(&uri, cur.row as u64, lsp::utf16_col(&line, cur.col) as u64);
-        self.completion_q.push_back((cur.row, prefix));
+        let sent =
+            l.request_completion(&uri, cur.row as u64, lsp::utf16_col(&line, cur.col) as u64);
+        // Keyed by the id the request went out under, so an answer finds its own request
+        // whatever order the answers come in. One that was never sent keeps no entry.
+        if let Some(id) = sent {
+            self.completion_q
+                .push_back(PendingCompletion::new(id, cur.row, prefix));
+        }
+        self.prune_completion_q();
         if self.completion_q.len() > 8 {
             self.completion_q.drain(0..self.completion_q.len() - 8);
         }
@@ -1369,11 +1403,25 @@ impl Editor {
         }
     }
 
+    /// Drop the requests the server has not answered in `COMPLETION_DEADLINE`. An answer
+    /// for one of them is then ignored, which is the point: an unanswered request leaves
+    /// every other entry exactly where it was.
+    fn prune_completion_q(&mut self) {
+        let now = Instant::now();
+        self.completion_q
+            .retain(|p| now.duration_since(p.sent) < COMPLETION_DEADLINE);
+    }
+
     /// Apply a completion response: sort by sortText, prefix matches first then
     /// fuzzy ones, and only when it answers the request for the current context.
     /// An empty prefix keeps the server's order.
-    pub(crate) fn complete_response(&mut self, items: Vec<lsp::CompletionItem>) {
-        let Some((req_row, req_prefix)) = self.completion_q.pop_front() else {
+    pub(crate) fn complete_response(&mut self, id: u64, items: Vec<lsp::CompletionItem>) {
+        self.prune_completion_q();
+        // The id decides which request this answers, not the order the answers arrive in.
+        let Some(at) = self.completion_q.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let Some(req) = self.completion_q.remove(at) else {
             return;
         };
         let cur = self.bs().cursor;
@@ -1383,7 +1431,7 @@ impl Editor {
             self.completion_q.clear();
             return;
         };
-        if req_row != cur.row || req_prefix != prefix {
+        if req.row != cur.row || req.prefix != prefix {
             return;
         }
         // A `.` context answered with path items means the crate scan is not

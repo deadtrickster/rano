@@ -48,8 +48,12 @@ pub enum LspEvent {
         uri: String,
         diags: Vec<Diagnostic>,
     },
-    /// The result of a `textDocument/completion` request.
-    Completion(Vec<CompletionItem>),
+    /// The result of a `textDocument/completion` request, with the id that request was
+    /// sent under: two can be in flight and the second may answer first.
+    Completion {
+        id: u64,
+        items: Vec<CompletionItem>,
+    },
     /// A `window/showMessage`: the server's word for the operator, flashed in the editor.
     /// Its `window/logMessage` sibling goes to `ServerLog` instead of to an event.
     ShowMessage(String),
@@ -670,10 +674,12 @@ fn spawn_reader(
                     if let Some(tx) = waiter {
                         let _ = tx.send(v.get("result").cloned().unwrap_or(Value::Null));
                     } else if completion_ids.lock().ok().is_some_and(|mut s| s.remove(&i)) {
-                        // A completion answer — a result, null, or an error;
-                        // each consumes exactly one queued request.
+                        // A completion answer: a result, null, or an error. It carries
+                        // the request's id and the editor matches it to that request, not
+                        // to whichever answer arrives next: two can be in flight and the
+                        // second may answer first.
                         let items = v.get("result").map(parse_completion).unwrap_or_default();
-                        let _ = tx.send(LspEvent::Completion(items));
+                        let _ = tx.send(LspEvent::Completion { id: i, items });
                     }
                     // Anything else is a late answer to a timed-out
                     // synchronous request: ignore.
@@ -956,15 +962,20 @@ impl LspClient {
     }
 
     /// Fire-and-forget `textDocument/completion`; the response arrives as
-    /// `LspEvent::Completion`.
-    pub fn request_completion(&mut self, uri: &str, line: u64, character: u64) {
+    /// `LspEvent::Completion` carrying this id. `None` when nothing was sent, so the
+    /// caller keeps no pending entry for a request the server never got.
+    pub fn request_completion(&mut self, uri: &str, line: u64, character: u64) -> Option<u64> {
         if !self.initialized {
-            return;
+            return None;
         }
         let id = self.next_id;
         self.next_id += 1;
         if let Ok(mut s) = self.completion_ids.lock() {
             s.insert(id);
+            // A request the server never answers would leave its id here for the life of
+            // the session. One this far behind the newest is too late to be worth
+            // delivering anyway - the editor has dropped its half by now.
+            s.retain(|old| id - old < 64);
         }
         let msg = json!({
             "jsonrpc": "2.0",
@@ -976,6 +987,7 @@ impl LspClient {
             }
         });
         let _ = write_message(self.stdin.as_mut(), &msg);
+        Some(id)
     }
 
     /// Synchronous `textDocument/definition`. Returns the first location,

@@ -151,8 +151,8 @@ impl Editor {
                     bs.lsp_diags = diags;
                     dirty = true;
                 }
-                lsp::LspEvent::Completion(items) => {
-                    self.complete_response(items);
+                lsp::LspEvent::Completion { id, items } => {
+                    self.complete_response(id, items);
                     dirty = true;
                 }
                 // `window/showMessage`: the server speaking to the operator, so it is

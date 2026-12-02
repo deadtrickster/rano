@@ -69,9 +69,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 ## LSP
 
-- The completion queue is popped once per response (`src/editor.rs:1613`), so an unanswered
-  request shifts every later answer. Key it by request id (`completion_ids`, `src/lsp.rs:77`)
-  and prune that on timeout.
 - `didChange` sends the whole document (`src/lsp.rs:694`). Send ranges when the server allows.
 - `LspClient::shutdown` runs on the UI thread and waits up to 2 s: on close
   (`src/lsp_ctrl.rs:73`) and when a stale handshake client is dropped (`src/lsp_ctrl.rs:142`,

@@ -4167,24 +4167,43 @@ impl Editor {
             let s: String = self.bs().buf.row(r).iter().collect();
             words.extend(s.split_whitespace().map(|w| w.to_string()));
         }
+        // The paragraph's indent: `split_whitespace` above strips it, so it is taken
+        // from the first row and put back on every output row. Without it a justified
+        // block-quote or an indented note loses its shape.
+        let indent: Vec<char> = {
+            let row = self.bs().buf.row(top);
+            let n = row.iter().take_while(|c| c.is_whitespace()).count();
+            row[..n].to_vec()
+        };
+        let tab = self.config.tab_width;
+        let indent_w = crate::width::width(&indent, tab);
+        // A line has to be wider than its own indent for a word to fit on it.
+        let limit = width.max(indent_w + 4);
         let mut new_lines: Vec<Vec<char>> = Vec::new();
-        let mut cur: Vec<char> = Vec::new();
-        for w in &words {
-            if cur.is_empty() {
-                cur.extend(w.chars());
-            } else if cur.len() + 1 + w.chars().count() <= width {
-                cur.push(' ');
-                cur.extend(w.chars());
-            } else {
+        let mut cur: Vec<char> = indent.clone();
+        let mut cur_w = indent_w;
+        let mut empty = true;
+        for word in &words {
+            let wc: Vec<char> = word.chars().collect();
+            // Display columns, not chars: a CJK word is two columns per character,
+            // so counting chars wraps a line past the edge of the pane.
+            let ww = crate::width::width(&wc, tab);
+            if !empty && cur_w + 1 + ww > limit {
                 new_lines.push(std::mem::take(&mut cur));
-                cur.extend(w.chars());
+                cur = indent.clone();
+                cur_w = indent_w;
+                empty = true;
             }
+            if !empty {
+                cur.push(' ');
+                cur_w += 1;
+            }
+            cur.extend(wc);
+            cur_w += ww;
+            empty = false;
         }
-        if !cur.is_empty() {
+        if !empty || new_lines.is_empty() {
             new_lines.push(cur);
-        }
-        if new_lines.is_empty() {
-            new_lines.push(Vec::new());
         }
         self.begin_action(ActionKind::Justify, top, bot + 1);
         self.bs_mut()

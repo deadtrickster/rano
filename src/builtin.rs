@@ -53,6 +53,27 @@ pub fn builtin_dir(scripts: &Path) -> PathBuf {
     scripts.join("built-in")
 }
 
+/// The `.wasm` files a person put in `scripts/` themselves, beside `built-in/`, in name order.
+/// A directory whose name ends in `.wasm` is not a script, and `built-in/` holds the ones this
+/// binary ships, which load from `ALL` rather than from the folder.
+pub fn user_scripts(scripts: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(scripts) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("wasm"))
+                && e.path().is_file()
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
 /// Unpack `b` under `scripts/built-in/`, never over an existing file; `Ok(path)`
 /// is where it is, written or found.
 pub fn unpack(scripts: &Path, b: &Builtin) -> Result<PathBuf, String> {

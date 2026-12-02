@@ -6840,6 +6840,47 @@ fn a_shipped_builtin_claims_a_pdf_from_the_command_line() {
     );
 }
 
+/// A `.wasm` dropped in `scripts/` is loaded, in name order. Startup read only `builtin::ALL`
+/// and the config's one `plugin`, so a hand-installed script sat in the folder doing nothing.
+#[test]
+fn a_script_in_the_scripts_folder_loads_in_name_order() {
+    let d = temp_dir("scripts_load");
+    let scripts = d.0.join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    // The manual's own bytes are the valid module at hand: two copies are two plugins.
+    for name in ["b_second.wasm", "a_first.wasm"] {
+        fs::write(scripts.join(name), crate::builtin::MANUAL.wasm).unwrap();
+    }
+    // Not scripts: the builtins' own folder, a directory wearing the extension, a text file.
+    fs::create_dir_all(scripts.join("built-in")).unwrap();
+    fs::create_dir_all(scripts.join("looks_like_a_script.wasm")).unwrap();
+    fs::write(scripts.join("notes.txt"), b"not a plugin\n").unwrap();
+
+    let mut ed = test_ed("");
+    ed.load_scripts_from(&scripts);
+    let got: Vec<String> = ed
+        .builtins
+        .iter()
+        .map(|p| p.path().file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(got, vec!["a_first.wasm", "b_second.wasm"]);
+
+    // A script that will not compile is named and skipped, and the good ones still load.
+    fs::write(scripts.join("c_broken.wasm"), b"not wasm at all").unwrap();
+    let mut ed = test_ed("");
+    ed.load_scripts_from(&scripts);
+    assert_eq!(
+        ed.builtins.len(),
+        2,
+        "a broken script took a good one with it"
+    );
+    let note = ed.plugin_note.clone().unwrap_or_default();
+    assert!(
+        note.contains("c_broken.wasm"),
+        "the broken script was not named: {note}"
+    );
+}
+
 /// M-P on a provider's answer asks the text, not only the name: a rendered PDF is
 /// `spec.pdf` and opens with `# title`, which the ladder calls nothing.
 #[test]

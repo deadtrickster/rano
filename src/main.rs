@@ -440,6 +440,8 @@ fn run(
         ed.set_plugin(&PathBuf::from(expand_tilde(&p)));
     }
     ed.bs_mut().goto = pos;
+    // The reader's own scripts first, so one of theirs is asked before the shipped builtin.
+    ed.load_scripts();
     ed.load_builtins();
     // Where the last session per folder is remembered, beside the config: a folder reopened
     // attaches the conversation it had.

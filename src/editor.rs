@@ -3604,6 +3604,35 @@ impl Editor {
         self.load_builtins_from(&crate::builtin::scripts_dir());
     }
 
+    /// Load every `.wasm` sitting in `scripts/` itself, in name order. These are the scripts a
+    /// person installed by hand, and until now nothing read them: startup loaded `builtin::ALL`
+    /// and the config's one `plugin`, so a file dropped in the folder did nothing.
+    ///
+    /// Called before `load_builtins` so a script of the reader's own is asked before the one
+    /// this binary ships. One that will not compile is said and skipped: a broken script is not
+    /// a reason not to open a file.
+    pub fn load_scripts_from(&mut self, scripts: &Path) {
+        for at in crate::builtin::user_scripts(scripts) {
+            if self
+                .plugin
+                .iter()
+                .chain(self.builtins.iter())
+                .any(|p| p.path() == at)
+            {
+                continue;
+            }
+            let caps = crate::plugin::Capabilities::from_names(&self.config.capabilities);
+            match crate::plugin::Plugin::load_with(&at, caps) {
+                Ok(p) => self.builtins.push(p),
+                Err(e) => self.plugin_note = Some(format!("{}: {e}", at.display())),
+            }
+        }
+    }
+
+    pub fn load_scripts(&mut self) {
+        self.load_scripts_from(&crate::builtin::scripts_dir());
+    }
+
     pub fn open_manual_from(&mut self, scripts: &Path) {
         let builtin = &crate::builtin::MANUAL;
         let at = match crate::builtin::unpack(scripts, builtin) {

@@ -232,8 +232,6 @@ Engine is wasmtime (decided). No file watching or mtime polling (decided).
 
 ## Tests, CI, repo
 
-- Binary integration tests: nothing in `tests/` spawns `CARGO_BIN_EXE_rano` (`--help`, unknown
-  flag, unreadable file, atomic save).
 - Proptest over random edit sequences: undo restores the text, redo is its exact inverse, the
   cursor stays in bounds.
 - CI: `cargo doc --no-deps`, `cargo deny` or `cargo audit`.

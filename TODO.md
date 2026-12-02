@@ -120,7 +120,7 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
 - The swap lands in one commit with the loader rewrite: ~53 `self.lines` uses in `buffer.rs`,
   ~58 `row()`/`row_opt()` reads needing `ensure`, 8 `buf.rows()` iterations, 3 `row_mut()`.
   Decided: prepare-then-read (`ensure(a, b)` then borrow), not `RefCell`. O(document) callers
-  (`rows_range`, `rows_vec`, `sort_rows_by`, export, search, undo capture) call
+  (`rows_range`, `rows_vec`, `sort_rows_keyed`, export, search, undo capture) call
   `materialize_all()` first.
 - Invalid UTF-8 past the sniffed 64 KiB surfaces as `io::Error(InvalidData)` from `read_row` on
   render, not as `LoadMsg::Failed`. Render must report it, not draw an empty row.

@@ -1,0 +1,146 @@
+# Changelog
+
+Notable changes, newest first. This is the short version: what a person upgrading
+would notice. Every commit is in `git log`, and the release reviews under
+`docs/review/` carry the reasoning behind the bigger ones.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Changes since `v0.11.0`, all of them on `master`.
+
+### Added
+
+- `-` as the file argument reads the document from stdin.
+- `NO_COLOR` is honoured. It is a request from the reader, so it outranks `COLORTERM`.
+- The search prompt's label carries `[case]` and `[re]`, and the replace prompt says
+  `Find [literal]:` when `M-R` is on: replace matches literally, and `(foo)` there is
+  five characters.
+- A config line that cannot be parsed is said, with its line number, instead of being
+  swallowed.
+- Help lists the keys the prompt line answers.
+- `M-|` runs as a polled job with a 60 s deadline and Esc to stop, so a filter no
+  longer blocks the UI.
+- The LSP client keeps the server's stderr, in memory and in `RANO_LSP_LOG`, so a
+  server that died says why instead of answering nothing. It declares completion,
+  definition and hover at `initialize`, sends `didClose`, answers a server request by
+  method, and matches a completion answer to the request that asked.
+- Tests: the binary, spawned - the usage, a bad flag, an unreadable file, a save; and
+  random edit sequences, whose first finding was a crash.
+- CI: `cargo deny` (RustSec advisories, the licence allow-list in `deny.toml`, duplicate
+  versions, sources) and `cargo doc --no-deps` with `-D warnings`.
+
+### Fixed
+
+- A replace pass that never ended. The walk now stops at the match it started at, and
+  on any match it has already asked about, which also bounds the case where replacing
+  `ab` with `aab` invents matches faster than it consumes them.
+- Typing over a region that is a whole row's content left the cursor on a row that was
+  gone, and the next `C-k` or Backspace panicked. The mark is a position, so both ends
+  of a region are clamped before they are ordered.
+- `sort-lines` sorted rows the selection only touched. It now sorts the rows the
+  selection covers whole, and says `Nothing to sort` when that is fewer than two.
+- `justify` wrapped by character count. It wraps by display columns and keeps the
+  paragraph's indent.
+- `^R` inserted a file with the buffer's own EOL style and encoding rather than its
+  own.
+- `goto` kept every digit it was typed, so `12ab` was a line number. It parses `N` and
+  `N,C`, refuses a leading `+` and a zero column, and counts the column from 1 like the
+  row and the status row do.
+- A completion snippet's newlines are split into rows instead of one row with a `\n`
+  in it.
+- `LspClient::shutdown` waited up to 2 s for the server on the thread that draws. The
+  request still goes out inline; the answer, the `exit` after it and the reap happen
+  on a thread.
+- A server claiming an absurd `Content-Length` aborted the editor with an
+  out-of-memory error. The claim is refused above 64 MiB and recorded in the server's
+  own log.
+- A second `^T` orphaned the first command, and quitting let one outlive rano. A
+  command now stops when its job goes away, in its own process group so what it
+  started stops with it, and closing the terminal stops the command running under it.
+- A replaced job whose command had already finished reported its output as discarded;
+  it lands.
+- Inserting nothing recorded an undo step.
+- Panel: a refused queued prompt gives back the whole act, not the words alone; a place
+  that cannot be sent is not a chip; a quick ask says why it refused.
+
+### Changed
+
+- `wasmtime` 49.0.3 to 49.0.7 and `rustix` 1.1.5 to 1.1.6: thirteen RustSec
+  vulnerabilities against wasmtime and one unsound advisory against rustix.
+
+## [0.11.0] - 2026-11-22
+
+### Added
+
+- A shell strip under the text: real tabs, the vt100 crate as its parser, a scrollbar,
+  page keys handed to the program on the alternate screen, and focus that comes back to
+  the editor. `rano <path>` inside the strip opens the file in the rano that owns it.
+- `--server` is opt-in, and rano is its own client: emacsclient's shape, `path:line:col`
+  on the wire.
+- `[keys]` in `config.toml`: rebind a chord, with a refusal that names the line.
+- The conversation panel: a tool call is a row, a run of them folds to one line, the
+  turn's state is one line above the composer, attaching replays the conversation, and a
+  prompt can take the queue lane.
+- The `agent` cargo feature. `cargo build --no-default-features` is the editor alone: no
+  panel, no daemon, no agent panes.
+- A file picker: fuzzy and glob, Tab to select, a painted pane.
+- SIGHUP and SIGTERM leave a recovery file and restore the terminal.
+- Pictures inside tmux over ssh, decided by asking tmux rather than guessing.
+
+### Changed
+
+- The frame: the panel is a full-height column, the strip runs under the text, the
+  status row and both bar rows span the frame, one rule style everywhere, and the
+  focused surface is marked while the others dim.
+- The text sits in a centred 100-column column, and the markdown preview renders at the
+  pane rather than at the capped text column.
+- Bars show a whole entry or none, at every width, rather than cutting a hint mid-word.
+- Every command has a chord a laptop keyboard can type.
+
+### Fixed
+
+- One named door for writing over a file, with its permissions contract written down.
+- The text re-grids when the gutter grows, instead of landing a column off its view.
+
+## [0.10.1] - 2026-11-03
+
+### Fixed
+
+- The markdown preview wraps prose to 100 columns and centres it in a wider pane, and a
+  code block wider than the column gives up margin to stay on screen.
+
+## [0.10.0] - 2026-11-03
+
+### Added
+
+- `rano file.pdf` is the whole command: the PDF reader ships in the binary, a page opens
+  at the size of the pane, two pages side by side, and the text page is markdown rather
+  than a dump.
+- The plugin picture ABI: a `provider_picture` hook, an eight-byte header, and a
+  provider's view that owns its keys. An STL viewer in Zig is the example.
+- The manual ships in the binary and opens rendered, built from `docs/*.md` to wasm.
+- Docker's `json-file` driver reads as the container's text.
+- The super bit survives decoding, so `⌘C` is a chord and not a typed `c`.
+
+### Fixed
+
+- A save writes the file whole or not at all, refuses to write a partially read buffer
+  over its file, and writes in place when the directory takes no temp file.
+- `^T` polls its readers instead of blocking on them, and keeps a chunk that arrives
+  while the pipe is polled.
+- A markdown fence after prose or a word's punctuation is a fence.
+
+### Changed
+
+- The licence is Apache-2.0.
+- Every comment in the tree came back to saying why. `scripts/same-code.py` proves a
+  comment-only change against a base commit, which is what made that safe to do in
+  passes.
+
+## Earlier
+
+Tags before `v0.10.0` carry no notes here. `git log --oneline v0.9.1..v0.10.0` and the
+tags themselves are the record.

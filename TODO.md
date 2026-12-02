@@ -194,6 +194,7 @@ Engine is wasmtime (decided). No file watching or mtime polling (decided).
 
 ## Tests, CI, repo
 
-- CI: `cargo doc --no-deps`, `cargo deny` or `cargo audit`.
-- Cargo.toml has no `description` or `rust-version`. No CHANGELOG. Add `docs/ARCHITECTURE.md`
-  (module map, event loop to draw).
+- Add `ARCHITECTURE.md` (module map, event loop to draw). At the repository root, not in
+  `docs/`: `src/ed_tests.rs`'s `docs_manual()` reads every `docs/*.md` and
+  `the_manual_is_the_docs` compares the result with the compiled manual, so a new file
+  there is a change to the in-editor manual a reader gets with F1.

@@ -2600,6 +2600,53 @@ fn interactive_replace_yes_all_asks_each_match_once() {
     );
 }
 
+/// A `y` destroys the match it lands on, so a walk that remembers only where it began
+/// never comes back to that position and asks the rest forever. Answering some yes and
+/// some no is the ordinary case, and it has to end too: yes at `(1,0)`, no at `(2,0)`,
+/// yes at `(0,0)`, and the scan is back at the `(2,0)` the operator already declined.
+#[test]
+fn interactive_replace_ends_after_a_yes_as_well_as_a_no() {
+    let mut ed = test_ed("aa\naa\naa");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "aa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press_text(&mut ed, "x");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    for a in ['y', 'n', 'y'] {
+        assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+        press(&mut ed, KeyCode::Char(a), Mods::NONE);
+    }
+    assert!(
+        ed.replace.is_none(),
+        "the walk asked a declined match again"
+    );
+    assert_eq!(ed.replace_count, 2);
+    assert_eq!(lines(&ed), vec!["x", "x", "aa"]);
+}
+
+/// The asked positions move with each edit. A `y` that makes a row longer shifts every
+/// match behind it on that row, and the one the walk returns to is the shifted one - so
+/// `aa aa` with `aa` to `aaa` is two asks, not a walk that grows the row forever.
+#[test]
+fn interactive_replace_counts_a_moved_match_as_asked() {
+    let mut ed = test_ed("aa aa");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "aa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press_text(&mut ed, "aaa");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    for _ in 0..2 {
+        assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+        press(&mut ed, KeyCode::Char('y'), Mods::NONE);
+    }
+    assert!(
+        ed.replace.is_none(),
+        "the walk asked a match it had already asked, at its old column"
+    );
+    assert_eq!(ed.replace_count, 2);
+    assert_eq!(lines(&ed), vec!["aaa aaa"]);
+}
+
 /// Enter at an ask skips this match like `n` does. Before, Enter was neither a letter
 /// nor a cancel, so `handle_prompt_key` dropped the prompt and left `self.replace`
 /// set: an ask with no prompt and a replace nothing can answer.

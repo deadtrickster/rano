@@ -284,7 +284,7 @@ impl Editor {
                             self.replace = Some(ReplaceState {
                                 find: p.text,
                                 with: String::new(),
-                                start: None,
+                                asked: Vec::new(),
                             });
                             self.prompt = Some(Prompt {
                                 kind: PromptKind::ReplaceWith,

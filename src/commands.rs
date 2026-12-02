@@ -1525,6 +1525,11 @@ impl Editor {
             // backs out of: a process the editor still holds is the more urgent thing to
             // cancel, and stopping it leaves the buffer exactly as it was.
             Decision::Run(name) if name == "deactivate-mark" && self.stop_running_command() => {}
+            // Esc over a lookup the server has not answered backs out of it too: the
+            // operator has decided they do not want the jump, and an answer arriving
+            // afterwards must not make one anyway.
+            Decision::Run(name) if name == "deactivate-mark" && self.cancel_definition_lookup() => {
+            }
             // The editor hands back a key it has no use for (`keys.rs:8-21`). With no mark, no view
             // and no prompt there is nothing of the editor's to cancel, so Esc belongs to the host:
             // the embedded pane moves focus, and standalone rano ignores `Unhandled`, which is why

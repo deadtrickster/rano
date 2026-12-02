@@ -62,6 +62,9 @@ impl Editor {
             return;
         }
         if let Some(mut old) = bs.lsp.take() {
+            // The lookup in flight, if any, was asked of this server. With it gone the
+            // answer never comes, and a record left here is a jump waiting to happen.
+            bs.def_ask = None;
             old.shutdown();
         }
         bs.lsp_diags.clear();

@@ -31,7 +31,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 ## LSP
 
 - `didChange` sends the whole document (`src/lsp.rs:694`). Send ranges when the server allows.
-- `M-.` blocks for up to 3 s (`src/editor.rs:1782`). Make it async like completion.
 
 ### Completion junk on the repo path
 

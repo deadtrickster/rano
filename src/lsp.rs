@@ -2,7 +2,7 @@
 //! parses the byte stream and routes responses to per-request channels and notifications
 //! to a channel the editor drains each tick. Only the subset rano needs is implemented.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -42,6 +42,15 @@ pub struct CompletionItem {
     pub filter: String,
 }
 
+/// What the client sent and will not wait for. A response with no pending waiter is one
+/// of these or a late answer to a timed-out synchronous request, and the three are told
+/// apart only by what was recorded here when the request went out.
+#[derive(Clone, Copy, PartialEq)]
+enum AsyncReply {
+    Completion,
+    Definition,
+}
+
 /// Events the reader thread delivers to the editor.
 pub enum LspEvent {
     Diagnostics {
@@ -73,10 +82,15 @@ pub struct LspClient {
     stdin: Box<dyn Write + Send>,
     next_id: u64,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
-    /// ids of in-flight completion requests, so the reader can tell a completion response
-    /// from a late answer to a timed-out synchronous request: both look unclaimed, and
-    /// conflating them desyncs the completion queue.
-    completion_ids: Arc<Mutex<HashSet<u64>>>,
+    /// Which fire-and-forget request each in-flight id belongs to, so the reader can tell
+    /// a completion answer from a definition answer from a late reply to a request the
+    /// editor has already dropped: all three arrive with no waiter on them.
+    async_ids: Arc<Mutex<HashMap<u64, AsyncReply>>>,
+    /// Definition answers, on a channel of their own. The editor drains every buffer's
+    /// queue on every tick, because a jump is judged the moment it arrives rather than the
+    /// moment that buffer is looked at again; sharing `rx` would drain a background
+    /// buffer's diagnostics and completion answers with it.
+    def_rx: mpsc::Receiver<(u64, Option<DefLocation>)>,
     rx: mpsc::Receiver<LspEvent>,
     /// The server's own words: its stderr and its `window/logMessage`, bounded in memory
     /// and mirrored to `RANO_LSP_LOG`. The last line is what a dead server's message says.
@@ -653,9 +667,10 @@ fn server_notification(method: &str, params: &Value) -> Option<ServerNote> {
 fn spawn_reader(
     stdout: ChildStdout,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
-    completion_ids: Arc<Mutex<HashSet<u64>>>,
+    async_ids: Arc<Mutex<HashMap<u64, AsyncReply>>>,
     log: Arc<Mutex<ServerLog>>,
     tx: mpsc::Sender<LspEvent>,
+    def_tx: mpsc::Sender<(u64, Option<DefLocation>)>,
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -688,22 +703,33 @@ fn spawn_reader(
                     None => {}
                 },
                 // A response to one of our requests: with a pending waiter it is
-                // synchronous (handshake, shutdown); everything else rano sends is
-                // completion.
+                // synchronous (handshake, shutdown); everything else was sent
+                // fire-and-forget and is filed by what was recorded when it went out.
                 (None, Some(i)) => {
                     let waiter = pending.lock().ok().and_then(|m| m.get(&i).cloned());
                     if let Some(tx) = waiter {
                         let _ = tx.send(v.get("result").cloned().unwrap_or(Value::Null));
-                    } else if completion_ids.lock().ok().is_some_and(|mut s| s.remove(&i)) {
-                        // A completion answer: a result, null, or an error. It carries
-                        // the request's id and the editor matches it to that request, not
-                        // to whichever answer arrives next: two can be in flight and the
-                        // second may answer first.
-                        let items = v.get("result").map(parse_completion).unwrap_or_default();
-                        let _ = tx.send(LspEvent::Completion { id: i, items });
+                        continue;
                     }
-                    // Anything else is a late answer to a timed-out
-                    // synchronous request: ignore.
+                    // The answer carries the id its request went out under, and the editor
+                    // matches it to that request, not to whichever answer arrives next:
+                    // two can be in flight and the second may answer first.
+                    match async_ids.lock().ok().and_then(|mut m| m.remove(&i)) {
+                        Some(AsyncReply::Completion) => {
+                            let items = v.get("result").map(parse_completion).unwrap_or_default();
+                            let _ = tx.send(LspEvent::Completion { id: i, items });
+                        }
+                        Some(AsyncReply::Definition) => {
+                            // `None` here is the server's own "no definition", which is an
+                            // answer; a request with no answer is the editor's deadline.
+                            let loc = v.get("result").and_then(parse_definition);
+                            let _ = def_tx.send((i, loc));
+                        }
+                        // Anything else is a late answer to a request the editor replaced
+                        // or gave up on. Nobody is waiting, and a jump nobody asked for is
+                        // worse than silence.
+                        None => {}
+                    }
                 }
                 (None, None) => {}
             }
@@ -803,14 +829,16 @@ impl LspClient {
         }
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let completion_ids: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+        let async_ids: Arc<Mutex<HashMap<u64, AsyncReply>>> = Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = mpsc::channel();
+        let (def_tx, def_rx) = mpsc::channel();
         spawn_reader(
             stdout,
             pending.clone(),
-            completion_ids.clone(),
+            async_ids.clone(),
             log.clone(),
             tx,
+            def_tx,
         );
 
         let mut client = Self {
@@ -818,7 +846,8 @@ impl LspClient {
             stdin: Box::new(BufWriter::new(stdin)),
             next_id: 1,
             pending,
-            completion_ids,
+            async_ids,
+            def_rx,
             rx,
             log,
             root_uri: path_to_uri(root),
@@ -886,7 +915,7 @@ impl LspClient {
     /// The message for a server that never answered, carrying its last word. A server
     /// that died answers nothing, and its stderr is the only thing that says why: without
     /// it every crash reads as a slow server.
-    fn no_answer(&self) -> String {
+    pub(crate) fn no_answer(&self) -> String {
         let last = self
             .log
             .lock()
@@ -991,13 +1020,7 @@ impl LspClient {
         }
         let id = self.next_id;
         self.next_id += 1;
-        if let Ok(mut s) = self.completion_ids.lock() {
-            s.insert(id);
-            // A request the server never answers would leave its id here for the life of
-            // the session. One this far behind the newest is too late to be worth
-            // delivering anyway - the editor has dropped its half by now.
-            s.retain(|old| id - old < 64);
-        }
+        self.register_async(id, AsyncReply::Completion);
         let msg = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1011,25 +1034,48 @@ impl LspClient {
         Some(id)
     }
 
-    /// Synchronous `textDocument/definition`. Returns the first location,
-    /// or None when the server answers null / an empty list.
-    pub fn definition(
-        &mut self,
-        uri: &str,
-        line: u64,
-        character: u64,
-        timeout: Duration,
-    ) -> Result<Option<DefLocation>, String> {
-        if !self.initialized {
-            return Ok(None);
+    /// Remember an id the client will not wait for, so its answer comes back as the right
+    /// event. A request the server never answers would leave its id here for the life of
+    /// the session, so one this far behind the newest is dropped: it is too late to be
+    /// worth delivering, the editor has let go of its half by now.
+    fn register_async(&mut self, id: u64, kind: AsyncReply) {
+        if let Ok(mut m) = self.async_ids.lock() {
+            m.insert(id, kind);
+            m.retain(|old, _| id - old < 64);
         }
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": line, "character": character }
+    }
+
+    /// Drain the definition answers that have arrived. Kept apart from `poll`: these are
+    /// read for every buffer, including the ones nobody is looking at.
+    pub fn take_definitions(&mut self) -> Vec<(u64, Option<DefLocation>)> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.def_rx.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    /// Fire-and-forget `textDocument/definition`; the answer arrives as
+    /// `LspEvent::Definition` carrying this id. `None` when nothing was sent, so the
+    /// caller keeps no pending entry for a request the server never got.
+    pub fn request_definition(&mut self, uri: &str, line: u64, character: u64) -> Option<u64> {
+        if !self.initialized {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.register_async(id, AsyncReply::Definition);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }
         });
-        let (id, rx) = self.request("textDocument/definition", params);
-        let result = self.wait(id, rx, timeout)?;
-        Ok(parse_definition(&result))
+        let _ = write_message(self.stdin.as_mut(), &msg);
+        Some(id)
     }
 
     /// Synchronous `textDocument/references` (M-?): every usage of the symbol
@@ -1114,6 +1160,69 @@ impl LspClient {
 impl Drop for LspClient {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// The three parts of a hand-answered server, named rather than written inline: the tuple
+/// is wide enough that clippy objects, and a name says more than an `allow` would.
+#[cfg(test)]
+type TestServer = (
+    LspClient,
+    Arc<Mutex<Vec<u8>>>,
+    mpsc::Sender<(u64, Option<DefLocation>)>,
+);
+
+/// A client with no server behind it, for the editor's tests. `initialized` is set, so a
+/// request really goes out; the bytes land in the returned buffer and the answers come
+/// back on the returned sender, which is how a test hands over an answer at the moment it
+/// chooses rather than on a clock. There is no child, so `Drop` reaps nothing.
+#[cfg(test)]
+pub(crate) fn test_client(uri: &str) -> TestServer {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let (def_tx, def_rx) = mpsc::channel();
+    let (_tx, rx) = mpsc::channel();
+    let client = LspClient {
+        child: None,
+        stdin: Box::new(TestSink(written.clone())),
+        next_id: 1,
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        async_ids: Arc::new(Mutex::new(HashMap::new())),
+        def_rx,
+        rx,
+        log: Arc::new(Mutex::new(ServerLog::new())),
+        root_uri: "file:///".into(),
+        doc_uri: Some(uri.to_string()),
+        doc_path: None,
+        doc_version: 1,
+        sent_end: (0, 0),
+        initialized: true,
+        lang: Lang::Rust,
+    };
+    (client, written, def_tx)
+}
+
+#[cfg(test)]
+struct TestSink(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(test)]
+impl LspClient {
+    /// A line as if the server had written it to its own stderr, for the test that reads
+    /// back what a silent server is blamed on.
+    pub(crate) fn record_stderr(&self, line: &str) {
+        if let Ok(mut l) = self.log.lock() {
+            l.record(line);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Write for TestSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1597,12 +1706,14 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let (_def_tx, def_rx) = mpsc::channel();
         LspClient {
             child: Some(child),
             stdin: Box::new(SharedBuf(buf)),
             next_id: 1,
             pending: Arc::new(Mutex::new(HashMap::new())),
-            completion_ids: Arc::new(Mutex::new(HashSet::new())),
+            async_ids: Arc::new(Mutex::new(HashMap::new())),
+            def_rx,
             rx,
             log: Arc::new(Mutex::new(ServerLog::new())),
             root_uri: "file:///tmp".into(),

@@ -3373,7 +3373,9 @@ fn lsp_adopt_stale_silent() {
 
 // ---------- completion (LSP) ----------
 
-use crate::editor::{COMPLETION_DEADLINE, CompletionPopup, PendingCompletion, completion_prefix};
+use crate::editor::{
+    COMPLETION_DEADLINE, CompletionPopup, DEFINITION_DEADLINE, PendingCompletion, completion_prefix,
+};
 
 fn citem(label: &str, kind: u64) -> lsp::CompletionItem {
     lsp::CompletionItem {
@@ -3763,6 +3765,279 @@ fn goto_location_multibuffer_keeps_origin_and_back_switches() {
     assert_eq!(lines(&ed), vec!["fn a() {}"]);
     assert_eq!(ed.bs().cursor, Pos { row: 0, col: 6 });
     std::fs::remove_file(&target).ok();
+}
+
+// ---------- `M-.` answered on a tick, not on the press ----------
+
+/// An editor with a server the test answers by hand, named for the same reason
+/// `lsp::TestServer` is: the tuple is wide, and a name beats an `allow`.
+type LspFixture = (
+    Editor,
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    mpsc::Sender<(u64, Option<lsp::DefLocation>)>,
+);
+
+/// A buffer whose language server the test answers by hand: no process behind it, the
+/// bytes it was asked for land in the second value, and the third is how the test hands
+/// back an answer at the moment it chooses rather than on a clock.
+fn lsp_ed(text: &str, path: &str) -> LspFixture {
+    let (client, asked, answers) = lsp::test_client(&lsp::path_to_uri(std::path::Path::new(path)));
+    let mut ed = named_ed(text, path);
+    ed.bs_mut().lsp = Some(client);
+    (ed, asked, answers)
+}
+
+/// A definition in the buffer's own file, at `line`/`character`.
+fn def_at(path: &str, line: u64, character: u64) -> lsp::DefLocation {
+    lsp::DefLocation {
+        uri: lsp::path_to_uri(std::path::Path::new(path)),
+        line,
+        character,
+    }
+}
+
+/// The press is not the answer. A server that has not replied costs a late jump, not
+/// three seconds of a screen that will neither draw nor take a key.
+#[test]
+fn m_dot_returns_with_the_request_in_flight() {
+    let p = "/tmp/rano_goto_ask.rs";
+    let (mut ed, asked_for, _answers) = lsp_ed("fn a() {}\nfn b() { a(); }\n", p);
+    ed.bs_mut().cursor = Pos { row: 1, col: 11 };
+    let t = Instant::now();
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let took = t.elapsed();
+    assert!(ed.bs().def_ask.is_some(), "the lookup is still in flight");
+    // Widened for a loaded box like any other wait for work to arrive, and capped at the
+    // deadline: a budget that grew past the 3 s this refuses could no longer see it.
+    let bound = crate::timing::wait_budget(Duration::from_millis(500)).min(DEFINITION_DEADLINE);
+    assert!(took < bound, "the press held the editor for {took:?}");
+    assert!(
+        ed.status_text().is_none(),
+        "and said nothing yet: {:?}",
+        ed.status_text()
+    );
+    let wire = String::from_utf8(asked_for.lock().unwrap().clone()).unwrap();
+    assert!(wire.contains("textDocument/definition"), "asked: {wire}");
+    assert!(wire.contains("\"line\":1"), "at the cursor's row: {wire}");
+}
+
+/// The answer lands when it arrives, and the press is on the stack for `M-,`.
+#[test]
+fn a_definition_answer_jumps_where_the_press_asked() {
+    let p = "/tmp/rano_goto_land.rs";
+    let (mut ed, _asked_for, answers) = lsp_ed("fn a() {}\nfn b() { a(); }\n", p);
+    let asked = Pos { row: 1, col: 11 };
+    ed.bs_mut().cursor = asked;
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let id = ed.bs().def_ask.clone().expect("a lookup in flight").id;
+    answers.send((id, Some(def_at(p, 0, 3)))).unwrap();
+    assert!(ed.tick(Instant::now()), "the jump is a change on screen");
+    assert_eq!(ed.bs().cursor, Pos { row: 0, col: 3 });
+    assert!(ed.bs().def_ask.is_none(), "the lookup is spent");
+    assert_eq!(ed.def_back.len(), 1, "M-, has the press to go back to");
+    assert_eq!(ed.def_back[0].pos, asked);
+}
+
+/// An answer is good for the cursor that asked. The operator who has moved since is not
+/// moved back: a jump is not something they can undo by looking away.
+#[test]
+fn a_late_definition_answer_does_not_move_a_cursor_that_has_moved() {
+    let p = "/tmp/rano_goto_moved.rs";
+    let (mut ed, _asked_for, answers) = lsp_ed("fn a() {}\nfn b() { a(); }\n", p);
+    ed.bs_mut().cursor = Pos { row: 1, col: 11 };
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let id = ed.bs().def_ask.clone().expect("a lookup in flight").id;
+    press(&mut ed, KeyCode::Left, Mods::NONE);
+    answers.send((id, Some(def_at(p, 0, 3)))).unwrap();
+    ed.tick(Instant::now());
+    assert_eq!(
+        ed.bs().cursor,
+        Pos { row: 1, col: 10 },
+        "a definition that arrives late does not yank the operator"
+    );
+    assert!(
+        ed.def_back.is_empty(),
+        "and it is not recorded as a jump either"
+    );
+    assert!(
+        ed.bs().def_ask.is_none(),
+        "the lookup is spent, not left waiting"
+    );
+}
+
+/// Typing and undoing puts the cursor back exactly where it was, so the position alone
+/// cannot say the context is intact: the answer would land on a document the server
+/// never saw.
+#[test]
+fn a_definition_answer_is_refused_when_the_text_changed_under_it() {
+    let p = "/tmp/rano_goto_edited.rs";
+    let (mut ed, _asked_for, answers) = lsp_ed("fn a() {}\nfn b() { a(); }\n", p);
+    let asked = Pos { row: 1, col: 11 };
+    ed.bs_mut().cursor = asked;
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let id = ed.bs().def_ask.clone().expect("a lookup in flight").id;
+    press(&mut ed, KeyCode::Char('x'), Mods::NONE);
+    press(&mut ed, KeyCode::Char('u'), Mods::ALT);
+    assert_eq!(
+        ed.bs().cursor,
+        asked,
+        "undo put the cursor back where it was"
+    );
+    answers.send((id, Some(def_at(p, 0, 3)))).unwrap();
+    ed.tick(Instant::now());
+    assert_eq!(
+        ed.bs().cursor,
+        asked,
+        "the server answered about the text before the edit"
+    );
+    assert!(ed.def_back.is_empty());
+}
+
+/// A second `M-.` REPLACES the first: the newer press is the question still being asked,
+/// and its id is the only one an answer can answer to.
+#[test]
+fn a_second_m_dot_replaces_the_one_in_flight() {
+    let p = "/tmp/rano_goto_twice.rs";
+    let (mut ed, _asked_for, answers) = lsp_ed("fn a() {}\nfn b() { a(); }\n", p);
+    ed.bs_mut().cursor = Pos { row: 0, col: 3 };
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let first = ed.bs().def_ask.clone().expect("the first ask").id;
+    ed.bs_mut().cursor = Pos { row: 1, col: 11 };
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let second = ed.bs().def_ask.clone().expect("the second ask").id;
+    assert_ne!(first, second, "two requests went out under two ids");
+    // The first server answer arrives after the second press. It answers nothing.
+    answers.send((first, Some(def_at(p, 0, 0)))).unwrap();
+    ed.tick(Instant::now());
+    assert_eq!(
+        ed.bs().cursor,
+        Pos { row: 1, col: 11 },
+        "the superseded answer did not jump"
+    );
+    assert_eq!(
+        ed.bs()
+            .def_ask
+            .clone()
+            .expect("the second is still in flight")
+            .id,
+        second
+    );
+    answers.send((second, Some(def_at(p, 0, 3)))).unwrap();
+    ed.tick(Instant::now());
+    assert_eq!(
+        ed.bs().cursor,
+        Pos { row: 0, col: 3 },
+        "the answer that was asked for lands"
+    );
+}
+
+/// Every client numbers its own requests from 1, so an id alone says nothing about which
+/// buffer it belongs to. The answer goes to the buffer that asked, and the buffer on
+/// screen is not it.
+#[test]
+fn a_definition_answer_lands_in_the_buffer_that_asked() {
+    let a = "/tmp/rano_goto_a.rs";
+    let b = "/tmp/rano_goto_b.rs";
+    let (ca, _sa, answers_a) = lsp::test_client(&lsp::path_to_uri(std::path::Path::new(a)));
+    let (cb, _sb, answers_b) = lsp::test_client(&lsp::path_to_uri(std::path::Path::new(b)));
+    let mut ed = named_buffers(&[a, b]);
+    ed.buffers[0].lsp = Some(ca);
+    ed.buffers[1].lsp = Some(cb);
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let id = ed.buffers[0].def_ask.clone().expect("asked in buffer 0").id;
+    ed.cur = 1;
+    // The same number, answered by the buffer now on screen, which never asked.
+    answers_b.send((id, Some(def_at(b, 0, 3)))).unwrap();
+    ed.tick(Instant::now());
+    assert_eq!(ed.cur, 1, "the poll left the operator where they were");
+    assert_eq!(
+        ed.buffers[1].cursor,
+        Pos { row: 0, col: 0 },
+        "the buffer on screen was not jumped"
+    );
+    assert!(ed.def_back.is_empty(), "and nothing was recorded as a jump");
+    // The asking buffer's own answer, arriving while it is off screen: a jump nobody can
+    // see is not delivered, and it does not sit there waiting to be one.
+    answers_a.send((id, Some(def_at(a, 0, 3)))).unwrap();
+    ed.tick(Instant::now());
+    assert_eq!(
+        ed.buffers[0].cursor,
+        Pos { row: 0, col: 0 },
+        "the background buffer kept its cursor"
+    );
+    assert!(
+        ed.buffers[0].def_ask.is_none(),
+        "and its lookup is spent rather than wedged"
+    );
+}
+
+/// The 3 s is still a deadline, and the words are still the ones the blocking call said:
+/// a server that died answers nothing, and its last line is the only thing that says so.
+#[test]
+fn an_unanswered_definition_still_says_the_servers_last_word() {
+    let p = "/tmp/rano_goto_dead.rs";
+    let (mut ed, _asked_for, _answers) = lsp_ed("fn a() {}\n", p);
+    ed.bs_mut()
+        .lsp
+        .as_ref()
+        .expect("a client")
+        .record_stderr("panic: index out of bounds");
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    // Backdate the ask rather than sleeping for the deadline it is here to prove.
+    ed.bs_mut().def_ask.as_mut().expect("in flight").sent = Instant::now() - DEFINITION_DEADLINE;
+    assert!(ed.tick(Instant::now()), "a timeout is a change on screen");
+    let st = ed.status_text().unwrap_or_default();
+    assert!(st.contains("did not respond in time"), "said: {st}");
+    assert!(
+        st.contains("panic: index out of bounds"),
+        "the server's last line is in it: {st}"
+    );
+    assert!(ed.bs().def_ask.is_none(), "and nothing is left in flight");
+}
+
+/// Esc takes the lookup back, and the answer that arrives after it is thrown away: the
+/// operator has said they do not want the jump.
+#[test]
+fn esc_cancels_a_definition_lookup_and_the_answer_after_it() {
+    let p = "/tmp/rano_goto_esc.rs";
+    let (mut ed, _asked_for, answers) = lsp_ed("fn a() {}\nfn b() { a(); }\n", p);
+    let asked = Pos { row: 1, col: 11 };
+    ed.bs_mut().cursor = asked;
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let id = ed.bs().def_ask.clone().expect("a lookup in flight").id;
+    press(&mut ed, KeyCode::Esc, Mods::NONE);
+    assert!(ed.bs().def_ask.is_none(), "Esc took the lookup back");
+    assert_eq!(
+        ed.status_text().as_deref(),
+        Some("Cancelled: definition"),
+        "and names what it backed out of"
+    );
+    answers.send((id, Some(def_at(p, 0, 3)))).unwrap();
+    ed.tick(Instant::now());
+    assert_eq!(ed.bs().cursor, asked, "the answer after it lands nowhere");
+    assert!(ed.def_back.is_empty());
+}
+
+/// A server that answers with nothing has still answered: the flash is the one the
+/// blocking path gave, and the deadline must not fire afterwards for a request that was
+/// replied to.
+#[test]
+fn a_definition_answer_of_nothing_says_so_and_leaves_nothing_waiting() {
+    let p = "/tmp/rano_goto_none.rs";
+    let (mut ed, _asked_for, answers) = lsp_ed("fn a() {}\n", p);
+    let asked = Pos { row: 0, col: 3 };
+    ed.bs_mut().cursor = asked;
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    let id = ed.bs().def_ask.clone().expect("a lookup in flight").id;
+    answers.send((id, None)).unwrap();
+    assert!(ed.tick(Instant::now()), "the flash is a change on screen");
+    assert_eq!(ed.status_text().as_deref(), Some("No definition found"));
+    assert_eq!(ed.bs().cursor, asked, "no jump");
+    assert!(ed.def_back.is_empty());
+    assert!(
+        ed.bs().def_ask.is_none(),
+        "a server that answered has answered, and the deadline owes no flash"
+    );
 }
 
 fn diag(line: usize, col: usize, end_col: usize, severity: u64) -> lsp::Diagnostic {

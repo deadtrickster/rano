@@ -43,6 +43,10 @@ pub struct BufferState {
     /// Handshake in flight: the `buf.name` it was started for, so a mismatch on
     /// adoption means it went stale.
     pub lsp_starting: Option<(String, mpsc::Receiver<Result<lsp::LspClient, String>>)>,
+    /// A `textDocument/definition` this buffer asked and has not been answered for. It
+    /// rides the buffer rather than the editor because its own client answers it, and two
+    /// clients both start their request ids at 1.
+    pub(crate) def_ask: Option<crate::editor::PendingDefinition>,
     pub cursor: Pos,
     pub scroll: usize,
     pub mark: Option<Pos>,
@@ -155,6 +159,7 @@ impl BufferState {
             lsp_dirty: false,
             lsp_last_send: Instant::now(),
             lsp_starting: None,
+            def_ask: None,
             cursor: Pos { row: 0, col: 0 },
             scroll: 0,
             mark: None,

@@ -312,7 +312,7 @@ pub fn commands() -> &'static [Command] {
                 "sort-lines",
                 "Sort",
                 Edit,
-                "Sort the marked lines (or the whole buffer).",
+                "Sort the rows the selection covers whole, or the whole buffer.",
                 |e| e.sort_lines(),
             ),
             cmd(
@@ -392,9 +392,13 @@ pub fn commands() -> &'static [Command] {
                 "Jump to the previous match of the last search.",
                 |e| e.prev_match(),
             ),
-            cmd("replace", "Replace", Search, "Search and replace.", |e| {
-                e.start_replace()
-            }),
+            cmd(
+                "replace",
+                "Replace",
+                Search,
+                "Search and replace, one pass, asking at each match.",
+                |e| e.start_replace(),
+            ),
             cmd("forward-char", "Forward", Move, "Move right.", |e| {
                 e.move_right()
             }),

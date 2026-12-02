@@ -2660,6 +2660,30 @@ fn interactive_replace_counts_a_moved_match_as_asked() {
     assert_eq!(lines(&ed), vec!["aaa aaa"]);
 }
 
+/// A replacement that re-creates the needle leaves a fresh match one column along every time,
+/// so the asked set never sees the same position twice: `ab` to `aab` grew the row by one
+/// character per `y` and only `q` ended it. The walk is bounded by the matches the buffer had
+/// when it began, which is what makes it end.
+#[test]
+fn interactive_replace_ends_after_asking_every_match_it_began_with() {
+    let mut ed = test_ed("abab");
+    press(&mut ed, KeyCode::Char('4'), Mods::CTRL);
+    press_text(&mut ed, "ab");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    press_text(&mut ed, "aab");
+    press(&mut ed, KeyCode::Enter, Mods::NONE);
+    for _ in 0..2 {
+        assert_eq!(prompt_kind(&ed), Some(PromptKind::ReplaceAsk));
+        press(&mut ed, KeyCode::Char('y'), Mods::NONE);
+    }
+    assert!(
+        ed.replace.is_none(),
+        "the walk went past where it began and asked again"
+    );
+    assert_eq!(ed.replace_count, 2);
+    assert_eq!(lines(&ed), vec!["aabaab"]);
+}
+
 /// Enter at an ask skips this match like `n` does. Before, Enter was neither a letter
 /// nor a cancel, so `handle_prompt_key` dropped the prompt and left `self.replace`
 /// set: an ask with no prompt and a replace nothing can answer.

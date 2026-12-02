@@ -285,6 +285,7 @@ impl Editor {
                                 find: p.text,
                                 with: String::new(),
                                 asked: Vec::new(),
+                                total: 0,
                             });
                             self.prompt = Some(Prompt {
                                 kind: PromptKind::ReplaceWith,
@@ -294,8 +295,16 @@ impl Editor {
                         }
                     }
                     PromptKind::ReplaceWith => {
+                        // The bound on the walk: the matches that exist now, counted before
+                        // `with` is stored, so it is the buffer the operator looked at.
+                        let total = self
+                            .replace
+                            .as_ref()
+                            .map(|st| self.bs().buf.find_all(&st.find).len())
+                            .unwrap_or(0);
                         if let Some(st) = self.replace.as_mut() {
                             st.with = p.text.clone();
+                            st.total = total;
                         }
                         self.replace_count = 0;
                         // The first ask has no previous match to compare against. A stale

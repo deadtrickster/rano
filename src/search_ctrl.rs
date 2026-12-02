@@ -22,6 +22,11 @@ pub struct ReplaceState {
     /// Remembering only where the walk began is not enough: a `y` replaces the text AT
     /// that position, so the match to return to is gone and the scan circles forever.
     pub asked: Vec<Pos>,
+    /// How many matches the buffer held when the walk began. The walk asks each of them once,
+    /// so this is its bound: a replacement that re-creates the needle (`ab` → `aab`) leaves a
+    /// fresh match one column along every time, and a rule that only looks for a repeat never
+    /// ends.
+    pub total: usize,
 }
 
 impl Editor {
@@ -170,11 +175,12 @@ impl Editor {
         }
         let cursor = self.bs().cursor;
         let found = self.bs().buf.find_next(cursor, &st.find);
-        // The walk is over when the scan comes back to a match it has already asked
-        // about: `find_next` wraps, so without this the ask repeats the same matches
-        // forever and only Esc ends it.
+        // Two ways the walk is over: the scan returns a match it has already asked about, or
+        // every match that existed when the walk began has been asked. The second is the
+        // termination argument - the first alone never ends a replace whose output contains
+        // its own needle, which invents a new match per answer.
         if let Some(f) = found {
-            if st.asked.contains(&f) {
+            if st.asked.contains(&f) || st.asked.len() >= st.total {
                 self.end_replace();
                 return;
             }

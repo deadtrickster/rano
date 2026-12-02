@@ -1,5 +1,6 @@
 //! Editor configuration: a tiny `key = value` file at
-//! $XDG_CONFIG_HOME/rano/config.toml. Unknown keys and bad values are ignored.
+//! $XDG_CONFIG_HOME/rano/config.toml. Unknown keys and bad values are ignored - and said, one
+//! line each in [`Config::problems`], so a typo is not invisible.
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,10 @@ pub struct Config {
     pub key_bindings: Vec<KeyBinding>,
     /// Why a `[keys]` line was refused, each naming its line. Said at startup.
     pub key_problems: Vec<String>,
+    /// Why a line of the file could not be used, each naming its line, capped at
+    /// [`PROBLEM_CAP`]. Said at startup; none of them stops the editor, and the settings that
+    /// did parse stand.
+    pub problems: Vec<String>,
 }
 
 /// One `"chord" = "command"` line of a `[keys]` section: the map it belongs to (`global` for a
@@ -149,6 +154,7 @@ impl Default for Config {
             ask: crate::ask::default_presets(),
             key_bindings: Vec::new(),
             key_problems: Vec::new(),
+            problems: Vec::new(),
         }
     }
 }
@@ -178,8 +184,22 @@ pub fn load_from(path: &Path) -> Config {
     }
 }
 
+/// How many unusable lines one parse names. A file broken from its first line to its last is
+/// usually broken by one bad edit repeated, so a handful says that, and a wall of them would say
+/// nothing while pushing the rest of the startup out of the flash.
+pub const PROBLEM_CAP: usize = 5;
+
 pub(crate) fn parse_config(text: &str) -> Config {
     let mut cfg = Config::default();
+    // A line that cannot be used is ignored - startup does not fail on a config - but never
+    // silently: the reason goes here with its line number, and startup flashes the first and
+    // prints every one.
+    let mut problems: Vec<String> = Vec::new();
+    let mut reject = |n: usize, why: String| {
+        if problems.len() < PROBLEM_CAP {
+            problems.push(format!("config.toml:{n}: {why}"));
+        }
+    };
     // A preset edited field by field: a file that changes only the prompt keeps the
     // compiled-in key, and a preset it invents needs a key of its own to reach.
     let mut ask: Vec<(String, Draft)> = Vec::new();
@@ -221,6 +241,8 @@ pub(crate) fn parse_config(text: &str) -> Config {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
+            // Not a comment, not a section, not a setting: the reader meant something here.
+            reject(n + 1, "not a setting".to_string());
             continue;
         };
         let key = key.trim();
@@ -235,11 +257,18 @@ pub(crate) fn parse_config(text: &str) -> Config {
             "terminal_scrollback" => {
                 if let Ok(n) = value.parse::<usize>() {
                     cfg.terminal_scrollback = n;
+                } else {
+                    reject(
+                        n + 1,
+                        format!("terminal_scrollback needs a number, got {value:?}"),
+                    );
                 }
             }
             "tab_width" => {
                 if let Ok(n) = value.parse::<usize>() {
                     cfg.tab_width = n.clamp(1, 16);
+                } else {
+                    reject(n + 1, format!("tab_width needs a number, got {value:?}"));
                 }
             }
             // `indent = spaces | tabs | auto`; `tab_width` above is a different
@@ -247,48 +276,82 @@ pub(crate) fn parse_config(text: &str) -> Config {
             "indent" => {
                 if let Some(i) = Indent::parse(value) {
                     cfg.indent = i;
+                } else {
+                    reject(
+                        n + 1,
+                        format!("indent needs spaces, tabs or auto, got {value:?}"),
+                    );
                 }
             }
             "indent_size" => {
                 if let Ok(n) = value.parse::<usize>() {
                     cfg.indent_size = n.clamp(1, 16);
+                } else {
+                    reject(n + 1, format!("indent_size needs a number, got {value:?}"));
                 }
             }
             "auto_indent" => {
                 if let Some(b) = parse_bool(value) {
                     cfg.auto_indent = b;
+                } else {
+                    reject(
+                        n + 1,
+                        format!("auto_indent needs true or false, got {value:?}"),
+                    );
                 }
             }
             "line_numbers" => {
                 if let Some(b) = parse_bool(value) {
                     cfg.line_numbers = b;
+                } else {
+                    reject(
+                        n + 1,
+                        format!("line_numbers needs true or false, got {value:?}"),
+                    );
                 }
             }
             "multibuffer" => {
                 if let Some(b) = parse_bool(value) {
                     cfg.multibuffer = b;
+                } else {
+                    reject(
+                        n + 1,
+                        format!("multibuffer needs true or false, got {value:?}"),
+                    );
                 }
             }
             "text_width" => {
                 if let Ok(n) = value.trim().parse::<usize>() {
                     cfg.text_width = n;
+                } else {
+                    reject(n + 1, format!("text_width needs a number, got {value:?}"));
                 }
             }
             "wrap" => {
                 if let Some(b) = parse_bool(value) {
                     cfg.wrap = b;
+                } else {
+                    reject(n + 1, format!("wrap needs true or false, got {value:?}"));
                 }
             }
             "autoupdate" => {
                 if let Some(b) = parse_bool(value) {
                     cfg.autoupdate = Some(b);
+                } else {
+                    reject(
+                        n + 1,
+                        format!("autoupdate needs true or false, got {value:?}"),
+                    );
                 }
             }
             "key_notation" => match value {
                 "nano" => cfg.notation = crate::keymap::Notation::Nano,
                 "emacs" => cfg.notation = crate::keymap::Notation::Emacs,
                 "words" => cfg.notation = crate::keymap::Notation::Words,
-                _ => {}
+                other => reject(
+                    n + 1,
+                    format!("key_notation needs nano, emacs or words, got {other:?}"),
+                ),
             },
             "send_command" => {
                 cfg.send_command = (!value.is_empty()).then(|| value.to_string());
@@ -316,6 +379,7 @@ pub(crate) fn parse_config(text: &str) -> Config {
             }
             _ if key.starts_with("ask.") => {
                 let Some((id, field)) = key["ask.".len()..].rsplit_once('.') else {
+                    reject(n + 1, format!("{key} names no preset field"));
                     continue;
                 };
                 if !ask.iter().any(|(i, _)| i == id) {
@@ -329,13 +393,17 @@ pub(crate) fn parse_config(text: &str) -> Config {
                     "label" => d.label = (!value.is_empty()).then(|| value.to_string()),
                     "answer" => d.answer = crate::ask::Answer::parse(value),
                     "prompt" => d.prompt = (!value.is_empty()).then(|| value.to_string()),
-                    _ => {}
+                    other => reject(
+                        n + 1,
+                        format!("ask.{id} has no field {other:?} (key, label, answer, prompt)"),
+                    ),
                 }
             }
-            _ => {}
+            other => reject(n + 1, format!("unknown setting {other:?}")),
         }
     }
     cfg.ask = asked(ask);
+    cfg.problems = problems;
     cfg
 }
 
@@ -407,6 +475,70 @@ mod tests {
                 ("heading".to_string(), "fg:4 bold".to_string())
             ]
         );
+    }
+
+    /// A line that cannot be used names itself instead of vanishing: the key, what it wanted, what
+    /// it got, and the line it is on. The settings that did parse are untouched.
+    #[test]
+    fn an_unusable_line_names_itself_rather_than_vanishing() {
+        let c = parse_config(
+            "tab_width = wide\nwrap = maybe\nthis is not a setting\nkey_notation = vi\n\t\n# ok\ntab_width = 3\n",
+        );
+        assert_eq!(c.tab_width, 3, "a bad line does not cost the good one");
+        let said = c.problems.join("\n");
+        for want in [
+            "config.toml:1: tab_width needs a number, got \"wide\"",
+            "config.toml:2: wrap needs true or false, got \"maybe\"",
+            "config.toml:3: not a setting",
+            "config.toml:4: key_notation needs nano, emacs or words, got \"vi\"",
+        ] {
+            assert!(said.contains(want), "{want:?} is missing from:\n{said}");
+        }
+        // A blank line and a comment are not a line the reader meant as a setting.
+        assert_eq!(c.problems.len(), 4, "{:?}", c.problems);
+    }
+
+    /// An unknown key is the commonest bad line and the one most worth saying: a setting that does
+    /// nothing looks exactly like a setting that was obeyed.
+    #[test]
+    fn an_unknown_setting_is_said() {
+        let c = parse_config("tabwidth = 3\n");
+        assert_eq!(
+            c.problems,
+            vec!["config.toml:1: unknown setting \"tabwidth\""]
+        );
+        // A preset field there is no such field of, and a preset line naming no field at all.
+        let c = parse_config("ask.fact-check.colour = \"red\"\n");
+        assert!(
+            c.problems[0].contains("ask.fact-check has no field \"colour\""),
+            "{:?}",
+            c.problems
+        );
+        let c = parse_config("ask.fact-check = \"red\"\n");
+        assert!(
+            c.problems[0].contains("names no preset field"),
+            "{:?}",
+            c.problems
+        );
+    }
+
+    /// A file broken from its first line to its last is usually one bad edit repeated, so the
+    /// rejects are capped: enough to say what is wrong, never enough to be the only thing the
+    /// flash has. A file with nothing wrong to say says nothing.
+    #[test]
+    fn the_rejects_are_capped_and_a_good_file_is_silent() {
+        let c = parse_config(&"nope = 1\n".repeat(40));
+        assert_eq!(c.problems.len(), PROBLEM_CAP, "{:?}", c.problems);
+        assert!(c.problems[0].contains("config.toml:1"));
+        assert!(c.problems[PROBLEM_CAP - 1].contains("config.toml:5"));
+        let c = parse_config(
+            "tab_width = 3\nwrap = true\ntheme = gray\n# a comment\n\n[ask]\n[not-a-section]\nwhatever = 1\n",
+        );
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        assert_eq!(c.theme.as_deref(), Some("gray"));
+        // A line inside a section this build does not know is not a setting, so it is not a bad
+        // one either: a newer file still opens, saying nothing.
+        assert_eq!(c.tab_width, 3);
     }
 
     use super::*;
@@ -556,7 +688,18 @@ mod tests {
     #[test]
     fn invalid_values_keep_defaults() {
         let cfg = parse_config("tab_width = abc\nauto_indent = yes\nline_numbers = 1");
-        assert_eq!(cfg, Config::default());
+        // The defaults stand, and each of the three says so with its line.
+        assert_eq!(
+            cfg,
+            Config {
+                problems: vec![
+                    "config.toml:1: tab_width needs a number, got \"abc\"".to_string(),
+                    "config.toml:2: auto_indent needs true or false, got \"yes\"".to_string(),
+                    "config.toml:3: line_numbers needs true or false, got \"1\"".to_string(),
+                ],
+                ..Config::default()
+            }
+        );
     }
 
     #[test]
@@ -570,13 +713,16 @@ mod tests {
         );
     }
 
+    /// An unknown key sets nothing, and is said: a setting that does nothing looks exactly like
+    /// one that was obeyed. A comment, and a value ending at an inline `#`, are not bad lines.
     #[test]
-    fn unknown_keys_and_comments_ignored() {
+    fn unknown_keys_are_ignored_and_said() {
         let cfg = parse_config("# hi\ncolour_scheme = dark\ntab_width = 2 # inline");
         assert_eq!(
             cfg,
             Config {
                 tab_width: 2,
+                problems: vec!["config.toml:2: unknown setting \"colour_scheme\"".to_string()],
                 ..Config::default()
             }
         );

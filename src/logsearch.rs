@@ -8,6 +8,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::logtail::LogTail;
+
 /// Direction of a scan. `Backward` reports nearest `from` first, i.e.
 /// descending offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,9 @@ pub struct Outcome {
 /// Search `path`'s bytes in `block`-sized windows from `from` (clamped to the end), forward
 /// over `[from, size)` or backward over `[0, from)` — the two partition the file, so a hit
 /// is never repeated. `max_hits` caps the scan, `cancel` is checked between blocks.
+///
+/// The row of a hit costs a pass over `[0, from)`. [`scan_indexed`] answers the same question
+/// from a [`LogTail`]'s sparse index when the caller has one.
 pub fn scan(
     path: &Path,
     pattern: &Pattern,
@@ -69,6 +74,28 @@ pub fn scan(
     max_hits: usize,
     cancel: &AtomicBool,
 ) -> io::Result<Outcome> {
+    scan_indexed(path, pattern, dir, from, block, max_hits, cancel, None)
+}
+
+/// [`scan`], with `index` — a [`LogTail`] over the file being searched — to start the row count
+/// from instead of byte zero. The hits are identical either way: an index entry plus the newlines
+/// between it and `from` are exactly the newlines the pre-pass counted.
+///
+/// The index is trusted for everything below the entry it lands on, so `path` must be the path
+/// `index` was opened with, and the file append-only. A tail of another file is ignored rather
+/// than trusted: the scan falls back to the pre-pass.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_indexed(
+    path: &Path,
+    pattern: &Pattern,
+    dir: Dir,
+    from: u64,
+    block: usize,
+    max_hits: usize,
+    cancel: &AtomicBool,
+    index: Option<&LogTail>,
+) -> io::Result<Outcome> {
+    let index = index.filter(|tail| tail.path() == path);
     let file = File::open(path)?;
     let size = file.metadata()?.len();
     let block = block.max(1);
@@ -87,8 +114,12 @@ pub fn scan(
     }
     let from = from.min(size);
     match dir {
-        Dir::Forward => scan_forward(file, size, pattern, from, block, overlap, max_hits, cancel),
-        Dir::Backward => scan_backward(file, size, pattern, from, block, overlap, max_hits, cancel),
+        Dir::Forward => scan_forward(
+            file, size, pattern, from, block, overlap, max_hits, cancel, index,
+        ),
+        Dir::Backward => scan_backward(
+            file, size, pattern, from, block, overlap, max_hits, cancel, index,
+        ),
     }
 }
 
@@ -105,13 +136,14 @@ fn scan_forward(
     overlap: usize,
     max_hits: usize,
     cancel: &AtomicBool,
+    index: Option<&LogTail>,
 ) -> io::Result<Outcome> {
     let mut hits = Vec::new();
     let mut buf = vec![0u8; overlap + block];
-    // Rows before `from`: free when scanning from the top; otherwise one
-    // counting pass over [0, from).
+    // Rows before `from`: free when scanning from the top; otherwise the sparse index plus
+    // whatever the index has not reached.
     let (mut nl, mut interrupted) = if from > 0 {
-        count_newlines(&file, &mut buf[..block], from, cancel)?
+        rows_before(&file, &mut buf[..block], from, cancel, index)?
     } else {
         (0, false)
     };
@@ -193,12 +225,13 @@ fn scan_backward(
     overlap: usize,
     max_hits: usize,
     cancel: &AtomicBool,
+    index: Option<&LogTail>,
 ) -> io::Result<Outcome> {
     let mut hits = Vec::new();
     let mut buf = vec![0u8; block + overlap];
-    // Every backward hit is below `from`, so every row needs the newline
-    // count of [0, from) — one forward counting pass.
-    let (nl_from, mut interrupted) = count_newlines(&file, &mut buf[..block], from, cancel)?;
+    // Every backward hit is below `from`, so every row needs the newline count of [0, from)
+    // — the sparse index where there is one, and the bytes it has not reached.
+    let (nl_from, mut interrupted) = rows_before(&file, &mut buf[..block], from, cancel, index)?;
     let regex = matches!(pattern, Pattern::Regex(_));
     let mut pending: Vec<(u64, usize)> = Vec::new();
     let mut nl_above = 0usize; // newlines in [top, from)
@@ -269,16 +302,41 @@ fn scan_backward(
     Ok(Outcome { hits, interrupted })
 }
 
-/// Count `\n` in `[0, upto)` in `scratch`-sized positional reads, checking
-/// `cancel` between reads.
-fn count_newlines(
+/// Rows before `from`, the cheap way where there is an index: the nearest indexed row start at or
+/// below `from` and its row count, plus newlines counted only over the bytes between it and
+/// `from` — at most [`crate::logtail::INDEX_EVERY`] rows. With no index this is `[0, from)`, as
+/// it always was, which is what makes the two answers the same answer.
+fn rows_before(
     file: &File,
     scratch: &mut [u8],
+    from: u64,
+    cancel: &AtomicBool,
+    index: Option<&LogTail>,
+) -> io::Result<(usize, bool)> {
+    let (base, start) = match index.and_then(|tail| tail.index_below(from)) {
+        Some((rows, byte)) => (usize::try_from(rows).unwrap_or(usize::MAX), byte),
+        None => (0, 0),
+    };
+    count_newlines_from(file, scratch, start, from, base, cancel)
+}
+
+/// Count `\n` in `[start, upto)` on top of `base`, in `scratch`-sized positional reads, checking
+/// `cancel` between reads.
+fn count_newlines_from(
+    file: &File,
+    scratch: &mut [u8],
+    start: u64,
     upto: u64,
+    base: usize,
     cancel: &AtomicBool,
 ) -> io::Result<(usize, bool)> {
-    let mut total = 0usize;
-    let mut pos = 0u64;
+    let mut total = base;
+    let mut pos = start;
+    // The check the index can skip by leaving nothing to read: a scan cancelled with a prefix to
+    // count is interrupted whether or not the pre-pass has any bytes left of its own.
+    if upto > 0 && cancel.load(Ordering::Relaxed) {
+        return Ok((total, true));
+    }
     while pos < upto {
         if cancel.load(Ordering::Relaxed) {
             return Ok((total, true));
@@ -1073,5 +1131,268 @@ mod tests {
             }
         }
         assert_eq!(checked, blocks.len() * needles.len() * froms.len() * 2);
+    }
+
+    /// A log big enough for the sparse index to hold several entries, carrying every shape a row
+    /// count has to get right: blank rows, CRLF rows, multibyte, a row with no newline of its
+    /// own, and whatever `trailing` leaves at the very end.
+    fn indexed_log(tag: &str, trailing: &[u8]) -> (Temp, Vec<u8>) {
+        let mut body: Vec<u8> = Vec::new();
+        for i in 0..(3 * crate::logtail::INDEX_EVERY as usize + 7) {
+            match i % 9 {
+                0 => {
+                    body.extend_from_slice(format!("2026-10-09T12:00:00 INFO row {i}\n").as_bytes())
+                }
+                1 => body.extend_from_slice(format!("ERROR row {i} went wrong\n").as_bytes()),
+                2 => body.extend_from_slice(b"\n"),
+                3 => body.extend_from_slice(format!("  at frame::{i} (log.rs:1)\r\n").as_bytes()),
+                4 => body.extend_from_slice(format!("weird \u{e9} multibyte {i}\r\n").as_bytes()),
+                5 => body.extend_from_slice(b"no newline in the middle of this one"),
+                _ => body.extend_from_slice(format!("error ERROR Error {i}\n").as_bytes()),
+            }
+        }
+        body.extend_from_slice(trailing);
+        (tmp(tag, &body), body)
+    }
+
+    /// The same scan twice — the pre-pass over `[0, from)` and the sparse-index lookup — with the
+    /// hits compared field by field, `row` included, in both directions.
+    fn assert_index_matches_prepass(
+        p: &Temp,
+        tail: &LogTail,
+        needle: &[u8],
+        from: u64,
+        block: usize,
+    ) {
+        for dir in [Dir::Forward, Dir::Backward] {
+            let plain = scan(p, &lit(needle), dir, from, block, usize::MAX, &go()).expect("scan");
+            let indexed = scan_indexed(
+                p,
+                &lit(needle),
+                dir,
+                from,
+                block,
+                usize::MAX,
+                &go(),
+                Some(tail),
+            )
+            .expect("indexed scan");
+            assert_eq!(
+                indexed.hits, plain.hits,
+                "from={from} block={block} dir={dir:?}"
+            );
+            assert_eq!(
+                indexed.interrupted, plain.interrupted,
+                "from={from} block={block} dir={dir:?}"
+            );
+        }
+    }
+
+    /// The offsets where a row count built from an index entry could go wrong: the entry itself,
+    /// the bytes either side of it, the middle of the span it and the next entry cover, and the
+    /// file's own edges.
+    #[test]
+    fn the_sparse_index_answers_what_the_pre_pass_counts() {
+        for trailing in [&b""[..], &b"half a row with ERROR"[..]] {
+            let (p, body) = indexed_log(&format!("idx{}", trailing.len()), trailing);
+            let tail = LogTail::open(&p).expect("open tail");
+            let entries: Vec<u64> = (0..tail.index_len() as u64)
+                .filter_map(|k| {
+                    tail.nearest_index(k * crate::logtail::INDEX_EVERY)
+                        .map(|(_, byte)| byte)
+                })
+                .collect();
+            assert!(
+                entries.len() >= 3,
+                "the fixture must reach the index: {} entries",
+                entries.len()
+            );
+            let size = body.len() as u64;
+            let mut froms: Vec<u64> = vec![0, 1, 2, size - 1, size, size + 999];
+            for (k, &entry) in entries.iter().enumerate() {
+                let next = entries.get(k + 1).copied().unwrap_or(size);
+                froms.extend([
+                    entry,
+                    entry + 1,
+                    entry + 2,
+                    entry.saturating_sub(1),
+                    entry + (next - entry) / 2,
+                    next.saturating_sub(1),
+                ]);
+            }
+            for from in &froms {
+                for block in [1000, 64 * 1024] {
+                    for needle in [b"ERROR".as_slice(), b"\n", b"row"] {
+                        assert_index_matches_prepass(&p, &tail, needle, *from, block);
+                    }
+                }
+            }
+            // And the index of a DIFFERENT file is not trusted. The other file is many short
+            // rows, so its entries point somewhere else and carry a different row count: were
+            // the tail trusted, every row below its last entry would come back wrong.
+            let other = tmp(
+                "idx-other",
+                &vec![b'x'; 2 * (3 * crate::logtail::INDEX_EVERY as usize)],
+            );
+            let other_tail = LogTail::open(&other).expect("open other");
+            let plain = scan(
+                &p,
+                &lit(b"ERROR"),
+                Dir::Backward,
+                size,
+                64 * 1024,
+                usize::MAX,
+                &go(),
+            )
+            .expect("scan");
+            let mismatched = scan_indexed(
+                &p,
+                &lit(b"ERROR"),
+                Dir::Backward,
+                size,
+                64 * 1024,
+                usize::MAX,
+                &go(),
+                Some(&other_tail),
+            )
+            .expect("mismatched scan");
+            assert_eq!(mismatched.hits, plain.hits, "a foreign index was trusted");
+        }
+    }
+
+    /// The same agreement over offsets nobody chose: the file's byte range, four block sizes and
+    /// four needles — one per row shape in the fixture — drawn per case, with the hits compared
+    /// field by field.
+    #[test]
+    fn the_sparse_index_agrees_at_random_offsets() {
+        let (p, body) = indexed_log("idx-random", b"half a row with ERROR");
+        let tail = LogTail::open(&p).expect("open tail");
+        let size = body.len() as u64;
+        let strategy = (
+            0u64..=size + 999,
+            proptest::sample::select(vec![64usize, 1000, 8 * 1024, 64 * 1024]),
+            proptest::sample::select(vec![
+                b"ERROR".to_vec(),
+                b"\n".to_vec(),
+                b"no newline in the".to_vec(),
+                b"multibyte".to_vec(),
+            ]),
+        );
+        let mut runner = proptest::test_runner::TestRunner::default();
+        let outcome = runner.run(
+            &strategy,
+            |(from, block, needle)| -> Result<(), proptest::test_runner::TestCaseError> {
+                let needle = needle.as_slice();
+                for dir in [Dir::Forward, Dir::Backward] {
+                    let plain =
+                        scan(&p, &lit(needle), dir, from, block, usize::MAX, &go()).expect("scan");
+                    let indexed = scan_indexed(
+                        &p,
+                        &lit(needle),
+                        dir,
+                        from,
+                        block,
+                        usize::MAX,
+                        &go(),
+                        Some(&tail),
+                    )
+                    .expect("indexed scan");
+                    proptest::prop_assert_eq!(
+                        indexed.hits,
+                        plain.hits,
+                        "from={} block={} needle={:?} dir={:?}",
+                        from,
+                        block,
+                        needle,
+                        dir
+                    );
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = outcome {
+            panic!("{e}");
+        }
+    }
+
+    /// `n` log-shaped rows, with `QUIET-END` in the LAST row only: a backward scan from the end
+    /// stops inside its first window, so the rows below it are the only thing that grows with `n`.
+    fn tail_log(n: usize) -> Vec<u8> {
+        let stamp = "2026-10-09T12:00:00 INFO ";
+        let mut body: Vec<u8> = (0..n)
+            .map(|i| format!("{stamp}all quiet on the western front {i}\n"))
+            .collect::<String>()
+            .into_bytes();
+        body.extend_from_slice(format!("{stamp}QUIET-END\n").as_bytes());
+        body
+    }
+
+    /// Searching the end of a big log costs what searching the end of a small one costs. Said as
+    /// a RATIO, because both sides read the same row format and the same single window: a stall
+    /// that stretches both cannot move it, and an absolute bound goes red for the machine.
+    #[test]
+    fn searching_a_tail_costs_the_index_gap_not_the_file() {
+        let big = tail_log(400_000);
+        let small = tail_log(35_000);
+        let t = tmp("cost-big", &big);
+        let s = tmp("cost-small", &small);
+        let (size, small_size) = (big.len() as u64, small.len() as u64);
+        assert!(
+            size > 10 * 1024 * 1024,
+            "the fixture must be big: {size} bytes"
+        );
+        assert!(
+            small_size * 10 < size,
+            "the pair must differ: {small_size} and {size} bytes"
+        );
+        // The index is built once, when the log is opened. It is not what this times.
+        let big_tail = LogTail::open(&t).expect("open big");
+        let small_tail = LogTail::open(&s).expect("open small");
+        let search = |path: &Path, from: u64, rows: u64, index: Option<&LogTail>| {
+            let out = scan_indexed(
+                path,
+                &lit(b"QUIET-END"),
+                Dir::Backward,
+                from,
+                64 * 1024,
+                1,
+                &go(),
+                index,
+            )
+            .expect("scan");
+            assert_eq!(out.hits.len(), 1, "the fixture has one hit");
+            assert_eq!(out.hits[0].row, rows, "the hit is the last row");
+        };
+        // The row a jump lands on, from the index: row 400_000 of the big file.
+        search(&t, size, 400_000, Some(&big_tail));
+        search(&s, small_size, 35_000, Some(&small_tail));
+        let (indexed_big, indexed_small) = crate::timing::best_ratio(5, || {
+            let t0 = Instant::now();
+            search(&t, size, 400_000, Some(&big_tail));
+            let big_ns = t0.elapsed().as_nanos();
+            let t1 = Instant::now();
+            search(&s, small_size, 35_000, Some(&small_tail));
+            (big_ns, t1.elapsed().as_nanos())
+        });
+        // The same search with no index, for the record: this is the cost the lookup replaces.
+        let (prepass_big, prepass_small) = crate::timing::best_ratio(5, || {
+            let t0 = Instant::now();
+            search(&t, size, 400_000, None);
+            let big_ns = t0.elapsed().as_nanos();
+            let t1 = Instant::now();
+            search(&s, small_size, 35_000, None);
+            (big_ns, t1.elapsed().as_nanos())
+        });
+        println!(
+            "log search from the end: indexed {indexed_big} ns of {size} against {indexed_small} ns \
+             of {small_size} (x{:.1}), pre-pass {prepass_big} ns against {prepass_small} ns (x{:.1})",
+            indexed_big as f64 / indexed_small.max(1) as f64,
+            prepass_big as f64 / prepass_small.max(1) as f64,
+        );
+        assert!(
+            indexed_big < indexed_small.max(1) * 3,
+            "the indexed search cost {indexed_big} ns on {size} bytes and {indexed_small} ns on \
+             {small_size} - that is the file, not the index gap"
+        );
     }
 }

@@ -76,8 +76,6 @@ only work around it.
 
 - Log search has no caller in the editor (`src/lib.rs:177`). `logsearch::scan` needs keys (`^W`
   from a tail searches backward) and a jump that decodes only the screenful it lands on.
-- Replace logsearch's row pre-pass over `[0, from)` (`src/logsearch.rs:319`) with a lookup into
-  `LogTail`'s sparse index.
 - `LogTail`/`LogPane` have no caller in rano (`src/lib.rs:182`). The tail pane belongs to the host.
 
 ## Large files

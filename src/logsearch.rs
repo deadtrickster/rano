@@ -304,7 +304,7 @@ fn read_at_most(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
 }
 
 fn count_newlines_in(s: &[u8]) -> usize {
-    s.iter().filter(|&&b| b == b'\n').count()
+    memchr::memchr_iter(b'\n', s).count()
 }
 
 /// Every match in `win`, as (index into `win`, length), ascending. Literal matches
@@ -316,18 +316,26 @@ fn for_each_match(pattern: &Pattern, win: &[u8], mut f: impl FnMut(usize, usize)
             case_sensitive,
         } => {
             let n = needle.len();
-            let mut i = 0;
-            while i + n <= win.len() {
-                let cand = &win[i..i + n];
-                let hit = if *case_sensitive {
-                    cand == *needle
-                } else {
-                    cand.eq_ignore_ascii_case(needle)
-                };
-                if hit {
-                    f(i, n);
+            if *case_sensitive {
+                // `memmem::find` skips the bytes that cannot start a match. The loop then
+                // advances one byte past the hit rather than past its end, because these
+                // matches overlap: `aa` in `aaa` is two hits, and `find_iter` says one.
+                let mut i = 0;
+                while let Some(k) = memchr::memmem::find(&win[i..], needle) {
+                    f(i + k, n);
+                    i += k + 1;
                 }
-                i += 1;
+            } else {
+                // The case-insensitive path compares every position, so there is nothing to
+                // skip: `memmem` has no case-folding finder, and a scan for one of two first
+                // bytes would still compare the rest byte by byte.
+                let mut i = 0;
+                while i + n <= win.len() {
+                    if win[i..i + n].eq_ignore_ascii_case(needle) {
+                        f(i, n);
+                    }
+                    i += 1;
+                }
             }
         }
         Pattern::Regex(re) => {

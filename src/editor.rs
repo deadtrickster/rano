@@ -1137,6 +1137,21 @@ impl Editor {
     // and a run of the same single-row action coalesces into one.
 
     const UNDO_LIMIT: usize = 500;
+    /// The same history capped in bytes. A step holds whole rows, so 500 of them is nothing on a
+    /// small file and gigabytes on a big one: a 20.9 MB single row costs that per step, and the
+    /// step count alone bounds nothing a person would call a limit. The newest step always stays,
+    /// so one large edit is still undoable even when it alone is over budget.
+    pub(crate) const UNDO_BYTES: usize = 64 * 1024 * 1024;
+
+    /// What one step costs to hold: its two row snapshots. A `char` is four bytes and every row
+    /// is its own `Vec`, so the row count is not free either.
+    pub(crate) fn step_bytes(step: &UndoStep) -> usize {
+        step.before
+            .iter()
+            .chain(step.after.iter())
+            .map(|r| r.len() * std::mem::size_of::<char>() + std::mem::size_of::<Vec<char>>())
+            .sum()
+    }
 
     pub(crate) fn sel_span(&self) -> Option<(usize, usize)> {
         let bs = self.bs();
@@ -1152,6 +1167,7 @@ impl Editor {
     ) {
         let bs = self.bs_mut();
         bs.redo.clear();
+        bs.redo_bytes = 0;
         let len = bs.buf.row_count();
         let first = first_row.min(len);
         let last = last_row_exclusive.min(len);
@@ -1181,8 +1197,19 @@ impl Editor {
         let coalesce = self.bs().last_kind == Some(kind) && self.coalesce_kind(&step);
         if coalesce {
             let mut prev = self.bs_mut().undo.pop_back().unwrap();
+            // Coalescing rewrites the previous step's `after`, so what it costs to hold changes
+            // with it: the byte budget is moved by the difference, not left at the old figure.
+            let was = Self::step_bytes(&prev);
             self.apply_coalesce(&mut prev, &step);
-            self.bs_mut().undo.push_back(prev);
+            let now = Self::step_bytes(&prev);
+            {
+                let bs = self.bs_mut();
+                bs.undo_bytes = bs.undo_bytes.saturating_sub(was) + now;
+                bs.undo.push_back(prev);
+            }
+            // A grown step can carry the history over budget on its own.
+            let bs = self.bs_mut();
+            Self::trim_undo_budget(&mut bs.undo, &mut bs.undo_bytes);
         } else {
             step.after = self.current_after(step.after_start, step.before.len(), step.len_at_begin);
             self.push_undo(step);
@@ -1250,20 +1277,40 @@ impl Editor {
         }
     }
 
-    fn push_undo(&mut self, step: UndoStep) {
-        let bs = self.bs_mut();
-        bs.undo.push_back(step);
-        if bs.undo.len() > Self::UNDO_LIMIT {
-            bs.undo.pop_front();
+    /// Drop the oldest steps of one history until it fits the byte budget. The newest always
+    /// stays: a single edit larger than the whole budget must still be undoable.
+    fn trim_undo_budget(history: &mut std::collections::VecDeque<UndoStep>, held: &mut usize) {
+        while *held > Self::UNDO_BYTES && history.len() > 1 {
+            if let Some(old) = history.pop_front() {
+                *held -= Self::step_bytes(&old);
+            }
         }
     }
 
-    fn push_redo(&mut self, step: UndoStep) {
+    fn push_undo(&mut self, step: UndoStep) {
+        let cost = Self::step_bytes(&step);
         let bs = self.bs_mut();
-        bs.redo.push_back(step);
-        if bs.redo.len() > Self::UNDO_LIMIT {
-            bs.redo.pop_front();
+        bs.undo_bytes += cost;
+        bs.undo.push_back(step);
+        if bs.undo.len() > Self::UNDO_LIMIT
+            && let Some(old) = bs.undo.pop_front()
+        {
+            bs.undo_bytes -= Self::step_bytes(&old);
         }
+        Self::trim_undo_budget(&mut bs.undo, &mut bs.undo_bytes);
+    }
+
+    fn push_redo(&mut self, step: UndoStep) {
+        let cost = Self::step_bytes(&step);
+        let bs = self.bs_mut();
+        bs.redo_bytes += cost;
+        bs.redo.push_back(step);
+        if bs.redo.len() > Self::UNDO_LIMIT
+            && let Some(old) = bs.redo.pop_front()
+        {
+            bs.redo_bytes -= Self::step_bytes(&old);
+        }
+        Self::trim_undo_budget(&mut bs.redo, &mut bs.redo_bytes);
     }
 
     /// Make this document a view: read, navigate, search, but do not edit or
@@ -1288,6 +1335,9 @@ impl Editor {
             return;
         }
         if let Some(step) = self.bs_mut().undo.pop_back() {
+            // The step leaves this stack, and its cost with it: `push_redo` charges the other.
+            let cost = Self::step_bytes(&step);
+            self.bs_mut().undo_bytes -= cost;
             let bs = self.bs_mut();
             let start = step.after_start.min(bs.buf.row_count());
             let end = (step.after_start + step.after.len())
@@ -1308,6 +1358,9 @@ impl Editor {
             return;
         }
         if let Some(step) = self.bs_mut().redo.pop_back() {
+            // The mirror image: the step goes back onto `undo`, which `push_undo` charges.
+            let cost = Self::step_bytes(&step);
+            self.bs_mut().redo_bytes -= cost;
             let bs = self.bs_mut();
             let start = step.start.min(bs.buf.row_count());
             let end = (step.start + step.before.len())

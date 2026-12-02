@@ -5906,6 +5906,15 @@ fn the_wrap_table_answers_what_a_full_rebuild_answers() {
         }
         let want = ed.wrap_prefix_reference();
         assert_eq!(ed.bs().wrap_prefix.snapshot(), want, "{case}: entries");
+        // The reference is built by the same measuring as the table, so on its own it cannot see a
+        // wrong "this row needs no measuring" - which is what the table's arithmetic rests on.
+        // Ask the cluster walk about every row instead. No row here holds a control character,
+        // which the affine path has always counted as one column.
+        for r in 0..ed.bs().buf.row_count() {
+            let row = ed.bs().buf.row(r);
+            let walked = crate::width::segments(row, ed.tab_width, ed.view_w()).len();
+            assert_eq!(ed.seg_count(r), walked, "{case}: row {r} segments");
+        }
         assert_eq!(ed.bs().wrap_prefix.len(), want.len(), "{case}: length");
         let total = want[want.len() - 1];
         assert_eq!(ed.bs().wrap_prefix.total(), total, "{case}: total");
@@ -5967,6 +5976,37 @@ fn the_wrap_table_answers_what_a_full_rebuild_answers() {
             Ok(())
         })
         .expect("the table must answer what a full rebuild answers");
+}
+
+/// A row of one-column characters stores no geometry: its segment count is `len().div_ceil(vw)`.
+/// That arithmetic is only true while every character is one column and its own cluster, so a
+/// wide glyph, a tab or a combining mark has to keep the measured segments. Both the table and
+/// the renderer read char index as display column on the strength of it.
+#[test]
+fn a_narrow_row_needs_no_segments_and_a_wide_one_keeps_them() {
+    // Nine "e" with a combining acute: 18 characters, 9 columns - the affine answer is 3 visual
+    // rows where the walk gives 2.
+    let marks = "e\u{301}".repeat(9);
+    let text = format!("ascii row\ncafé row\n日本語日本語\nеда row\n{marks}\ntab\there\n");
+    let mut ed = test_ed(&text);
+    ed.show_line_numbers = false;
+    ed.text_w = 8;
+    ed.ensure_wrap_prefix();
+    let simple = (0..ed.bs().buf.row_count())
+        .map(|r| ed.row_is_simple(r).expect("a measured row"))
+        .collect::<Vec<bool>>();
+    assert_eq!(
+        simple,
+        [true, true, false, true, false, false],
+        "only a row every character of which is one column may skip measuring"
+    );
+    // And the table is what the cluster walk says, row by row: a wrong `true` above would take the
+    // arithmetic answer - one visual row for 日本語日本語, where the walk needs two.
+    for r in 0..ed.bs().buf.row_count() {
+        let row = ed.bs().buf.row(r);
+        let walked = crate::width::segments(row, ed.tab_width, ed.view_w()).len();
+        assert_eq!(ed.seg_count(r), walked, "row {r} segments");
+    }
 }
 
 /// A row's geometry is stored per row, so an edit that only moves rows must not measure them

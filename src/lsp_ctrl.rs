@@ -164,6 +164,13 @@ impl Editor {
                     self.flash(&text);
                     dirty = true;
                 }
+                // The server stopped. Nothing will answer now, and its last words are the
+                // only thing that says why; a lookup in flight can never be answered.
+                lsp::LspEvent::ServerGone(text) => {
+                    self.bs_mut().def_ask = None;
+                    self.flash(&text);
+                    dirty = true;
+                }
                 // Server requests are answered inside client.poll().
                 lsp::LspEvent::ServerRequest { .. } => {}
             }

@@ -3914,7 +3914,8 @@ type LspFixture = (
 /// bytes it was asked for land in the second value, and the third is how the test hands
 /// back an answer at the moment it chooses rather than on a clock.
 fn lsp_ed(text: &str, path: &str) -> LspFixture {
-    let (client, asked, answers) = lsp::test_client(&lsp::path_to_uri(std::path::Path::new(path)));
+    let (client, asked, answers, _said) =
+        lsp::test_client(&lsp::path_to_uri(std::path::Path::new(path)));
     let mut ed = named_ed(text, path);
     ed.bs_mut().lsp = Some(client);
     (ed, asked, answers)
@@ -4071,8 +4072,10 @@ fn a_second_m_dot_replaces_the_one_in_flight() {
 fn a_definition_answer_lands_in_the_buffer_that_asked() {
     let a = "/tmp/rano_goto_a.rs";
     let b = "/tmp/rano_goto_b.rs";
-    let (ca, _sa, answers_a) = lsp::test_client(&lsp::path_to_uri(std::path::Path::new(a)));
-    let (cb, _sb, answers_b) = lsp::test_client(&lsp::path_to_uri(std::path::Path::new(b)));
+    let (ca, _sa, answers_a, _said_a) =
+        lsp::test_client(&lsp::path_to_uri(std::path::Path::new(a)));
+    let (cb, _sb, answers_b, _said_b) =
+        lsp::test_client(&lsp::path_to_uri(std::path::Path::new(b)));
     let mut ed = named_buffers(&[a, b]);
     ed.buffers[0].lsp = Some(ca);
     ed.buffers[1].lsp = Some(cb);
@@ -4126,6 +4129,58 @@ fn an_unanswered_definition_still_says_the_servers_last_word() {
         "the server's last line is in it: {st}"
     );
     assert!(ed.bs().def_ask.is_none(), "and nothing is left in flight");
+}
+
+/// The server stopped: its own last words are flashed, and a lookup it can never answer is
+/// dropped with it rather than left to the deadline that would blame it for being slow.
+#[test]
+fn a_death_notice_is_flashed_and_the_lookup_with_it() {
+    let p = "/tmp/rano_goto_gone.rs";
+    let (client, _asked, _answers, said) =
+        lsp::test_client(&lsp::path_to_uri(std::path::Path::new(p)));
+    let mut ed = named_ed("fn a() {}\n", p);
+    ed.bs_mut().lsp = Some(client);
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    assert!(ed.bs().def_ask.is_some(), "a lookup in flight");
+    let death = "LSP: rust-analyzer stopped (last stderr: panic: no memory)";
+    said.send(lsp::LspEvent::ServerGone(death.to_string()))
+        .unwrap();
+    assert!(ed.tick(Instant::now()), "the notice is a change on screen");
+    assert_eq!(
+        ed.status_text().as_deref(),
+        Some(death),
+        "the operator is told what stopped and what it said"
+    );
+    assert!(
+        ed.bs().def_ask.is_none(),
+        "and the lookup goes with the server that owed it"
+    );
+}
+
+/// `M-.` and completion on a dead server: neither panics, neither waits, and neither asks.
+#[test]
+fn a_dead_server_is_not_asked_again() {
+    let p = "/tmp/rano_goto_gone2.rs";
+    let (mut ed, asked_for, _answers) = lsp_ed("fn a() {}\n", p);
+    let death = "LSP: rust-analyzer stopped with nothing on stderr";
+    ed.bs().lsp.as_ref().expect("a client").died_for_test(death);
+    press(&mut ed, KeyCode::Char('.'), Mods::ALT);
+    assert_eq!(
+        ed.status_text().as_deref(),
+        Some(death),
+        "the death is the answer, not 'No definition found'"
+    );
+    assert!(ed.bs().def_ask.is_none(), "no lookup is left in flight");
+    assert!(
+        asked_for.lock().unwrap().is_empty(),
+        "and nothing was written to a server that is gone"
+    );
+    // Completion: no request, and no popup no server can ever fill.
+    ed.bs_mut().cursor = Pos { row: 0, col: 3 };
+    press(&mut ed, KeyCode::Char('.'), Mods::NONE);
+    assert!(ed.completion.is_none(), "no empty popup is opened");
+    assert!(ed.completion_q.is_empty(), "and no request is pending");
+    assert!(asked_for.lock().unwrap().is_empty(), "still nothing sent");
 }
 
 /// Esc takes the lookup back, and the answer that arrives after it is thrown away: the

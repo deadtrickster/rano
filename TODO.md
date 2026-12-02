@@ -17,7 +17,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   success; replace `quit_after_save`/`close_after_save` with one enum.
 - A wrap table updated per row: `newline` and other unnamed edits rebuild every row.
 - Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:310`).
-- Notice a dead LSP server.
 - Run `cargo test` in the release job, and the ignored `tests/stale_range_sweep.rs` in CI.
 
 ## Editing correctness

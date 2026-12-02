@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -73,6 +74,9 @@ pub enum LspEvent {
         method: String,
         params: Value,
     },
+    /// The reader's stream ended: the server stopped. Sent once, and never for a server
+    /// this client is itself taking down. The text is the message for the operator.
+    ServerGone(String),
 }
 
 pub struct LspClient {
@@ -92,9 +96,8 @@ pub struct LspClient {
     /// buffer's diagnostics and completion answers with it.
     def_rx: mpsc::Receiver<(u64, Option<DefLocation>)>,
     rx: mpsc::Receiver<LspEvent>,
-    /// The server's own words: its stderr and its `window/logMessage`, bounded in memory
-    /// and mirrored to `RANO_LSP_LOG`. The last line is what a dead server's message says.
-    log: Arc<Mutex<ServerLog>>,
+    /// The server's own words and whether it is still there, shared with the reader.
+    state: Arc<ServerState>,
     root_uri: String,
     pub doc_uri: Option<String>,
     pub doc_path: Option<PathBuf>,
@@ -377,7 +380,7 @@ impl ServerLog {
 /// Pump the server's stderr into the log. It has to be read whatever becomes of it: a
 /// server that fills a pipe nobody drains blocks on its next write, which is a worse
 /// silence than the one this replaces.
-fn spawn_stderr(stderr: ChildStderr, log: Arc<Mutex<ServerLog>>) {
+fn spawn_stderr(stderr: ChildStderr, state: Arc<ServerState>) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
@@ -387,11 +390,75 @@ fn spawn_stderr(stderr: ChildStderr, log: Arc<Mutex<ServerLog>>) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if let Ok(mut l) = log.lock() {
+            if let Ok(mut l) = state.log.lock() {
                 l.record(line.trim_end());
             }
         }
+        // The reader waits on this before describing a death: the pipe closes with the
+        // same process, and the message is for the last line, not the one before it.
+        state.stderr_done.store(true, Ordering::Release);
     });
+}
+
+/// What the client and its reader thread share about the server's condition: its own words
+/// and what to call it, whether it is gone, and whether we are the ones taking it down.
+struct ServerState {
+    log: Arc<Mutex<ServerLog>>,
+    /// What to call the server in a message about it: the binary's own name.
+    name: String,
+    /// The message for a server that stopped, recorded once by the reader. Read before a
+    /// request, so one to a dead server fails at once instead of spending the deadline.
+    dead: Mutex<Option<String>>,
+    /// Set before the process is taken down: the EOF the reader then sees is our doing,
+    /// and reporting it as a crash would blame the server for the operator's own quit.
+    closing: AtomicBool,
+    /// The stderr pump is over, so the last line the server said has been recorded.
+    stderr_done: AtomicBool,
+}
+
+impl ServerState {
+    fn new(name: String) -> Self {
+        ServerState {
+            log: Arc::new(Mutex::new(ServerLog::new())),
+            name,
+            dead: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            stderr_done: AtomicBool::new(false),
+        }
+    }
+
+    /// The recorded death message, if the server is known to have stopped.
+    fn gone(&self) -> Option<String> {
+        self.dead.lock().ok().and_then(|d| d.clone())
+    }
+
+    /// The last line the server said, trimmed: its stderr or its own log message.
+    fn last_word(&self) -> Option<String> {
+        self.log
+            .lock()
+            .ok()
+            .and_then(|l| l.tail.last().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// What to call a server in a message about it: the binary's own name, not the path it was
+/// found at.
+fn server_name(bin: &str) -> String {
+    Path::new(bin)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| bin.to_string())
+}
+
+/// What the operator is told when the server stops: what it was, and the last thing it
+/// said. "Stopped" rather than "exited" because the reader cannot tell an exit from a
+/// stream it gave up on, and both leave every request unanswerable.
+fn death_message(state: &ServerState) -> String {
+    match state.last_word() {
+        Some(line) => format!("LSP: {} stopped (last stderr: {line})", state.name),
+        None => format!("LSP: {} stopped with nothing on stderr", state.name),
+    }
 }
 
 fn write_message(w: &mut dyn Write, value: &Value) -> std::io::Result<()> {
@@ -664,17 +731,22 @@ fn server_notification(method: &str, params: &Value) -> Option<ServerNote> {
     }
 }
 
+/// How long the reader gives the stderr pump to see the EOF it just saw: the two pipes
+/// close with the same process, and a message that misses the last line misses the why.
+const STDERR_GRACE: Duration = Duration::from_millis(250);
+const STDERR_GRACE_STEP: Duration = Duration::from_millis(5);
+
 fn spawn_reader(
     stdout: ChildStdout,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     async_ids: Arc<Mutex<HashMap<u64, AsyncReply>>>,
-    log: Arc<Mutex<ServerLog>>,
+    state: Arc<ServerState>,
     tx: mpsc::Sender<LspEvent>,
     def_tx: mpsc::Sender<(u64, Option<DefLocation>)>,
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        while let Some(v) = read_message(&mut reader, &log) {
+        while let Some(v) = read_message(&mut reader, &state.log) {
             let method = v.get("method").and_then(|m| m.as_str());
             let id = v.get("id").and_then(|i| i.as_u64());
             match (method, id) {
@@ -696,7 +768,7 @@ fn spawn_reader(
                     }
                     // The server's own words, in the same place as its stderr.
                     Some(ServerNote::Log(text)) => {
-                        if let Ok(mut l) = log.lock() {
+                        if let Ok(mut l) = state.log.lock() {
                             l.record(&text);
                         }
                     }
@@ -734,6 +806,21 @@ fn spawn_reader(
                 (None, None) => {}
             }
         }
+        // The stream is over: the server stopped, and nothing will answer now. Said once,
+        // and not at all when the shutdown path is what closed the pipe - a user who quit
+        // did not lose a server.
+        if state.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + STDERR_GRACE;
+        while !state.stderr_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(STDERR_GRACE_STEP);
+        }
+        let msg = death_message(&state);
+        if let Ok(mut d) = state.dead.lock() {
+            d.get_or_insert_with(|| msg.clone());
+        }
+        let _ = tx.send(LspEvent::ServerGone(msg));
     });
 }
 
@@ -823,9 +910,9 @@ impl LspClient {
 
         let stdin: ChildStdin = child.stdin.take().unwrap();
         let stdout: ChildStdout = child.stdout.take().unwrap();
-        let log = Arc::new(Mutex::new(ServerLog::new()));
+        let state = Arc::new(ServerState::new(server_name(&bin)));
         if let Some(stderr) = child.stderr.take() {
-            spawn_stderr(stderr, log.clone());
+            spawn_stderr(stderr, state.clone());
         }
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -836,7 +923,7 @@ impl LspClient {
             stdout,
             pending.clone(),
             async_ids.clone(),
-            log.clone(),
+            state.clone(),
             tx,
             def_tx,
         );
@@ -849,7 +936,7 @@ impl LspClient {
             async_ids,
             def_rx,
             rx,
-            log,
+            state,
             root_uri: path_to_uri(root),
             doc_uri: Some(path_to_uri(doc)),
             doc_path: Some(doc.to_path_buf()),
@@ -902,9 +989,14 @@ impl LspClient {
         rx: mpsc::Receiver<Value>,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let r = match rx.recv_timeout(timeout) {
-            Ok(v) => Ok(v),
-            Err(_) => Err(self.no_answer()),
+        // A server already known to be gone answers nothing, so waiting out the deadline
+        // for it is a wait for a silence that is already explained.
+        let r = match self.server_gone() {
+            Some(why) => Err(why),
+            None => match rx.recv_timeout(timeout) {
+                Ok(v) => Ok(v),
+                Err(_) => Err(self.no_answer()),
+            },
         };
         if let Ok(mut m) = self.pending.lock() {
             m.remove(&id);
@@ -916,16 +1008,21 @@ impl LspClient {
     /// that died answers nothing, and its stderr is the only thing that says why: without
     /// it every crash reads as a slow server.
     pub(crate) fn no_answer(&self) -> String {
-        let last = self
-            .log
-            .lock()
-            .ok()
-            .and_then(|l| l.tail.last().map(|s| s.trim().to_string()))
-            .filter(|s| !s.is_empty());
-        match last {
+        // A server known to be gone has stopped rather than fallen silent, and which of
+        // the two it is is the difference between a crash and a wait.
+        if let Some(why) = self.server_gone() {
+            return why;
+        }
+        match self.state.last_word() {
             Some(line) => format!("LSP: server did not respond in time (last stderr: {line})"),
             None => "LSP: server did not respond in time".into(),
         }
+    }
+
+    /// The message for a server that stopped, once the reader has recorded one: what makes
+    /// a request fail at once instead of spending its deadline.
+    pub(crate) fn server_gone(&self) -> Option<String> {
+        self.state.gone()
     }
 
     fn handshake(&mut self, text: &str) -> Result<(), String> {
@@ -958,7 +1055,7 @@ impl LspClient {
     /// Send a change. Servers may ask for full or incremental sync, and one range edit
     /// replacing the whole document is valid for both (offsets are UTF-16 code units).
     pub fn change(&mut self, text: &str) {
-        if !self.initialized {
+        if !self.can_send() {
             return;
         }
         let Some(uri) = self.doc_uri.clone() else {
@@ -973,7 +1070,7 @@ impl LspClient {
     /// Tell the server the document is gone. A shutdown alone leaves it holding a document
     /// no editor has, and a reopened file arrives as a second one with the same URI.
     pub fn did_close(&mut self) {
-        if !self.initialized {
+        if !self.can_send() {
             return;
         }
         let Some(uri) = self.doc_uri.clone() else {
@@ -988,6 +1085,7 @@ impl LspClient {
     /// Drain the notifications the reader thread delivered, and answer any request the
     /// server sent so it is never left waiting on us. See [`server_response`].
     pub fn poll(&mut self) -> Vec<LspEvent> {
+        self.reap_if_gone();
         let mut out = Vec::new();
         while let Ok(e) = self.rx.try_recv() {
             match e {
@@ -999,6 +1097,18 @@ impl LspClient {
             }
         }
         out
+    }
+
+    /// A server that stopped is a process to collect, not one to keep: without this it
+    /// stays a zombie until the buffer is closed. Non-blocking, because `wait` on a live
+    /// one would hold the screen.
+    fn reap_if_gone(&mut self) {
+        if self.server_gone().is_none() {
+            return;
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.try_wait();
+        }
     }
 
     /// The workspace folders as we declared them at initialize, restated for a
@@ -1015,7 +1125,9 @@ impl LspClient {
     /// `LspEvent::Completion` carrying this id. `None` when nothing was sent, so the
     /// caller keeps no pending entry for a request the server never got.
     pub fn request_completion(&mut self, uri: &str, line: u64, character: u64) -> Option<u64> {
-        if !self.initialized {
+        // Nothing is sent to a server that is gone: the id would be one no answer can
+        // ever carry, and the popup it keeps open is a promise nobody will keep.
+        if !self.can_send() {
             return None;
         }
         let id = self.next_id;
@@ -1032,6 +1144,12 @@ impl LspClient {
         });
         let _ = write_message(self.stdin.as_mut(), &msg);
         Some(id)
+    }
+
+    /// Whether a message to this server is worth writing: not before the handshake, and
+    /// not after the reader has seen the process stop.
+    fn can_send(&self) -> bool {
+        self.initialized && self.server_gone().is_none()
     }
 
     /// Remember an id the client will not wait for, so its answer comes back as the right
@@ -1059,7 +1177,7 @@ impl LspClient {
     /// `LspEvent::Definition` carrying this id. `None` when nothing was sent, so the
     /// caller keeps no pending entry for a request the server never got.
     pub fn request_definition(&mut self, uri: &str, line: u64, character: u64) -> Option<u64> {
-        if !self.initialized {
+        if !self.can_send() {
             return None;
         }
         let id = self.next_id;
@@ -1120,6 +1238,9 @@ impl LspClient {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        // Before the process goes: the EOF the reader sees from here on is this shutdown,
+        // and reporting it as a death would blame the server for the operator's own quit.
+        self.state.closing.store(true, Ordering::Release);
         let initialized = self.initialized;
         self.initialized = false;
         let id = self.next_id;
@@ -1127,9 +1248,10 @@ impl LspClient {
         // Writes after this go to a sink: the client is on its way out, and dropping a
         // message beats writing into a pipe nobody reads.
         let mut stdin = std::mem::replace(&mut self.stdin, Box::new(std::io::sink()));
-        if !initialized {
-            // Nothing to say: the handshake never finished, so `exit` would be a
-            // message to a server that does not know us. Kill and reap, both immediate.
+        if !initialized || self.server_gone().is_some() {
+            // Nothing to say: the handshake never finished, so `exit` would be a message to
+            // a server that does not know us, and a server already gone has no goodbye to
+            // hear. Kill and reap, both immediate.
             let _ = child.kill();
             let _ = child.wait();
             return;
@@ -1163,24 +1285,26 @@ impl Drop for LspClient {
     }
 }
 
-/// The three parts of a hand-answered server, named rather than written inline: the tuple
+/// The four parts of a hand-answered server, named rather than written inline: the tuple
 /// is wide enough that clippy objects, and a name says more than an `allow` would.
 #[cfg(test)]
 type TestServer = (
     LspClient,
     Arc<Mutex<Vec<u8>>>,
     mpsc::Sender<(u64, Option<DefLocation>)>,
+    mpsc::Sender<LspEvent>,
 );
 
 /// A client with no server behind it, for the editor's tests. `initialized` is set, so a
-/// request really goes out; the bytes land in the returned buffer and the answers come
-/// back on the returned sender, which is how a test hands over an answer at the moment it
-/// chooses rather than on a clock. There is no child, so `Drop` reaps nothing.
+/// request really goes out; the bytes land in the returned buffer, the answers come back on
+/// the returned sender, and the last of them is how a test speaks for the server that isn't
+/// there. Both are handed over at the moment the test chooses rather than on a clock. There
+/// is no child, so `Drop` reaps nothing.
 #[cfg(test)]
 pub(crate) fn test_client(uri: &str) -> TestServer {
     let written = Arc::new(Mutex::new(Vec::new()));
     let (def_tx, def_rx) = mpsc::channel();
-    let (_tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     let client = LspClient {
         child: None,
         stdin: Box::new(TestSink(written.clone())),
@@ -1189,7 +1313,7 @@ pub(crate) fn test_client(uri: &str) -> TestServer {
         async_ids: Arc::new(Mutex::new(HashMap::new())),
         def_rx,
         rx,
-        log: Arc::new(Mutex::new(ServerLog::new())),
+        state: Arc::new(ServerState::new("test-server".into())),
         root_uri: "file:///".into(),
         doc_uri: Some(uri.to_string()),
         doc_path: None,
@@ -1198,7 +1322,7 @@ pub(crate) fn test_client(uri: &str) -> TestServer {
         initialized: true,
         lang: Lang::Rust,
     };
-    (client, written, def_tx)
+    (client, written, def_tx, tx)
 }
 
 #[cfg(test)]
@@ -1209,8 +1333,16 @@ impl LspClient {
     /// A line as if the server had written it to its own stderr, for the test that reads
     /// back what a silent server is blamed on.
     pub(crate) fn record_stderr(&self, line: &str) {
-        if let Ok(mut l) = self.log.lock() {
+        if let Ok(mut l) = self.state.log.lock() {
             l.record(line);
+        }
+    }
+
+    /// The death the reader thread would have recorded, for the editor's tests: a server
+    /// that is gone without a process behind it to prove it.
+    pub(crate) fn died_for_test(&self, msg: &str) {
+        if let Ok(mut d) = self.state.dead.lock() {
+            d.get_or_insert_with(|| msg.to_string());
         }
     }
 }
@@ -1344,6 +1476,7 @@ mod tests {
         );
 
         client
+            .state
             .log
             .lock()
             .unwrap()
@@ -1715,7 +1848,7 @@ mod tests {
             async_ids: Arc::new(Mutex::new(HashMap::new())),
             def_rx,
             rx,
-            log: Arc::new(Mutex::new(ServerLog::new())),
+            state: Arc::new(ServerState::new("test-server".into())),
             root_uri: "file:///tmp".into(),
             doc_uri: None,
             doc_path: None,
@@ -1957,5 +2090,253 @@ mod tests {
 
         client.shutdown();
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    // ---------- a server that stops ----------
+
+    /// What the client said to the editor, as text. Total over the events, so one added
+    /// later cannot be forgotten here.
+    fn describe(events: Vec<LspEvent>) -> Vec<String> {
+        events
+            .into_iter()
+            .map(|e| match e {
+                LspEvent::ShowMessage(t) => t,
+                LspEvent::ServerGone(t) => t,
+                LspEvent::Diagnostics { .. } => "diagnostics".into(),
+                LspEvent::Completion { .. } => "completion".into(),
+                LspEvent::ServerRequest { .. } => "request".into(),
+            })
+            .collect()
+    }
+
+    /// Drain the client for `window` as text: the reader has a thread of its own, and a
+    /// loaded box is slow rather than wrong.
+    fn said_over(client: &mut LspClient, window: Duration) -> Vec<String> {
+        let deadline = std::time::Instant::now() + window;
+        let mut said = Vec::new();
+        loop {
+            said.extend(describe(client.poll()));
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        said
+    }
+
+    /// A client on `child`, wired the way `spawn` wires a real server: the real stderr pump
+    /// and the real reader thread, so an EOF here is the process's own.
+    fn client_on(mut child: Child, name: &str) -> LspClient {
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let state = Arc::new(ServerState::new(name.into()));
+        if let Some(stderr) = child.stderr.take() {
+            spawn_stderr(stderr, state.clone());
+        }
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let async_ids = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::channel();
+        let (def_tx, def_rx) = mpsc::channel();
+        spawn_reader(
+            stdout,
+            pending.clone(),
+            async_ids.clone(),
+            state.clone(),
+            tx,
+            def_tx,
+        );
+        LspClient {
+            child: Some(child),
+            stdin: Box::new(BufWriter::new(stdin)),
+            next_id: 1,
+            pending,
+            async_ids,
+            def_rx,
+            rx,
+            state,
+            root_uri: "file:///tmp".into(),
+            doc_uri: Some("file:///tmp/x.rs".into()),
+            doc_path: Some(PathBuf::from("/tmp/x.rs")),
+            doc_version: 1,
+            sent_end: (0, 0),
+            initialized: false,
+            lang: Lang::Rust,
+        }
+    }
+
+    /// A real child that speaks just enough LSP to be believed: it waits for the initialize
+    /// request, answers it, says `stderr_line` when one is given, and then runs `then`.
+    fn spawn_fixture(stderr_line: Option<&str>, then: &str) -> LspClient {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#;
+        // The `read` holds the answer back until the request is on the wire, so it cannot
+        // arrive before the id it answers is registered.
+        let mut script = format!(
+            "read -r _; printf 'Content-Length: {}\\r\\n\\r\\n{}';",
+            body.len(),
+            body
+        );
+        if let Some(line) = stderr_line {
+            script.push_str(&format!(" printf '%s\\n' '{line}' >&2;"));
+        }
+        script.push(' ');
+        script.push_str(then);
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the fixture server");
+        client_on(child, "fixture-lsp")
+    }
+
+    /// A handshaked client on a fixture that has already stopped.
+    fn client_on_a_dying_child(stderr_line: Option<&str>) -> LspClient {
+        let mut client = spawn_fixture(stderr_line, "exit 3");
+        client
+            .handshake("fn main() {}\n")
+            .expect("the fixture answers initialize");
+        client
+    }
+
+    /// The row: `read_message` returns `None` at EOF, the reader's loop ends, and nothing
+    /// is told. A dead server is then the same silence as a slow one, and the operator
+    /// waits out every deadline without ever hearing why.
+    #[test]
+    fn a_dying_server_is_noticed_and_said() {
+        let mut client = client_on_a_dying_child(Some("fixture: out of memory"));
+        assert!(
+            client.initialized,
+            "the fixture's initialize answer was taken"
+        );
+        assert_eq!(
+            said_over(&mut client, Duration::from_secs(1)),
+            vec!["LSP: fixture-lsp stopped (last stderr: fixture: out of memory)".to_string()],
+            "one notice, naming the server and its last word"
+        );
+    }
+
+    /// Nothing is asked of a server that is gone: the death is the answer at once, not a
+    /// silence held for the deadline.
+    #[test]
+    fn a_request_to_a_dead_server_fails_at_once_with_the_death() {
+        let mut client = client_on_a_dying_child(Some("fixture: out of memory"));
+        let said = said_over(&mut client, Duration::from_secs(1));
+        let death = said.first().cloned().expect("the death was said");
+        // The two fire-and-forget requests send nothing, so nothing waits for an answer.
+        assert_eq!(
+            client.request_completion("file:///tmp/x.rs", 0, 0),
+            None,
+            "a completion request to a dead server is not sent"
+        );
+        assert_eq!(
+            client.request_definition("file:///tmp/x.rs", 0, 0),
+            None,
+            "a definition request to a dead server is not sent"
+        );
+        let started = std::time::Instant::now();
+        let err = client
+            .references("file:///tmp/x.rs", 0, 0, Duration::from_secs(20))
+            .unwrap_err();
+        let took = started.elapsed();
+        assert_eq!(err, death, "the death is the answer, not a timeout");
+        assert!(
+            took < Duration::from_secs(1),
+            "nor was the 20 s deadline spent: {took:?}"
+        );
+    }
+
+    /// A server that said nothing on its way out is still a server that stopped, and the
+    /// message says so rather than trailing off.
+    #[test]
+    fn a_dead_server_with_nothing_on_stderr_says_so() {
+        let state = ServerState::new("clangd".into());
+        assert_eq!(
+            death_message(&state),
+            "LSP: clangd stopped with nothing on stderr"
+        );
+        // A blank line is a line the tail keeps and a message cannot use.
+        state.log.lock().unwrap().record("   ");
+        assert_eq!(
+            death_message(&state),
+            "LSP: clangd stopped with nothing on stderr"
+        );
+        state
+            .log
+            .lock()
+            .unwrap()
+            .record("clangd: no compile_commands.json");
+        assert_eq!(
+            death_message(&state),
+            "LSP: clangd stopped (last stderr: clangd: no compile_commands.json)"
+        );
+
+        // End to end, on a real child that stops without a word.
+        let mut client = client_on_a_dying_child(None);
+        assert_eq!(
+            said_over(&mut client, Duration::from_secs(1)),
+            vec!["LSP: fixture-lsp stopped with nothing on stderr".to_string()]
+        );
+    }
+
+    /// The last line a server says can land after its stdout is gone: the stderr pipe is
+    /// closed by the same exit but read by another thread, so a message built the moment the
+    /// stream ends carries the line before the last.
+    #[test]
+    fn a_death_message_waits_for_the_last_stderr_line() {
+        // The stderr write comes from a child left behind, after the shell itself has
+        // exited: stdout is at EOF at once, stderr is open for another 100 ms.
+        let mut client = spawn_fixture(
+            None,
+            "( sleep 0.1; printf 'late: out of memory\\n' >&2 ) >/dev/null & exit 3",
+        );
+        client
+            .handshake("fn main() {}\n")
+            .expect("the fixture answers initialize");
+        assert_eq!(
+            said_over(&mut client, Duration::from_secs(1)),
+            vec!["LSP: fixture-lsp stopped (last stderr: late: out of memory)".to_string()],
+            "the message is for the server's last word, not the one before it"
+        );
+    }
+
+    /// The false positive that would annoy the operator most: closing a file is a goodbye,
+    /// not a crash, and the reader sees the same EOF either way.
+    #[test]
+    fn a_shutdown_is_not_a_death() {
+        // The polite goodbye: its kill lands 2 s later off the caller's thread, and both
+        // pipes close with that kill, which is the EOF to keep quiet about. `exec` so the
+        // process we kill is the one holding them: a `sh` that forks `sleep` leaves the
+        // pipes open in the orphan and there is no EOF at all.
+        let mut client = spawn_fixture(None, "exec sleep 30");
+        client
+            .handshake("fn main() {}\n")
+            .expect("the fixture answers initialize");
+        client.shutdown();
+        assert!(client.child.is_none(), "the process was handed over");
+        assert_eq!(
+            said_over(&mut client, Duration::from_secs(3)),
+            Vec::<String>::new(),
+            "a server we took down did not die on us"
+        );
+
+        // A client whose handshake never finished is killed at once, and that EOF is ours
+        // too: the flag is set before the process is taken down, not after.
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn a silent child");
+        let mut unfinished = client_on(child, "fixture-lsp");
+        unfinished.shutdown();
+        assert_eq!(
+            said_over(&mut unfinished, Duration::from_millis(300)),
+            Vec::<String>::new(),
+            "a kill before the handshake was ours too"
+        );
     }
 }

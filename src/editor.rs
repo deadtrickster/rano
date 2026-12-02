@@ -1550,11 +1550,15 @@ impl Editor {
         let sent =
             l.request_completion(&uri, cur.row as u64, lsp::utf16_col(&line, cur.col) as u64);
         // Keyed by the id the request went out under, so an answer finds its own request
-        // whatever order the answers come in. One that was never sent keeps no entry.
-        if let Some(id) = sent {
-            self.completion_q
-                .push_back(PendingCompletion::new(id, cur.row, prefix));
-        }
+        // whatever order the answers come in. One that was never sent keeps no entry, and
+        // opens no popup: an empty popup is a promise no dead server can keep.
+        let Some(id) = sent else {
+            self.completion = None;
+            self.completion_q.clear();
+            return;
+        };
+        self.completion_q
+            .push_back(PendingCompletion::new(id, cur.row, prefix));
         self.prune_completion_q();
         if self.completion_q.len() > 8 {
             self.completion_q.drain(0..self.completion_q.len() - 8);
@@ -1740,6 +1744,14 @@ impl Editor {
     /// three seconds of a screen that will neither draw nor take a key.
     pub(crate) fn jump_definition(&mut self) {
         let cur = self.bs().cursor;
+        // A server that stopped answers nothing: its death is the answer, and a jump that
+        // will never come is not worth three seconds of waiting to say so.
+        let gone = self.bs().lsp.as_ref().and_then(|l| l.server_gone());
+        if let Some(why) = gone {
+            self.completion_close();
+            self.flash(&why);
+            return;
+        }
         let bs = self.bs_mut();
         let Some(l) = bs.lsp.as_mut() else {
             self.completion_close();

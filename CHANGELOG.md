@@ -27,6 +27,9 @@ Changes since `v0.11.0`, all of them on `master`.
   server that died says why instead of answering nothing. It declares completion,
   definition and hover at `initialize`, sends `didClose`, answers a server request by
   method, and matches a completion answer to the request that asked.
+- A language server that stops is noticed and said, with its last stderr line, instead of
+  every request after it spending its whole deadline on a silence. Nothing is asked of a
+  server known to be gone, and a server rano closes itself is not reported as dead.
 - Tests: the binary, spawned - the usage, a bad flag, an unreadable file, a save; and
   random edit sequences, whose first finding was a crash.
 - CI: `cargo deny` (RustSec advisories, the licence allow-list in `deny.toml`, duplicate

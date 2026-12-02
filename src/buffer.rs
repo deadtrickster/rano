@@ -1,6 +1,7 @@
 use crate::encoding::{self, Encoding, Scope};
 use crate::rows::Rows;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -289,6 +290,61 @@ impl Buffer {
     /// the encoding cannot represent is an error — a silent replacement is data loss.
     pub fn file_bytes(&self) -> Result<Vec<u8>, String> {
         encoding::encode(&self.file_text(), self.encoding)
+    }
+
+    /// The file's bytes, when they are byte for byte what [`Buffer::text`] would rebuild: the
+    /// answer for a whole-document reader that would otherwise pay a pass over every character
+    /// to re-encode a document nobody changed. `None` means no such copy is to be had.
+    pub fn pristine_bytes(&self) -> Option<Vec<u8>> {
+        // An edit makes the rows the truth rather than the file. CRLF, and every encoding but
+        // plain UTF-8, map bytes to characters differently than `text` does, so their bytes are
+        // not the document even when nobody has touched anything.
+        if self.modified || self.crlf || self.encoding != Encoding::Utf8 {
+            return None;
+        }
+        let path = self.name.as_deref()?;
+        // `disk` is `None` for a buffer that never was a file, and a stamp that no longer matches
+        // is a file someone else wrote since.
+        let stamp = self.disk?;
+        if DiskStamp::of(path) != Some(stamp) {
+            return None;
+        }
+        // Room for the newline `text` gives a document that has none, so putting it back cannot
+        // copy the file just read.
+        let mut file = fs::File::open(path).ok()?;
+        let mut bytes = Vec::with_capacity(file.metadata().ok()?.len() as usize + 1);
+        file.read_to_end(&mut bytes).ok()?;
+        // A write landing while the read ran left bytes that are the stamp's and the buffer's
+        // neither.
+        if DiskStamp::of(path) != Some(stamp) {
+            return None;
+        }
+        // A docker log is unwrapped on the way in - `loader` sets `docker` from this same test and
+        // puts the container's text in the rows - so its file bytes are not the document even
+        // though the stamp, the row count and the ending all agree.
+        if crate::dockerlog::looks_like(&bytes) {
+            return None;
+        }
+        // A buffer whose file is still arriving holds a prefix of the rows and a tail a suffix;
+        // either way the file is more document than the buffer is.
+        let newlines = memchr::memchr_iter(b'\n', &bytes).count();
+        if newlines + usize::from(!bytes.ends_with(b"\n")) != self.row_count() {
+            return None;
+        }
+        // `text` ends a non-empty document with exactly one newline, and dropped the `\r` of
+        // every ending it found: one newline is the document, none needs it back, and two - or a
+        // bare `\r` at the end - mean these bytes are not it.
+        let last = bytes.last().copied();
+        let before = bytes.len().checked_sub(2).map(|i| bytes[i]);
+        match (last, before) {
+            (None, _) => Some(bytes),
+            (Some(b'\n'), Some(p)) if p != b'\n' => Some(bytes),
+            (Some(b'\n'), _) | (Some(b'\r'), _) => None,
+            (Some(_), _) => {
+                bytes.push(b'\n');
+                Some(bytes)
+            }
+        }
     }
 
     fn remove_empty_line(&mut self, row: usize) -> bool {
@@ -837,5 +893,204 @@ mod tests {
         let mut b = buf("a\n\n");
         b.crlf = true;
         assert_eq!(b.file_text(), "a\r\n");
+    }
+
+    // ---------- pristine_bytes ----------
+
+    /// Write `body`, read it back, and keep the path for the test to clean up.
+    fn opened(tag: &str, body: &[u8]) -> (PathBuf, Buffer) {
+        let path = tmp_path(&format!("pristine_{tag}"));
+        fs::write(&path, body).expect("write the fixture");
+        let b = Buffer::from_file(&path).expect("read the fixture");
+        (path, b)
+    }
+
+    /// The rule the fast path rests on: whatever it hands back IS `text()`.
+    #[test]
+    fn pristine_bytes_are_the_text_of_a_file_nobody_touched() {
+        let cases: [(&str, &[u8]); 6] = [
+            ("empty", b""),
+            ("one_row", b"a\n"),
+            ("no_final_newline", b"a\nb"),
+            ("cr_inside_a_row", b"a\rb\n"),
+            ("multibyte", "caf\u{e9} \u{1f600}\nb\u{e9}\n".as_bytes()),
+            ("nul_in_a_text_file", b"a\0b\n"),
+        ];
+        for (tag, body) in cases {
+            let (path, b) = opened(tag, body);
+            assert_eq!(
+                b.pristine_bytes(),
+                Some(b.text().into_bytes()),
+                "{tag}: the bytes must be the document"
+            );
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    /// The endings `text` does not reproduce: it puts exactly one newline at the end of a
+    /// non-empty document, and it dropped the `\r` of every line ending it saw.
+    #[test]
+    fn pristine_bytes_refuse_an_ending_that_is_not_the_documents() {
+        let cases: [(&str, &[u8]); 4] = [
+            ("one_newline_only", b"\n"),
+            ("two_final_newlines", b"a\n\n"),
+            ("three_final_newlines", b"a\n\n\n"),
+            ("bare_cr_at_the_end", b"a\r"),
+        ];
+        for (tag, body) in cases {
+            let (path, b) = opened(tag, body);
+            assert_eq!(
+                b.pristine_bytes(),
+                None,
+                "{tag}: the file is not the document"
+            );
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    /// A docker log is unwrapped by the loader thread, which sets `docker` from `looks_like` and
+    /// puts the container's text in the rows, while `adopt_read` points `name` and `disk` at the
+    /// raw file. One record per line keeps the newline count equal, so only this test tells them
+    /// apart.
+    #[test]
+    fn pristine_bytes_refuse_a_file_the_reader_unwrapped() {
+        let raw = b"{\"log\":\"hello\\n\",\"stream\":\"stdout\"}\n\
+                    {\"log\":\"world\\n\",\"stream\":\"stdout\"}\n";
+        let path = tmp_path("pristine_docker_log");
+        fs::write(&path, raw).expect("write the fixture");
+        assert!(
+            crate::dockerlog::looks_like(raw),
+            "the loader would unwrap this file"
+        );
+        // The rows the loader thread hands back, adopted the way `adopt_read` adopts them.
+        let mut b = Buffer::from_text("hello\nworld\n", Some(path.clone()), Encoding::Utf8);
+        b.disk = DiskStamp::of(&path);
+        assert_ne!(
+            b.text().into_bytes(),
+            raw.to_vec(),
+            "the rows must be the unwrapped document, or the case proves nothing"
+        );
+        assert_eq!(b.pristine_bytes(), None, "the file is not the document");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Every encoding but plain UTF-8 maps its bytes to characters differently than `text`
+    /// writes them - including the BOM, which was stripped on the way in.
+    #[test]
+    fn pristine_bytes_refuse_an_encoding_that_is_not_plain_utf8() {
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        for u in "a\n".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut past_sniff = vec![b'a'; 100 * 1024];
+        past_sniff.push(b'\n');
+        past_sniff.push(0xff);
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("utf8_bom", "\u{feff}a\n".as_bytes().to_vec()),
+            ("utf16le", utf16),
+            ("cp1252", vec![b'a', 0xff, 0xfe, b'\n']),
+            // Valid across the 64 KiB a sniff reads and broken past it: the rows are what the
+            // whole file decoded to, not these bytes.
+            ("invalid_past_the_sniff", past_sniff),
+        ];
+        for (tag, body) in cases {
+            let (path, b) = opened(tag, &body);
+            assert_eq!(b.pristine_bytes(), None, "{tag}: bytes, not characters");
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    /// An edit makes the rows the truth; the file is the document as it was, not as it is.
+    /// `edit_invalidate` is what raises the flag for every keystroke the editor takes.
+    #[test]
+    fn pristine_bytes_refuse_an_edited_buffer() {
+        let (path, mut b) = opened("edited", b"one\ntwo\n");
+        assert!(b.pristine_bytes().is_some(), "before the edit");
+        b.insert_char(0, 3, '!');
+        b.modified = true;
+        assert_eq!(b.pristine_bytes(), None, "an edited buffer is not its file");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A file someone else wrote since the buffer read it: once where only the mtime says so,
+    /// once where the length does.
+    #[test]
+    fn pristine_bytes_refuse_a_file_changed_under_the_buffer() {
+        let (path, b) = opened("changed_len", b"one\ntwo\n");
+        fs::write(&path, "one\ntwo\nthree\n").expect("rewrite the fixture");
+        assert_eq!(b.pristine_bytes(), None, "the file grew under the buffer");
+        let _ = fs::remove_file(&path);
+
+        let (path, b) = opened("changed_mtime", b"one\ntwo\n");
+        fs::write(&path, "ONE\ntwo\n").expect("rewrite the fixture");
+        assert_eq!(b.pristine_bytes(), None, "same length, other bytes");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A buffer with no name, one with a name and no stamp, and one whose file is gone.
+    #[test]
+    fn pristine_bytes_refuse_a_buffer_that_is_not_a_file() {
+        let mut b = Buffer::from_text("one\ntwo\n", None, Encoding::Utf8);
+        assert_eq!(b.pristine_bytes(), None, "no name at all");
+        let path = tmp_path("pristine_never");
+        let _ = fs::remove_file(&path);
+        b.name = Some(path.clone());
+        assert_eq!(b.pristine_bytes(), None, "a name, no file, no stamp");
+        fs::write(&path, "one\ntwo\n").expect("write the fixture");
+        assert_eq!(b.pristine_bytes(), None, "a file the buffer never read");
+        let _ = fs::remove_file(&path);
+
+        let (path, b) = opened("gone", b"one\ntwo\n");
+        fs::remove_file(&path).expect("remove the fixture");
+        assert_eq!(b.pristine_bytes(), None, "the file is gone");
+    }
+
+    /// The loader delivers rows in batches and a tail starts partway through: either way the
+    /// file is more document than the buffer is, and the row count is what says so.
+    #[test]
+    fn pristine_bytes_refuse_a_prefix_or_a_tail() {
+        let (path, whole) = opened("rows", b"one\ntwo\nthree\n");
+        assert!(
+            whole.pristine_bytes().is_some(),
+            "the fixture itself is whole"
+        );
+        let cases: [(&str, Vec<Vec<char>>); 3] = [
+            (
+                "prefix",
+                vec!["one".chars().collect(), "two".chars().collect()],
+            ),
+            (
+                "tail",
+                vec!["two".chars().collect(), "three".chars().collect()],
+            ),
+            ("none_yet", vec![Vec::new()]),
+        ];
+        for (tag, rows) in cases {
+            let mut b = Buffer::new();
+            b.name = Some(path.clone());
+            b.disk = DiskStamp::of(&path);
+            b.set_rows(rows);
+            assert_eq!(b.pristine_bytes(), None, "{tag}: not the whole file");
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A save writes `file_bytes`, which for plain UTF-8 is exactly `text()`: the buffer is its
+    /// file again, stamp and all.
+    #[test]
+    fn pristine_bytes_come_back_with_a_save() {
+        let (path, mut b) = opened("saved", b"one\ntwo\n");
+        b.insert_char(0, 3, '!');
+        b.modified = true;
+        assert_eq!(b.pristine_bytes(), None, "unsaved");
+        fs::write(&path, b.file_bytes().expect("encode the buffer")).expect("write it out");
+        b.modified = false;
+        b.disk = DiskStamp::of(&path);
+        assert_eq!(
+            b.pristine_bytes(),
+            Some(b.text().into_bytes()),
+            "saved, so the file is the document again"
+        );
+        let _ = fs::remove_file(&path);
     }
 }

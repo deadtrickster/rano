@@ -1395,12 +1395,25 @@ impl Highlighter {
             self.diag_tree = None;
             return false;
         }
-        let source = buf.text();
-        // Mid-merge, ours' version of the file is what is checked.
-        let parts = conflict_parts(&source);
-        self.diag_conflicts = conflict_regions(&parts);
-        let source = version(&source, &parts, Part::Ours);
-        match self.parser.parse(source.as_bytes(), None) {
+        // The parser's bytes are the file's own when the file IS the document: `text` and the
+        // `version` below would rebuild 30 MB of characters and copy the result, to hand over
+        // what is already a byte string on disk. `conflict_parts` answers "no conflict" for a
+        // source with no marker in it, so the same test on the bytes lets them through as they
+        // are; anything with a marker takes the character path, exactly as it did.
+        let (source, conflicts) = match buf.pristine_bytes() {
+            Some(bytes) if memchr::memmem::find(&bytes, b"<<<<<<<").is_none() => {
+                (bytes, Vec::new())
+            }
+            _ => {
+                let text = buf.text();
+                // Mid-merge, ours' version of the file is what is checked.
+                let parts = conflict_parts(&text);
+                let ours = version(&text, &parts, Part::Ours);
+                (ours.into_bytes(), conflict_regions(&parts))
+            }
+        };
+        self.diag_conflicts = conflicts;
+        match self.parser.parse(source.as_slice(), None) {
             Some(tree) => {
                 self.diag_tree = Some(tree);
                 true
@@ -1978,6 +1991,7 @@ fn char_pos(lines: &[Vec<char>], p: tree_sitter::Point) -> (usize, usize) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::time::Instant;
 
     fn buf_named(name: &str, text: &str) -> Buffer {
         let mut b = Buffer::new();
@@ -2646,6 +2660,216 @@ mod tests {
         }
         // Grow it again to exercise the other direction too.
         b.row_mut(line).extend("x=1".chars());
+    }
+
+    // ---------- the diagnostics parse and the file's bytes ----------
+
+    /// A scratch file for the diagnostics tests: named so a run in parallel cannot collide.
+    fn diag_file(tag: &str, ext: &str, body: &[u8]) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("rano_diag_{tag}_{}.{ext}", std::process::id()));
+        std::fs::write(&path, body).expect("write the fixture");
+        path
+    }
+
+    /// The same document diagnosed twice: from the file's bytes, and from the character rebuild.
+    /// `modified` is the lever the test has on the choice, and it changes nothing but which
+    /// source the parser is handed - the rows, the language and the grammar are the same.
+    fn diagnosed_both_ways(path: &Path) -> Vec<(usize, usize, usize, String)> {
+        let from_disk = Buffer::from_file(path).expect("read the fixture");
+        let mut rebuilt = from_disk.clone();
+        rebuilt.modified = true;
+        let rows = from_disk.rows_vec();
+        let mut a = Highlighter::new();
+        let mut b = Highlighter::new();
+        let (ok_a, ok_b) = (
+            a.parse_for_diagnostics(&from_disk),
+            b.parse_for_diagnostics(&rebuilt),
+        );
+        assert_eq!(ok_a, ok_b, "one path parsed and the other did not");
+        let (bytes, text) = (a.syntax_errors(&rows), b.syntax_errors(&rows));
+        assert_eq!(
+            bytes, text,
+            "the byte path and the rebuild disagree on {path:?}"
+        );
+        bytes
+    }
+
+    /// A cost change, not a behaviour one: every document gives the same diagnostics whichever
+    /// source the parser was handed. The fixtures are the shapes that decide the path - LF and
+    /// no final newline and a bare `\r` at the end go one way, CRLF, a BOM and a merge conflict
+    /// the other.
+    #[test]
+    fn the_byte_path_and_the_rebuild_agree_diagnostic_for_diagnostic() {
+        let broken = "fn a() {}\nlet = 3;\nfn b() {}\n";
+        let docs: [(&str, Vec<u8>); 8] = [
+            ("clean", b"fn main() {}\n".to_vec()),
+            ("broken", broken.as_bytes().to_vec()),
+            ("no_final_newline", b"fn a() {}\nlet = 3;".to_vec()),
+            ("trailing_cr", b"fn a() {}\nlet = 3;\r".to_vec()),
+            ("two_final_newlines", b"fn a() {}\nlet = 3;\n\n".to_vec()),
+            ("crlf", broken.replace('\n', "\r\n").into_bytes()),
+            // The BOM is stripped from the rows, so a byte-order mark is three bytes the
+            // document does not have: its own row is where that would show.
+            ("bom", "\u{feff}let = 3;\nfn b() {}\n".as_bytes().to_vec()),
+            (
+                "conflict",
+                "<<<<<<< ours\nfn a() {}\n=======\nlet = 3;\n>>>>>>> theirs\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ];
+        for (tag, body) in docs {
+            let path = diag_file(tag, "rs", &body);
+            let got = diagnosed_both_ways(&path);
+            let _ = std::fs::remove_file(&path);
+            if tag == "clean" {
+                assert!(
+                    got.is_empty(),
+                    "a clean file has nothing to report: {got:?}"
+                );
+            } else {
+                assert!(!got.is_empty(), "{tag}: nothing was reported either way");
+            }
+        }
+    }
+
+    /// A multi-byte character moves a byte column and must not move a diagnostic. The expected
+    /// column is counted in characters off the row, so a byte column reaching the gutter fails
+    /// here rather than underlining the wrong token.
+    #[test]
+    fn a_multi_byte_document_lands_its_diagnostic_on_the_same_column_either_way() {
+        let body = "let caf\u{e9} = \"na\u{ef}ve caf\u{e9} \u{2615}\";\nlet r\u{e9}sum\u{e9} = caf\u{e9};\nlet na\u{ef}ve = 2 +;\n";
+        let path = diag_file("multibyte", "rs", body.as_bytes());
+        let got = diagnosed_both_ways(&path);
+        let _ = std::fs::remove_file(&path);
+        // One diagnostic, on the last row, at the `;` - and in characters, not bytes: the two
+        // rows above it hold eight multi-byte characters between them.
+        let row: Vec<char> = body.lines().last().unwrap().chars().collect();
+        let col = row.iter().take_while(|&&c| c != ';').count();
+        assert!(col < row.len(), "the fixture has no `;` on its last row");
+        assert_eq!(
+            got,
+            vec![(2, col, col, "missing identifier".to_string())],
+            "diagnostic rows are 0-based and columns count characters"
+        );
+    }
+
+    /// A file rewritten under an untouched buffer is not that buffer's document: the diagnostics
+    /// are the rows', not the new bytes'.
+    #[test]
+    fn a_file_changed_under_the_buffer_is_diagnosed_as_the_buffer_reads_it() {
+        let path = diag_file("changed", "rs", b"fn a() {}\nlet = 3;\n");
+        let b = Buffer::from_file(&path).expect("read the fixture");
+        let rows = b.rows_vec();
+        std::fs::write(&path, "fn a() {\nlet = 3;\n").expect("rewrite the fixture");
+        let mut hl = Highlighter::new();
+        assert!(hl.parse_for_diagnostics(&b));
+        let from_buffer = hl.syntax_errors(&rows);
+        // The new file is broken at a different place; had the parser been handed those bytes,
+        // the diagnostic would have moved.
+        let mut other = Highlighter::new();
+        let mut fresh = Buffer::from_file(&path).expect("read it back");
+        fresh.modified = true;
+        assert!(other.parse_for_diagnostics(&fresh));
+        let from_file = other.syntax_errors(&fresh.rows_vec());
+        let _ = std::fs::remove_file(&path);
+        assert!(!from_buffer.is_empty() && !from_file.is_empty());
+        assert_ne!(
+            from_buffer, from_file,
+            "both the old rows and the new bytes reported the same thing"
+        );
+    }
+
+    /// A comment-heavy source file: what a vendored or generated module often is, and the shape
+    /// in which materialising the document is the largest share of a diagnostics parse - every
+    /// row is a `String` allocation for `text()` and one token for the grammar.
+    fn big_comment_file(rows: usize) -> String {
+        let mut out = String::with_capacity(rows * 46);
+        for i in 0..rows {
+            out.push_str("# a comment line of ordinary prose number ");
+            out.push_str(&i.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The byte path against the rebuild on one document, as a RATIO: a stall that lands on one
+    /// side of one sample moves the ratio, two sides stretched together cannot, and that is what
+    /// `best_ratio` judges.
+    ///
+    /// The fixture is a `.py`, and comment-heavy: a whole-document parse is dominated by the
+    /// grammar, so the materialisation shows best where the grammar is cheap and the rows are
+    /// many. Measured on this box, the same parse costs 707 per thousand of the rebuild in the
+    /// debug profile and 819 in release; on a Rust-code fixture it is ~960, because there the
+    /// grammar costs four times what `text()` does. The bound is the release number with room.
+    #[test]
+    fn the_diagnostics_parse_reads_the_file_bytes_not_a_rebuild() {
+        let body = big_comment_file(150_000);
+        assert!(
+            body.len() > 5 << 20,
+            "the fixture must be big: {} B",
+            body.len()
+        );
+        let path = diag_file("bytes_vs_rebuild", "py", body.as_bytes());
+        let from_disk = Buffer::from_file(&path).expect("read the fixture");
+        // The same rows with the rebuild forced: `modified` is the only lever a test has on the
+        // choice, and it changes nothing the parser is handed.
+        let mut rebuilt = from_disk.clone();
+        rebuilt.modified = true;
+        let (bytes_ns, rebuild_ns) = crate::timing::best_ratio(5, || {
+            let t = Instant::now();
+            assert!(Highlighter::new().parse_for_diagnostics(&from_disk));
+            let bytes = t.elapsed().as_nanos();
+            let t = Instant::now();
+            assert!(Highlighter::new().parse_for_diagnostics(&rebuilt));
+            (bytes, t.elapsed().as_nanos())
+        });
+        let _ = std::fs::remove_file(&path);
+        println!(
+            "diagnostics parse of {} MiB: {:.1} ms from the file's bytes, {:.1} ms rebuilt from chars",
+            body.len() >> 20,
+            bytes_ns as f64 / 1e6,
+            rebuild_ns as f64 / 1e6,
+        );
+        assert!(
+            bytes_ns * 8 < rebuild_ns * 7,
+            "{bytes_ns} ns from the bytes against {rebuild_ns} ns from a rebuild: the bytes did \
+             not win an eighth of the parse"
+        );
+    }
+
+    /// What the row this closes was about, on its own: the source the parser is handed. One read
+    /// and one newline count against a pass over every character of the same document - the
+    /// ~24 ms per 30 MB the TODO cited, next to what replaces it.
+    #[test]
+    fn materialising_the_parsers_source_costs_the_read_not_the_rebuild() {
+        let body = big_comment_file(150_000);
+        let path = diag_file("materialise", "py", body.as_bytes());
+        let from_disk = Buffer::from_file(&path).expect("read the fixture");
+        let (bytes_ns, rebuild_ns) = crate::timing::best_ratio(5, || {
+            let t = Instant::now();
+            let bytes = from_disk
+                .pristine_bytes()
+                .expect("an untouched file has its bytes");
+            let got = t.elapsed().as_nanos();
+            let t = Instant::now();
+            let text = from_disk.text();
+            let made = t.elapsed().as_nanos();
+            assert_eq!(bytes, text.as_bytes(), "the bytes ARE the document");
+            (got, made)
+        });
+        let _ = std::fs::remove_file(&path);
+        println!(
+            "materialise {} MiB: {:.1} ms of bytes, {:.1} ms rebuilt from chars",
+            body.len() >> 20,
+            bytes_ns as f64 / 1e6,
+            rebuild_ns as f64 / 1e6,
+        );
+        assert!(
+            bytes_ns * 6 < rebuild_ns,
+            "{bytes_ns} ns of bytes against {rebuild_ns} ns of rebuild: sixfold was not reached"
+        );
     }
 }
 

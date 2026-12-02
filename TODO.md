@@ -109,9 +109,20 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   if it opened inside it (`src/syntax.rs:1438`). Margins 200 rows / 4,000 cols
   (`src/editor.rs:989`). Undecided: accept with a status note, widen backwards until the first row
   parses without `ERROR`, or seed from a real parse once every mutation goes through `Buffer`.
-- Whole-document paths rebuild text from chars via `Buffer::text` (`src/buffer.rs:278`): the
-  diagnostics parse (`src/syntax.rs:1722`) and LSP didChange (`src/editor.rs:1578`), ~24 ms at
-  30 MB. Hand the parser the file's bytes.
+- LSP didChange rebuilds text from chars via `Buffer::text` (`src/buffer.rs:255`), ~24 ms at
+  30 MB: `src/lsp_ctrl.rs:24`, and the same send before a request at `src/editor.rs:1499`,
+  `:1706` and `src/picker.rs:121`. Open: what the server holds is not what the file holds, so a
+  correct minimal diff needs the last-sent text kept as a second document-sized copy - which
+  cuts against the principle above. `Buffer::pristine_bytes` answers the parse, not this.
+- `Buffer::pristine_bytes` (`src/buffer.rs:298`) refuses an edit, CRLF, a non-UTF-8 encoding and a
+  docker log the loader unwrapped, but `modified` is the only in-buffer edit signal and two sites
+  leave it false while the rows differ from the file: a plugin's `on_open` transform
+  (`src/editor.rs:4105`, `set_rows` with `disk` still set, and `ed_tests.rs:1709` has a wat hook
+  that rewrites text) and the quit prompt's `n` (`src/editor.rs:4365`, `answer_save` clears the
+  flag without reverting the rows). Both want one `Buffer` bool - the rows are a reading of the
+  file, not its bytes. `DiskStamp` is `(mtime, len)` (`src/buffer.rs:11`), so a same-length
+  rewrite inside the mtime granularity is undetectable, as it is in `changed_on_disk`
+  (`src/editor.rs:3351`).
 
 After the swap:
 

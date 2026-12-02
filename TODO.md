@@ -18,7 +18,7 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - A wrap table updated per row: `newline` and other unnamed edits rebuild every row.
 - One table each for prompt submit and prompt answer; drop both `_ => {}` arms in `src/prompt.rs`.
 - Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:310`).
-- Cap the tail window for a newline-free file (`src/loader.rs:234`); notice a dead LSP server.
+- Notice a dead LSP server.
 - Run `cargo test` in the release job, and the ignored `tests/stale_range_sweep.rs` in CI.
 
 ## Editing correctness

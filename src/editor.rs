@@ -343,6 +343,22 @@ impl PendingCompletion {
 /// holding a slot: an answer that never comes must not cost a later one its context.
 pub(crate) const COMPLETION_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long an unanswered `M-.` is held: the 3 s the request used to spend blocking the
+/// loop, kept as a deadline instead, so the wait is the poller's and not the screen's.
+pub(crate) const DEFINITION_DEADLINE: Duration = Duration::from_secs(3);
+
+/// One `textDocument/definition` in flight. `pos` and `edit_gen` are the context it was
+/// asked from: an answer is good for the cursor and the text that asked, and for nothing
+/// else. It rides the asking buffer's state, which is what keeps an answer from being read
+/// as some other buffer's - request ids start at 1 in every client.
+#[derive(Clone)]
+pub(crate) struct PendingDefinition {
+    pub(crate) id: u64,
+    pub(crate) pos: Pos,
+    pub(crate) edit_gen: u64,
+    pub(crate) sent: Instant,
+}
+
 fn fuzzy_match(hay: &str, needle: &str) -> bool {
     let mut rest = hay.chars();
     needle
@@ -1674,6 +1690,9 @@ impl Editor {
         }
     }
 
+    /// `M-.`: ask, and come back. The answer is adopted by [`Self::definition_poll`] on a
+    /// later tick, which is the point - a slow or wedged server costs a late jump, not
+    /// three seconds of a screen that will neither draw nor take a key.
     pub(crate) fn jump_definition(&mut self) {
         let cur = self.bs().cursor;
         let bs = self.bs_mut();
@@ -1690,23 +1709,118 @@ impl Editor {
         }
         let uri = l.doc_uri.clone().unwrap_or_default();
         let line = bs.buf.row_opt(cur.row).cloned().unwrap_or_default();
-        let loc = match l.definition(
-            &uri,
-            cur.row as u64,
-            lsp::utf16_col(&line, cur.col) as u64,
-            Duration::from_secs(3),
-        ) {
-            Ok(x) => x,
-            Err(e) => {
-                self.flash(&e);
-                return;
-            }
-        };
-        let Some(loc) = loc else {
+        let sent =
+            l.request_definition(&uri, cur.row as u64, lsp::utf16_col(&line, cur.col) as u64);
+        let Some(id) = sent else {
             self.flash("No definition found");
             return;
         };
-        self.goto_location(loc, cur);
+        // A second press REPLACES the first rather than being refused. Its id is the only
+        // one an answer can answer to, so the superseded answer is dropped when it arrives
+        // instead of jumping the operator twice; refusing the press would punish them for
+        // a server they have no way to see is still thinking.
+        bs.def_ask = Some(PendingDefinition {
+            id,
+            pos: cur,
+            edit_gen: bs.edit_gen,
+            sent: Instant::now(),
+        });
+    }
+
+    /// Every buffer's definition answers and deadlines, once per tick. Both are judged on
+    /// arrival, and an answer for a buffer nobody is looking at is dropped rather than
+    /// queued: a jump is the one answer that cannot be delivered out of sight, because it
+    /// moves a cursor and `goto_location` moves the whole screen with it.
+    pub(crate) fn definition_poll(&mut self) -> bool {
+        let mut home = self.cur;
+        let mut dirty = false;
+        for i in 0..self.buffers.len() {
+            let answers = match self.buffers[i].lsp.as_mut() {
+                Some(l) => l.take_definitions(),
+                None => Vec::new(),
+            };
+            if answers.is_empty() && self.buffers[i].def_ask.is_none() {
+                continue;
+            }
+            let on_screen = i == home;
+            self.cur = i;
+            for (id, loc) in answers {
+                dirty |= self.definition_response(id, loc, on_screen);
+            }
+            dirty |= self.definition_deadline(on_screen);
+            // A jump that landed moved the operator, and the buffer list with it: that is
+            // where they are now. Otherwise they never left.
+            if self.cur != i {
+                home = self.cur;
+            } else {
+                self.cur = home;
+            }
+        }
+        dirty
+    }
+
+    /// Adopt a definition answer. It lands only on the context that asked: this buffer
+    /// still on screen, the cursor not moved, the text not edited since. A jump is not
+    /// something the operator can undo by looking away, so anything less is refused.
+    pub(crate) fn definition_response(
+        &mut self,
+        id: u64,
+        loc: Option<lsp::DefLocation>,
+        on_screen: bool,
+    ) -> bool {
+        let Some(ask) = self.bs().def_ask.clone() else {
+            return false;
+        };
+        // An answer to a press that has been replaced: the live request is still in
+        // flight, and this one would answer a question nobody is asking any more.
+        if ask.id != id {
+            return false;
+        }
+        let moved = self.bs().cursor != ask.pos || self.bs().edit_gen != ask.edit_gen;
+        // Spent either way: a refused answer is still an answer, and the deadline must
+        // not flash for a server that did reply.
+        self.bs_mut().def_ask = None;
+        if !on_screen || moved {
+            return false;
+        }
+        let Some(loc) = loc else {
+            self.flash("No definition found");
+            return true;
+        };
+        self.goto_location(loc, ask.pos);
+        true
+    }
+
+    /// The 3 s a blocking `M-.` used to spend holding the loop, kept as a deadline: a
+    /// server that answers nothing is reported with its own last line, which is the one
+    /// thing that tells a dead server from a slow one. Silence about a buffer nobody is
+    /// looking at is dropped without a flash.
+    fn definition_deadline(&mut self, on_screen: bool) -> bool {
+        let Some(ask) = self.bs().def_ask.clone() else {
+            return false;
+        };
+        if ask.sent.elapsed() < DEFINITION_DEADLINE {
+            return false;
+        };
+        let msg = match self.bs().lsp.as_ref() {
+            Some(l) => l.no_answer(),
+            None => "LSP: server did not respond in time".to_string(),
+        };
+        self.bs_mut().def_ask = None;
+        if !on_screen {
+            return false;
+        }
+        self.flash(&msg);
+        true
+    }
+
+    /// Esc backs out of a lookup in flight, and leaves the buffer exactly as it was.
+    pub(crate) fn cancel_definition_lookup(&mut self) -> bool {
+        if self.bs_mut().def_ask.take().is_none() {
+            return false;
+        }
+        self.flash("Cancelled: definition");
+        true
     }
 
     pub(crate) fn goto_location(&mut self, loc: lsp::DefLocation, from: Pos) {
@@ -4259,6 +4373,9 @@ impl Editor {
         if i >= self.buffers.len() {
             return;
         }
+        // A lookup asked in the buffer being left is over: the operator moved on, and its
+        // answer must not follow them into the next file.
+        self.bs_mut().def_ask = None;
         self.cur = i;
         self.highlight_dirty = true;
         self.completion_close();

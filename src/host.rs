@@ -35,6 +35,7 @@ impl Editor {
         dirty |= self.lsp_poll();
         dirty |= self.lsp_flush(now);
         self.completion_retry_poll();
+        dirty |= self.definition_poll();
         dirty |= self.exec_poll();
         dirty |= self.update_poll();
         // The bottom terminal's ptys: drained on every tick, so `ls` answers even when the operator

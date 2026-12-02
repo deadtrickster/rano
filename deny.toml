@@ -1,0 +1,56 @@
+# cargo-deny, the dependency check CI runs (`cargo deny check`).
+#
+# Without this file `cargo deny check` falls back to an empty allow-list and rejects
+# every crate in the tree, which is a check that means nothing. So the list below is
+# the set actually in `Cargo.lock` today, and nothing else: a dependency arriving under
+# a licence outside it fails the build and becomes a decision in a commit rather than a
+# line nobody read.
+
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+# An advisory against something in the lockfile is an error, not a warning. The
+# alternative - a list of ignores - is where this check goes to die, so anything that
+# has to be ignored says why, in the `informational` note, next to the advisory id.
+unmaintained = "workspace"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# A dependency must offer at least one of these. An `OR` is satisfied by any one of its
+# options, so `MIT OR Apache-2.0 OR LGPL-2.1-or-later` passes on MIT and the copyleft
+# rung is never the one taken; `Apache-2.0 WITH LLVM-exception` is spelled out because
+# that is what 27 crates in this tree (the rustc infrastructure ones) offer, and it is
+# not the same expression as `Apache-2.0`.
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "CC0-1.0",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+# Anything outside `allow` is refused: as of cargo-deny 0.22 that is the only behaviour,
+# which is why there is no `default` key here any more.
+# A crate whose `license` field cargo cannot parse is an error, not a guess. Two crates
+# in the tree still write `MIT/Apache-2.0` with a slash, which is not SPDX; they also
+# carry the standard expression, so this stays strict.
+confidence-threshold = 0.93
+
+[bans]
+# Two versions of one crate is normal in a graph this size (wasmtime alone pulls a
+# second `hashbrown`), so it is said rather than refused. It becomes a refusal the day
+# one of them is a semver-incompatible pair the linker has to resolve.
+multiple-versions = "warn"
+# `libc = "*"` would be a wildcard; none is here, and a new one should be noticed.
+wildcards = "deny"
+
+[sources]
+# Everything comes from crates.io. A git or path dependency outside this checkout is a
+# build a person cannot reproduce from the lockfile alone.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

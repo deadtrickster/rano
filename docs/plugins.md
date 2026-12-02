@@ -131,6 +131,14 @@ npm i -g assemblyscript && asc index.ts -o plugin.wasm --optimize --use abort=in
 The `--use abort` keeps AssemblyScript from importing `env.abort`, which no capability grants.
 Any language that emits wasm32 works.
 
+## Installing a script
+
+Put the `.wasm` in `$XDG_CONFIG_HOME/rano/scripts/` (else `~/.config/rano/scripts/`), beside
+`built-in/`. Startup loads every one of them, in name order, and loads them before the builtins,
+so a script of your own is asked about a file before the shipped one is. One that will not
+compile is reported once at startup and skipped: a broken script does not stop rano opening a
+file. What it may call is the config's `capabilities`, the same grant a builtin gets.
+
 ## The manual
 
 `C-g m` (or `M-x manual`) opens rano's manual, a builtin plugin (`examples/plugin-manual/`) that

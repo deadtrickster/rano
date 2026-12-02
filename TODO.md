@@ -166,8 +166,6 @@ Engine is wasmtime (decided). No file watching or mtime polling (decided).
   Measure `zbus` against a Unix socket with the same three messages first.
 - Ship the dired as a builtin. `builtin::ALL` (`src/builtin.rs:50`) has only `MANUAL` and `PDF`.
   The Rust `dirview` stays the fallback (decided).
-- Load `scripts/*.wasm` beside `built-in/`, in name order. Startup loads only `builtin::ALL`
-  (`src/editor.rs:3458`).
 
 ## Agent UI (`src/agent/tree_list.rs`)
 

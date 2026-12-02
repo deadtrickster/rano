@@ -4274,14 +4274,15 @@ impl Editor {
         let (top, bot) = match self.bs().mark {
             Some(mark) => {
                 let (a, b) = normalize(mark, self.bs().cursor);
-                // Only the rows the selection covers whole. A row the caret cut in half is
-                // not the row that was pointed at, and sorting it moves text nobody
-                // selected to a place outside the region.
+                // Only the rows the selection covers whole. The end is exclusive, so the
+                // caret sitting at a row's end is the same as sitting past it: a row cut in
+                // half at either end is not the row that was pointed at, and sorting it
+                // moves text nobody selected to a place outside the region.
                 let top = if a.col == 0 { a.row } else { a.row + 1 };
-                let bot = if b.col == 0 {
-                    b.row.saturating_sub(1)
-                } else {
+                let bot = if b.col > 0 && b.col >= self.bs().buf.line_len(b.row) {
                     b.row
+                } else {
+                    b.row.saturating_sub(1)
                 };
                 (top, bot)
             }

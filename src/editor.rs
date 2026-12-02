@@ -252,6 +252,9 @@ pub struct Editor {
     pub plugin: Option<crate::plugin::Plugin>,
     pub builtins: Vec<crate::plugin::Plugin>,
     pub(crate) plugin_note: Option<String>,
+    /// What the load-time probe said about the configured plugin's hooks, kept after the flash
+    /// has gone by: the figures an operator would otherwise have three seconds to catch.
+    pub plugin_probe: Vec<crate::plugin::Probe>,
     pub edit_override: bool,
     pub(crate) graphics_out: Vec<Vec<u8>>,
     pub(crate) clipboard_out: Option<String>,
@@ -442,6 +445,7 @@ impl Editor {
             plugin: None,
             builtins: Vec::new(),
             plugin_note: None,
+            plugin_probe: Vec::new(),
             edit_override: false,
             graphics_out: Vec::new(),
             clipboard_out: None,
@@ -594,9 +598,24 @@ impl Editor {
     }
 
     pub(crate) fn flash_with_note(&mut self, msg: &str) {
+        self.collect_plugin_notes();
         match self.plugin_note.take() {
             Some(note) => self.flash(&format!("{msg} — {note}")),
             None => self.flash(msg),
+        }
+    }
+
+    /// Pick up what the plugins have earned since the last look - a first slow call, a hook
+    /// stood down - so it rides on the next flash and is then gone, said once per session.
+    pub(crate) fn collect_plugin_notes(&mut self) {
+        for p in self.plugin.iter().chain(self.builtins.iter()) {
+            let Some(said) = p.take_note() else {
+                continue;
+            };
+            self.plugin_note = Some(match self.plugin_note.take() {
+                Some(old) => format!("{old}; {said}"),
+                None => said,
+            });
         }
     }
 
@@ -4053,13 +4072,10 @@ impl Editor {
     pub fn set_plugin(&mut self, path: &Path) {
         let caps = crate::plugin::Capabilities::from_names(&self.config.capabilities);
         match crate::plugin::Plugin::load_with(path, caps) {
-            Ok(p) => {
-                let said = p.summary();
-                self.plugin = Some(p);
-                self.flash(&format!("Plugin: {said}"));
-            }
+            Ok(p) => self.install_plugin(p),
             Err(e) => {
                 self.plugin = None;
+                self.plugin_probe.clear();
                 self.flash(&format!("Plugin {} not loaded: {e}", path.display()));
             }
         }
@@ -4076,16 +4092,31 @@ impl Editor {
         caps: crate::plugin::Capabilities,
     ) {
         match crate::plugin::Plugin::from_bytes_with(wasm, from.clone(), caps) {
-            Ok(p) => {
-                let said = p.summary();
-                self.plugin = Some(p);
-                self.flash(&format!("Plugin: {said}"));
-            }
+            Ok(p) => self.install_plugin(p),
             Err(e) => {
                 self.plugin = None;
+                self.plugin_probe.clear();
                 self.flash(&format!("Plugin {} not loaded: {e}", from.display()));
             }
         }
+    }
+
+    /// Install a loaded plugin, probing each of its text hooks first: the time, the ms-per-MiB
+    /// rate and the fuel are said at load, where a slow hook is still something to go and fix
+    /// rather than something a save has discovered the hard way. A hook that traps on the
+    /// probe's text says so in its own line and is installed anyway - a hook is never a
+    /// precondition.
+    fn install_plugin(&mut self, p: crate::plugin::Plugin) {
+        let probes = p.probe();
+        let said = p.summary();
+        let measured: Vec<String> = probes.iter().map(crate::plugin::Probe::line).collect();
+        self.plugin_probe = probes;
+        self.plugin = Some(p);
+        self.flash(&if measured.is_empty() {
+            format!("Plugin: {said}")
+        } else {
+            format!("Plugin: {said} - {}", measured.join("; "))
+        });
     }
 
     /// A file, read through the open hook — the one place a file's text enters

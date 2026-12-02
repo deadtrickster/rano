@@ -167,10 +167,6 @@ After the swap:
 
 Engine is wasmtime (decided). No file watching or mtime polling (decided).
 
-- Load-time probe: call each hook once on 64 KiB, print time, ms/MiB and fuel, `SLOW` above
-  250 ms/MiB. `Plugin::last_fuel` (`src/plugin.rs:297`) is recorded but unused.
-- Per-call counters: flag a call over 50 ms once per session per hook, disable the hook after 3.
-  The counter survives a reload. Never fail a save on slowness.
 - `M-x plugin-reload` (`src/commands.rs` has no plugin command): read, compile, probe, then swap.
   On failure keep the old module and say so once.
 - Bus service, config `bus = true`: name `dev.rano.Editor`, object `/dev/rano/Editor`, interface

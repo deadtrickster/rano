@@ -3585,6 +3585,75 @@ fn closing_a_buffer_stops_its_running_command() {
     wait_until_gone(pid);
 }
 
+/// A command asked for in one buffer lands in that buffer even after the operator switches
+/// away. The poll read only the current buffer, so the output never arrived and the job sat
+/// in the slot holding a pipe nobody was reading.
+#[test]
+fn a_command_lands_in_the_buffer_it_was_asked_for() {
+    let mut ed = named_buffers(&["/tmp/rano_exec_bg0", "/tmp/rano_exec_bg1"]);
+    ed.do_exec("printf landed");
+    ed.cur = 1;
+    poll_until(&mut ed, |ed| ed.buffers[0].exec_job.is_none());
+    assert!(
+        ed.buffers[0].buf.text().contains("landed"),
+        "buffer 0 got its output: {:?}",
+        ed.buffers[0].buf.text()
+    );
+    assert!(
+        !ed.buffers[1].buf.text().contains("landed"),
+        "the buffer on screen was not written into: {:?}",
+        ed.buffers[1].buf.text()
+    );
+    assert_eq!(ed.cur, 1, "the poll left the operator where they were");
+}
+
+/// Why `do_exec` polls its own buffer rather than every one: a background buffer's
+/// finished job answers `true`, the drain is skipped, and the command this buffer just
+/// finished is dropped anyway.
+#[test]
+fn replacing_a_finished_exec_collects_its_own_buffer_when_another_lands() {
+    let mut ed = named_buffers(&["/tmp/rano_exec_own0", "/tmp/rano_exec_own1"]);
+    // `sh` is gone but the backgrounded `sleep` holds its stdout, so this buffer's job
+    // stays uncollectable for a moment.
+    ed.do_exec("printf held; sleep 0.5 &");
+    ed.cur = 1;
+    ed.do_exec("printf other");
+    wait_child_exited(&mut ed);
+    ed.cur = 0;
+    wait_child_exited(&mut ed);
+    ed.do_exec("printf next");
+    assert!(
+        lines(&ed).iter().any(|l| l == "held"),
+        "this buffer's finished command landed: {:?}",
+        lines(&ed)
+    );
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    ed.cur = 1;
+    assert!(
+        lines(&ed).iter().any(|l| l == "other"),
+        "and so did the background one's: {:?}",
+        lines(&ed)
+    );
+}
+
+/// Esc stops the command of the buffer you are in, not one you switched away from. A job
+/// in a background buffer is stopped by closing that buffer or by its own deadline.
+#[test]
+fn esc_in_another_buffer_leaves_a_background_job_running() {
+    let mut ed = named_buffers(&["/tmp/rano_exec_bg0", "/tmp/rano_exec_bg1"]);
+    ed.do_exec("sleep 30");
+    let pid = ed.buffers[0].exec_job.as_ref().expect("a job").child.id();
+    ed.cur = 1;
+    assert!(!ed.stop_running_command(), "nothing to stop here");
+    assert!(ed.buffers[0].exec_job.is_some(), "the job keeps running");
+    ed.cur = 0;
+    assert!(
+        ed.stop_running_command(),
+        "and it stops from its own buffer"
+    );
+    wait_until_gone(pid);
+}
+
 // `[keys]` in config.toml: what parses, what is refused, and what is said.
 
 /// A `[keys]` line against a SHARED host row is refused — by its parsed keys, so another

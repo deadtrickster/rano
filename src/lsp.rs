@@ -388,7 +388,17 @@ fn write_message(w: &mut dyn Write, value: &Value) -> std::io::Result<()> {
     w.flush()
 }
 
-fn read_message(r: &mut dyn BufRead) -> Option<Value> {
+/// The largest message a server may claim. `Content-Length` is the server's word for how
+/// much to allocate, and one absurd number is an out-of-memory abort rather than a refused
+/// message. The biggest answer a real server sends - a completion list, a diagnostics sweep
+/// of a whole crate - is a few megabytes.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// One framed message. `None` means the stream is over or cannot be trusted, and the
+/// reader's loop treats both the same way: the server is done. `log` carries the reason
+/// when the reason is the server's own framing, which is the one case where silence and a
+/// broken server look identical from here.
+fn read_message(r: &mut dyn BufRead, log: &Arc<Mutex<ServerLog>>) -> Option<Value> {
     let mut content_length: Option<usize> = None;
     loop {
         let mut line = String::new();
@@ -402,6 +412,15 @@ fn read_message(r: &mut dyn BufRead) -> Option<Value> {
         }
     }
     let len = content_length?;
+    if len > MAX_MESSAGE_BYTES {
+        if let Ok(mut l) = log.lock() {
+            l.record(&format!(
+                "server claimed a {len}-byte message, over the {} MiB rano will read: giving up on it",
+                MAX_MESSAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        return None;
+    }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).ok()?;
     let v = serde_json::from_slice(&buf).ok()?;
@@ -640,7 +659,7 @@ fn spawn_reader(
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        while let Some(v) = read_message(&mut reader) {
+        while let Some(v) = read_message(&mut reader, &log) {
             let method = v.get("method").and_then(|m| m.as_str());
             let id = v.get("id").and_then(|i| i.as_u64());
             match (method, id) {
@@ -1110,10 +1129,32 @@ mod tests {
         wire.extend_from_slice(&bytes);
 
         let mut reader = std::io::BufReader::new(&wire[..]);
-        let parsed = read_message(&mut reader).unwrap();
+        let parsed = read_message(&mut reader, &Arc::new(Mutex::new(ServerLog::new()))).unwrap();
         assert_eq!(parsed["id"], 7);
         assert_eq!(parsed["method"], "x");
         assert_eq!(parsed["n"], 3);
+    }
+
+    /// A `Content-Length` is the server's word for how much to allocate. One absurd number
+    /// used to be believed: the reader allocated it, which on a box that will not grant the
+    /// mapping is an abort, and on one that will is a silent nothing.
+    #[test]
+    fn an_absurd_content_length_is_refused_and_said() {
+        let log = Arc::new(Mutex::new(ServerLog::new()));
+        let wire = b"Content-Length: 1099511627776\r\n\r\n";
+        let mut reader = std::io::BufReader::new(&wire[..]);
+        assert!(read_message(&mut reader, &log).is_none());
+        let said = log
+            .lock()
+            .unwrap()
+            .tail
+            .last()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            said.contains("1099511627776"),
+            "the reader says what it refused: {said}"
+        );
     }
 
     /// The raw log keeps one handle: the second line goes through the file the first

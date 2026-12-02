@@ -19,8 +19,7 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - One table each for prompt submit and prompt answer; drop both `_ => {}` arms in `src/prompt.rs`.
 - Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:310`).
 - An undo budget in bytes, not only 500 steps (`src/editor.rs:936`).
-- Cap the tail window for a newline-free file (`src/loader.rs:234`) and LSP `Content-Length`
-  (`src/lsp.rs:266`); notice a dead LSP server.
+- Cap the tail window for a newline-free file (`src/loader.rs:234`); notice a dead LSP server.
 - Run `cargo test` in the release job, and the ignored `tests/stale_range_sweep.rs` in CI.
 - Wall-clock test budgets (2 s, 10 s) fail under a 32-way parallel `cargo test`; they pass alone.
 

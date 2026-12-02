@@ -104,9 +104,13 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   `begin_action` (`:1338`) and `current_after` (`:1418`). About 31 ms of a 33.5 ms keystroke on a
   20.9 MB single row. Store `(row, char_range, text)` deltas. `coalesce_kind` tests "both steps
   touched one row". Add a property test first: N random edits, undo all, byte-identical.
-- The wrap prefix (`src/bufstate.rs:84`) is re-summed from the edited row down on every edit in
-  `ensure_wrap_prefix` (`src/editor.rs:697`), 1.7 ms at 2.6M rows. Use a Fenwick tree read by
-  `buf_row_of_visual`, `seg_count` and the renderer, or turn wrap off above a row cap.
+- The wrap prefix (`src/bufstate.rs:78`) was re-summed from the edited row down on every edit in
+  `ensure_wrap_prefix` (`src/editor.rs:703`), on every keystroke. Done: `WrapPrefix`
+  (`src/wrapidx.rs`) is a Fenwick tree over the per-row segment counts, so one edited row is a point
+  update, and the total, the sum at a row and the row a visual row falls in are O(log rows). The
+  full rebuild is still O(rows), and turning wrap off drops the table, because nothing keeps it
+  current while wrap is off. Reconciled the row's "1.7 ms at 2.6M rows" with `bench::wrap_table_cost`:
+  15.1 ms from the middle of the file, where the loop actually ran from.
 - Windowed highlight edges are approximate: a construct opening above the window is coloured as
   if it opened inside it (`src/syntax.rs:1438`). Margins 200 rows / 4,000 cols
   (`src/editor.rs:989`). Undecided: accept with a status note, widen backwards until the first row

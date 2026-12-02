@@ -634,7 +634,7 @@ impl Editor {
             // Scroll counts visual rows; the cursor's visual row must stay in.
             self.ensure_wrap_prefix();
             let bs = self.bs();
-            let total = bs.wrap_prefix.last().copied().unwrap_or(0);
+            let total = bs.wrap_prefix.total();
             let max_scroll = total.saturating_sub(text_h);
             let cv = self.visual_pos(bs.cursor);
             let mut scroll = bs.scroll.min(max_scroll);
@@ -721,6 +721,17 @@ impl Editor {
     /// changed; an edit that names its one changed row re-scans only that row.
     pub(crate) fn ensure_wrap_prefix(&mut self) {
         if !self.wrap {
+            // Nothing maintains the table while wrap is off, so an edit made now would leave the
+            // incremental paths extending a table of rows that no longer match. Dropping it once
+            // is O(rows) and the next build reuses the allocation.
+            let bs = self.bs_mut();
+            if !bs.wrap_rows.is_empty() {
+                bs.wrap_rows.clear();
+                bs.wrap_prefix.clear();
+                bs.wrap_lines = 0;
+                bs.wrap_dirty_row = None;
+                bs.wrap_extend_from = None;
+            }
             return;
         }
         let vw = self.view_w();
@@ -743,14 +754,11 @@ impl Editor {
             if usable {
                 let bs = self.bs_mut();
                 bs.wrap_rows.truncate(k);
-                bs.wrap_prefix.truncate(k + 1);
+                bs.wrap_prefix.truncate(k);
                 for r in k..n {
                     let row_wrap = Self::row_wrap_of_line(bs.buf.row(r), tw, vw);
-                    let segs = match &row_wrap.segs {
-                        Some(s) => s.len(),
-                        None => bs.buf.row(r).len().div_ceil(vw).max(1),
-                    };
-                    bs.wrap_prefix.push(bs.wrap_prefix[r] + segs);
+                    let segs = Self::segs_of(&row_wrap, vw);
+                    bs.wrap_prefix.push(segs);
                     bs.wrap_rows.push(row_wrap);
                 }
                 bs.wrap_key = key;
@@ -767,36 +775,27 @@ impl Editor {
             && row < n
         {
             let row_wrap = Self::row_wrap_of_line(self.bs().buf.row(row), tw, vw);
+            let segs = Self::segs_of(&row_wrap, vw);
             let bs = self.bs_mut();
             bs.wrap_rows[row] = row_wrap;
-            // Re-sum from the edited row to the end: pure arithmetic.
-            for i in row..n {
-                let segs = match &bs.wrap_rows[i].segs {
-                    Some(s) => s.len(),
-                    None => bs.buf.row(i).len().div_ceil(vw).max(1),
-                };
-                bs.wrap_prefix[i + 1] = bs.wrap_prefix[i] + segs;
-            }
+            // One row moved, so one entry moves: the tree takes it in O(log rows), where
+            // the table this replaced re-summed every row below the edit.
+            bs.wrap_prefix.set(row, segs);
             bs.wrap_key = key;
             bs.wrap_dirty_row = None;
             bs.wrap_extend_from = None;
             return;
         }
         // The full rebuild: rows moved, or the edit could not name its row.
-        let mut prefix = Vec::with_capacity(n + 1);
+        let mut segs = Vec::with_capacity(n);
         let mut rows = Vec::with_capacity(n);
-        prefix.push(0);
         for line in self.bs().buf.rows() {
             let row_wrap = Self::row_wrap_of_line(line, tw, vw);
-            let segs = match &row_wrap.segs {
-                Some(s) => s.len(),
-                None => line.len().div_ceil(vw).max(1),
-            };
-            prefix.push(*prefix.last().unwrap() + segs);
+            segs.push(Self::segs_of(&row_wrap, vw));
             rows.push(row_wrap);
         }
         let bs = self.bs_mut();
-        bs.wrap_prefix = prefix;
+        bs.wrap_prefix.rebuild(segs);
         bs.wrap_rows = rows;
         bs.wrap_key = key;
         bs.wrap_lines = n;
@@ -822,6 +821,35 @@ impl Editor {
             segs: Some(width::segments(line, tab_width, view_w)),
             w: width::width(line, tab_width),
         }
+    }
+
+    /// The visual rows one row spans: the segment count, or for a simple row its own width
+    /// affine-wrapped. `row_wrap_of_line` stored that width as the character count, which is the
+    /// `len()` the summed table read, so nothing here has to touch the row's text again.
+    fn segs_of(row_wrap: &RowWrap, view_w: usize) -> usize {
+        match &row_wrap.segs {
+            Some(segs) => segs.len(),
+            None => row_wrap.w.div_ceil(view_w).max(1),
+        }
+    }
+
+    /// The whole-table build the incremental paths replaced, kept as the reference the table is
+    /// differential-tested against: one pass, one sum per row from the row's own text.
+    #[cfg(test)]
+    pub(crate) fn wrap_prefix_reference(&self) -> Vec<usize> {
+        let vw = self.view_w();
+        let tw = self.tab_width.max(1);
+        let mut prefix = Vec::with_capacity(self.bs().buf.row_count() + 1);
+        prefix.push(0);
+        for line in self.bs().buf.rows() {
+            let row_wrap = Self::row_wrap_of_line(line, tw, vw);
+            let segs = match &row_wrap.segs {
+                Some(s) => s.len(),
+                None => line.len().div_ceil(vw).max(1),
+            };
+            prefix.push(*prefix.last().unwrap() + segs);
+        }
+        prefix
     }
 
     fn row_wrap(&self, r: usize) -> Option<&RowWrap> {
@@ -915,7 +943,7 @@ impl Editor {
     pub(crate) fn visual_pos(&self, p: Pos) -> usize {
         let bs = self.bs();
         let r = p.row.min(bs.buf.row_count().saturating_sub(1));
-        bs.wrap_prefix.get(r).copied().unwrap_or(0) + self.seg_of_col(r, p.col)
+        bs.wrap_prefix.at(r).unwrap_or(0) + self.seg_of_col(r, p.col)
     }
 
     pub(crate) fn buf_row_of_visual(&self, v: usize) -> (usize, usize) {
@@ -923,18 +951,16 @@ impl Editor {
         if bs.wrap_prefix.is_empty() {
             return (0, 0);
         }
-        let total = bs.wrap_prefix.last().copied().unwrap_or(0);
+        let total = bs.wrap_prefix.total();
         let v = v.min(total.saturating_sub(1));
-        // wrap_prefix is strictly increasing, so the search is exact.
-        let r = match bs.wrap_prefix.binary_search(&v) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
+        // Every row spans at least one visual row, so the table is strictly increasing and the
+        // search is exact.
+        let r = bs.wrap_prefix.find(v);
         // Clamped to the table too: a stale caller gets a sane row, not one past the end.
         let r = r
             .min(bs.buf.row_count().saturating_sub(1))
             .min(bs.wrap_prefix.len().saturating_sub(2));
-        (r, v - bs.wrap_prefix[r])
+        (r, v - bs.wrap_prefix.at(r).unwrap_or(0))
     }
 
     /// Wait until the buffer has `p.row`, then put the cursor there and centre
@@ -954,7 +980,7 @@ impl Editor {
         self.ensure_wrap_prefix();
         let text_h = self.text_h;
         let cv = self.visual_pos(self.bs().cursor);
-        let total = self.bs().wrap_prefix.last().copied().unwrap_or(0);
+        let total = self.bs().wrap_prefix.total();
         let half = text_h / 2;
         let max_scroll = total.saturating_sub(text_h);
         let bs = self.bs_mut();
@@ -2051,7 +2077,7 @@ impl Editor {
         // With wrap on, the pane row is a visual row.
         let (row, seg) = if self.wrap {
             let v = pane_row as usize - 1 + bs.scroll;
-            let total = bs.wrap_prefix.last().copied().unwrap_or(0);
+            let total = bs.wrap_prefix.total();
             if v >= total {
                 return None;
             }
@@ -2336,11 +2362,7 @@ impl Editor {
         if self.wrap {
             // The table is built by the frame; reading it stale only ever under-reports by the
             // rows not yet measured, which the next frame corrects.
-            bs.wrap_prefix
-                .last()
-                .copied()
-                .unwrap_or(0)
-                .max(bs.buf.row_count())
+            bs.wrap_prefix.total().max(bs.buf.row_count())
         } else {
             bs.buf.row_count()
         }
@@ -2393,7 +2415,7 @@ impl Editor {
         if self.wrap {
             // Scroll in visual rows; the cursor is pinned at that edge's row start/end.
             self.ensure_wrap_prefix();
-            let total = self.bs().wrap_prefix.last().copied().unwrap_or(0);
+            let total = self.bs().wrap_prefix.total();
             let max_scroll = total.saturating_sub(text_h);
             let scroll = (self.bs().scroll as i64 + delta).clamp(0, max_scroll as i64) as usize;
             let cv = self.visual_pos(self.bs().cursor);
@@ -2939,7 +2961,7 @@ impl Editor {
     pub(crate) fn move_down(&mut self) {
         if self.wrap {
             let bs = self.bs();
-            let total = bs.wrap_prefix.last().copied().unwrap_or(0);
+            let total = bs.wrap_prefix.total();
             let cv = self.visual_pos(bs.cursor);
             if cv + 1 < total {
                 self.goto_visual_row(cv + 1);
@@ -2993,7 +3015,7 @@ impl Editor {
     pub(crate) fn page_down(&mut self, text_h: usize) {
         let step = text_h.saturating_sub(1).max(1);
         if self.wrap {
-            let total = self.bs().wrap_prefix.last().copied().unwrap_or(0);
+            let total = self.bs().wrap_prefix.total();
             let cv = self.visual_pos(self.bs().cursor);
             self.goto_visual_row((cv + step).min(total.saturating_sub(1)));
             return;

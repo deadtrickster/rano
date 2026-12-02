@@ -119,6 +119,9 @@ mod search_ctrl;
 pub mod send_ctrl;
 mod todo_ctrl;
 pub mod ui;
+// The visual-row index under soft wrap, named `crate::WrapPrefix` by the state that holds it.
+mod wrapidx;
+pub use wrapidx::WrapPrefix;
 
 /// A path with a leading `~` made absolute against `$HOME` — the way every prompt reads one, and
 /// what a host needs when it hands rano a path a person typed.

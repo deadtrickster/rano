@@ -2063,3 +2063,185 @@ fn indent_detection_cost() {
     );
     println!();
 }
+
+/// The visual-row table's three costs at 2.6M rows, each beside the shape the tree gives it as a
+/// `WrapPrefix`: the summed `Vec` it replaced is kept here, so the before is measured on the same
+/// buffer in the same process. The row measuring (`row_wrap_of_line`) is untouched by the tree, so
+/// only the table's own arithmetic is timed.
+#[test]
+#[ignore = "performance measurement; run explicitly with --ignored --nocapture"]
+fn wrap_table_cost() {
+    /// The table this replaced: one `usize` per row, summed left to right.
+    fn build_vec(segs: &[usize]) -> Vec<usize> {
+        let mut prefix = Vec::with_capacity(segs.len() + 1);
+        prefix.push(0);
+        for s in segs {
+            prefix.push(*prefix.last().unwrap() + s);
+        }
+        prefix
+    }
+
+    /// `ensure_wrap_prefix`'s one-edited-row path before the tree: re-sum from the edited row to
+    /// the end, reading each row's own text for a simple row's width.
+    fn resum(
+        prefix: &mut [usize],
+        wrap_rows: &[crate::RowWrap],
+        buf: &Buffer,
+        vw: usize,
+        row: usize,
+    ) {
+        for i in row..wrap_rows.len() {
+            let segs = match &wrap_rows[i].segs {
+                Some(s) => s.len(),
+                None => buf.row(i).len().div_ceil(vw).max(1),
+            };
+            prefix[i + 1] = prefix[i] + segs;
+        }
+    }
+
+    /// The least of five samples: contention only ever makes a sample slower.
+    fn least<F: FnMut()>(mut f: F) -> u128 {
+        let mut best = u128::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            f();
+            best = best.min(t.elapsed().as_nanos());
+        }
+        best
+    }
+
+    const ROWS: usize = 2_600_000;
+    // Short lines, and a long one every seventh row, so the table is not a table of ones.
+    let text: String = (0..ROWS)
+        .map(|i| {
+            let body = if i % 7 == 0 {
+                "y".repeat(200)
+            } else {
+                "x".repeat(i % 40)
+            };
+            format!("line {i} {body}\n")
+        })
+        .collect();
+    let mut e = Editor::new(
+        Buffer::from_text(&text, None, crate::encoding::Encoding::Utf8),
+        config::Config::default(),
+    );
+    e.text_w = 120;
+    e.text_h = 36;
+    e.show_line_numbers = false;
+    e.ensure_wrap_prefix();
+    let vw = e.view_w();
+    let rows = e.bs().buf.row_count();
+    assert_eq!(rows, ROWS, "the fixture");
+    let segs: Vec<usize> = e
+        .bs()
+        .wrap_rows
+        .iter()
+        .map(|w| match &w.segs {
+            Some(s) => s.len(),
+            None => w.w.div_ceil(vw).max(1),
+        })
+        .collect();
+    let mut tree = crate::WrapPrefix::default();
+    tree.rebuild(segs.iter().copied());
+    let mut prefix = build_vec(&segs);
+    assert!(segs.iter().any(|s| *s > 1), "some rows wrap");
+
+    // One row edited, mid-document, which is what a keystroke costs the table.
+    let row = rows / 2;
+    let t_resum = least(|| {
+        resum(&mut prefix, &e.bs().wrap_rows, &e.bs().buf, vw, row);
+        std::hint::black_box(&prefix);
+    });
+    let t_set = least(|| {
+        tree.set(row, 1 + segs[row] % 3);
+        std::hint::black_box(&tree);
+    });
+    tree.set(row, segs[row]);
+    assert_eq!(tree.snapshot(), build_vec(&segs), "the set paths agree");
+
+    // The whole one-row path through the editor, measuring the row included.
+    let t_editor = least(|| {
+        let bs = e.bs_mut();
+        bs.edit_gen = bs.edit_gen.wrapping_add(1);
+        bs.wrap_dirty_row = Some(row);
+        e.ensure_wrap_prefix();
+        std::hint::black_box(e.bs().wrap_prefix.total());
+    });
+
+    // The full rebuild of the table alone, from the same segment counts.
+    let t_full_vec = least(|| {
+        std::hint::black_box(build_vec(&segs));
+    });
+    let t_full_tree = least(|| {
+        tree.rebuild(segs.iter().copied());
+        std::hint::black_box(&tree);
+    });
+    // And the whole full-rebuild path through the editor, measuring every row included: the
+    // figure a person pays after Enter or a paste, where the table is the small part.
+    let t_full_editor = least(|| {
+        let bs = e.bs_mut();
+        bs.edit_gen = bs.edit_gen.wrapping_add(1);
+        bs.wrap_dirty_row = None;
+        bs.wrap_lines = 0;
+        e.ensure_wrap_prefix();
+        std::hint::black_box(e.bs().wrap_prefix.total());
+    });
+
+    // An append: the last 10,000 rows arriving, the loader's path.
+    let tail = &segs[rows - 10_000..];
+    let mut vec_table = prefix.clone();
+    let t_append_vec = least(|| {
+        vec_table.truncate(rows - 10_000 + 1);
+        for s in tail {
+            vec_table.push(*vec_table.last().unwrap() + s);
+        }
+        std::hint::black_box(&vec_table);
+    });
+    let t_append_tree = least(|| {
+        tree.truncate(rows - 10_000);
+        for s in tail {
+            tree.push(*s);
+        }
+        std::hint::black_box(&tree);
+    });
+
+    let ms = |ns: u128| ns as f64 / 1e6;
+    println!("\nwrap table — {rows} rows, view width {vw}\n");
+    println!(
+        "{:<44} {:>10}",
+        "one row edited, the re-sum it was",
+        ms(t_resum)
+    );
+    println!("{:<44} {:>10}", "one row edited, the tree", ms(t_set));
+    println!(
+        "{:<44} {:>10}",
+        "one row edited, whole editor path",
+        ms(t_editor)
+    );
+    println!("{:<44} {:>10}", "full rebuild, summed Vec", ms(t_full_vec));
+    println!("{:<44} {:>10}", "full rebuild, the tree", ms(t_full_tree));
+    println!(
+        "{:<44} {:>10}",
+        "10,000 appended, summed Vec",
+        ms(t_append_vec)
+    );
+    println!(
+        "{:<44} {:>10}",
+        "10,000 appended, the tree",
+        ms(t_append_tree)
+    );
+    println!(
+        "{:<44} {:>10}",
+        "full rebuild, whole editor path",
+        ms(t_full_editor)
+    );
+    println!();
+    println!(
+        "{:<44} {:>10.1}x",
+        "one edited row, summed / tree",
+        ms(t_resum) / ms(t_set).max(f64::MIN_POSITIVE)
+    );
+    // The answers must still agree, or the numbers above are about different tables.
+    assert_eq!(tree.snapshot(), vec_table, "the append paths agree");
+}

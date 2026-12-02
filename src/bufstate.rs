@@ -12,6 +12,7 @@ use crate::exec;
 use crate::lsp;
 use crate::search_ctrl::SearchState;
 use crate::syntax;
+use crate::wrapidx::WrapPrefix;
 
 /// Soft-wrap segment starts for a non-simple row: `(char index, display column)`
 /// per segment, so callers need not recompute `seg * view_w`.
@@ -72,9 +73,9 @@ pub struct BufferState {
     pub(crate) line_count: Option<crate::linecount::LineCountJob>,
     /// Horizontal scroll of the text window, in display cols; always 0 with wrap on.
     pub scroll_x: usize,
-    /// Soft-wrap visual-row table (M-\): `wrap_prefix[r]` is the visual row where
+    /// Soft-wrap visual-row table (M-\): `wrap_prefix.at(r)` is the visual row where
     /// buffer row `r` begins. Valid only while `wrap_key` matches (edit_gen, view_w).
-    pub wrap_prefix: Vec<usize>,
+    pub wrap_prefix: WrapPrefix,
     /// Per-row wrap geometry, built in the same pass and with the same freshness key
     /// as `wrap_prefix`.
     pub(crate) wrap_rows: Vec<RowWrap>,
@@ -179,7 +180,7 @@ impl BufferState {
             lines_before: Some(0),
             line_count: None,
             scroll_x: 0,
-            wrap_prefix: Vec::new(),
+            wrap_prefix: WrapPrefix::default(),
             wrap_rows: Vec::new(),
             wrap_key: (0, 0),
             wrap_lines: 0,

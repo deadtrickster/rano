@@ -5242,7 +5242,7 @@ fn wrap_table_and_motion_handle_wide_characters() {
     ed.text_w = 4;
     ed.ensure_wrap_prefix();
     assert_eq!(
-        ed.bs().wrap_prefix,
+        ed.bs().wrap_prefix.snapshot(),
         vec![0, 3, 4],
         "10 columns / 4 per row = 3 visual rows"
     );
@@ -5314,7 +5314,7 @@ fn wrap_prefix_counts_visual_rows() {
     ed.show_line_numbers = false;
     ed.text_w = 10;
     ed.ensure_wrap_prefix();
-    assert_eq!(ed.bs().wrap_prefix, vec![0, 3, 4, 6]);
+    assert_eq!(ed.bs().wrap_prefix.snapshot(), vec![0, 3, 4, 6]);
     assert_eq!(ed.visual_pos(Pos { row: 0, col: 0 }), 0);
     assert_eq!(ed.visual_pos(Pos { row: 0, col: 9 }), 0);
     assert_eq!(ed.visual_pos(Pos { row: 0, col: 10 }), 1);
@@ -5335,12 +5335,12 @@ fn wrap_prefix_rebuilds_on_edit() {
     ed.show_line_numbers = false;
     ed.text_w = 5;
     ed.ensure_wrap_prefix();
-    assert_eq!(ed.bs().wrap_prefix, vec![0, 1]);
+    assert_eq!(ed.bs().wrap_prefix.snapshot(), vec![0, 1]);
     ed.bs_mut().cursor = Pos { row: 0, col: 4 };
     ed.insert_char('b'); // "aaaab" — 5 cols, still one visual row
     ed.insert_char('c'); // "aaaabc" — 6 cols, two visual rows
     ed.ensure_wrap_prefix();
-    assert_eq!(ed.bs().wrap_prefix, vec![0, 2]);
+    assert_eq!(ed.bs().wrap_prefix.snapshot(), vec![0, 2]);
 }
 
 // ---------- the command line ----------
@@ -5597,7 +5597,7 @@ fn no_position_leaves_the_editor_alone() {
 #[test]
 fn the_extended_wrap_table_agrees_with_a_full_rebuild() {
     // The loader appends rows and the table is extended, not rebuilt: drive both
-    // paths over the same appends and compare.
+    // paths over the same appends and compare, against the summed table too.
     let mut ed = test_ed("seed");
     ed.show_line_numbers = false;
     ed.text_w = 12;
@@ -5616,8 +5616,13 @@ fn the_extended_wrap_table_agrees_with_a_full_rebuild() {
         ed.bs_mut().wrap_extend_from = Some(if was <= 1 { 0 } else { was });
         ed.bs_mut().edit_gen = ed.bs().edit_gen.wrapping_add(1);
         ed.ensure_wrap_prefix();
-        let extended_prefix = ed.bs().wrap_prefix.clone();
+        let extended_prefix = ed.bs().wrap_prefix.snapshot();
         let extended_rows = ed.bs().wrap_rows.clone();
+        assert_eq!(
+            extended_prefix,
+            ed.wrap_prefix_reference(),
+            "batch {batch}: the extended table disagrees with a full rebuild"
+        );
 
         // Now the same buffer, forced down the full-rebuild path.
         ed.bs_mut().wrap_extend_from = None;
@@ -5625,9 +5630,9 @@ fn the_extended_wrap_table_agrees_with_a_full_rebuild() {
         ed.bs_mut().wrap_dirty_row = None;
         ed.ensure_wrap_prefix();
         assert_eq!(
-            ed.bs().wrap_prefix,
+            ed.bs().wrap_prefix.snapshot(),
             extended_prefix,
-            "batch {batch}: the extended table disagrees with a full rebuild"
+            "batch {batch}: the rebuilt table disagrees with the extended one"
         );
         assert_eq!(
             ed.bs().wrap_rows,
@@ -5658,19 +5663,255 @@ fn the_incremental_wrap_table_agrees_with_a_full_rebuild() {
             ed.insert_char('y');
         }
         ed.ensure_wrap_prefix();
-        let incremental = ed.bs().wrap_prefix.clone();
+        let incremental = ed.bs().wrap_prefix.snapshot();
         let rows = ed.bs().wrap_rows.clone();
+        assert_eq!(
+            incremental,
+            ed.wrap_prefix_reference(),
+            "row {row}: one edited row moved another row's visual row"
+        );
         // The same buffer, forced down the full-rebuild path.
         ed.bs_mut().wrap_dirty_row = None;
         ed.bs_mut().wrap_lines = 0;
         ed.ensure_wrap_prefix();
         assert_eq!(
-            ed.bs().wrap_prefix,
+            ed.bs().wrap_prefix.snapshot(),
             incremental,
             "row {row}: the incremental table disagrees with a full rebuild"
         );
         assert_eq!(ed.bs().wrap_rows, rows, "row {row}: row geometry differs");
     }
+}
+
+/// Everything the table answers, after every kind of edit there is, against the whole-table
+/// build: a keystroke in one row, an insert, a removal, a multi-row splice, the loader's append,
+/// a width change, wrap off and on, and an undo.
+#[test]
+fn the_wrap_table_answers_what_a_full_rebuild_answers() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as Runner, TestRunner};
+
+    /// Rows a buffer can hold: empty, plain, long enough to wrap, wide, and tabbed.
+    fn a_row() -> impl Strategy<Value = Vec<char>> {
+        prop_oneof![
+            Just(Vec::new()),
+            (0..24usize).prop_map(|n| vec!['a'; n]),
+            (0..10usize).prop_map(|n| vec!['x'; n * 7]),
+            (0..6usize).prop_map(|n| vec!['中'; n]),
+            (0..8usize).prop_map(|n| {
+                let mut row = vec!['\t'];
+                row.extend(vec!['b'; n]);
+                row
+            }),
+        ]
+    }
+
+    /// One thing a person can do to a buffer, and the row in it they do it at.
+    #[derive(Debug, Clone)]
+    enum Op {
+        Type(usize, char),
+        Backspace(usize),
+        Newline(usize),
+        SetRow(usize, Vec<char>),
+        InsertRow(usize, Vec<char>),
+        RemoveRow(usize),
+        Splice(usize, usize),
+        Append(Vec<Vec<char>>),
+        Width(usize),
+        ToggleWrap,
+        Undo,
+    }
+
+    fn an_op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0..12usize, prop_oneof![Just('q'), Just('中'), Just('\t')])
+                .prop_map(|(row, ch)| Op::Type(row, ch)),
+            (0..12usize).prop_map(Op::Backspace),
+            (0..12usize).prop_map(Op::Newline),
+            (0..12usize, a_row()).prop_map(|(row, chars)| Op::SetRow(row, chars)),
+            (0..12usize, a_row()).prop_map(|(row, chars)| Op::InsertRow(row, chars)),
+            (0..12usize).prop_map(Op::RemoveRow),
+            (0..12usize, 0..12usize).prop_map(|(a, b)| Op::Splice(a, b)),
+            prop::collection::vec(a_row(), 1..4).prop_map(Op::Append),
+            (1..30usize).prop_map(Op::Width),
+            Just(Op::ToggleWrap),
+            Just(Op::Undo),
+        ]
+    }
+
+    fn apply(ed: &mut Editor, op: &Op) {
+        let n = ed.bs().buf.row_count();
+        let at = |x: usize| if n == 0 { 0 } else { x % n };
+        match op {
+            Op::Type(row, ch) => {
+                let p = ed.bs().buf.clamp(Pos {
+                    row: at(*row),
+                    col: usize::MAX,
+                });
+                ed.bs_mut().cursor = p;
+                ed.insert_char(*ch);
+            }
+            Op::Backspace(row) => {
+                let p = ed.bs().buf.clamp(Pos {
+                    row: at(*row),
+                    col: usize::MAX,
+                });
+                ed.bs_mut().cursor = p;
+                ed.backspace();
+            }
+            Op::Newline(row) => {
+                let p = ed.bs().buf.clamp(Pos {
+                    row: at(*row),
+                    col: usize::MAX,
+                });
+                ed.bs_mut().cursor = p;
+                ed.newline();
+            }
+            Op::SetRow(row, chars) => {
+                let row = at(*row);
+                ed.bs_mut().buf.set_row(row, chars.clone());
+                ed.edit_invalidate_row(row);
+            }
+            Op::InsertRow(row, chars) => {
+                ed.bs_mut().buf.insert_row(at(*row), chars.clone());
+                ed.edit_invalidate();
+            }
+            Op::RemoveRow(row) => {
+                if n > 1 {
+                    ed.bs_mut().buf.remove_row(at(*row));
+                    ed.edit_invalidate();
+                }
+            }
+            Op::Splice(a, b) => {
+                let (a, b) = (at(*a), at(*b));
+                let (a, b) = (a.min(b), a.max(b) + 1);
+                ed.bs_mut()
+                    .buf
+                    .splice_rows(a, b, vec![vec!['s'], vec!['中', '中'], Vec::new()]);
+                ed.edit_invalidate();
+            }
+            // The loader's path: rows arrive, the table extends instead of rebuilding.
+            Op::Append(rows) => {
+                let was = ed.bs().buf.row_count();
+                ed.bs_mut().buf.extend_rows(rows.clone());
+                let k = if was <= 1 {
+                    0
+                } else {
+                    was.min(ed.bs().wrap_rows.len())
+                };
+                ed.bs_mut().wrap_extend_from = Some(k);
+                ed.bs_mut().edit_gen = ed.bs().edit_gen.wrapping_add(1);
+            }
+            Op::Width(w) => ed.text_w = *w,
+            Op::ToggleWrap => ed.wrap = !ed.wrap,
+            Op::Undo => ed.undo(),
+        }
+    }
+
+    /// Every answer a frame reads, against the table summed by hand from the rows.
+    fn agree(ed: &Editor, case: &str) {
+        if !ed.wrap {
+            // With wrap off nothing may be read from the table; it is dropped, not kept stale.
+            assert!(
+                ed.bs().wrap_prefix.is_empty(),
+                "{case}: a table survived wrap being turned off"
+            );
+            return;
+        }
+        let want = ed.wrap_prefix_reference();
+        assert_eq!(ed.bs().wrap_prefix.snapshot(), want, "{case}: entries");
+        assert_eq!(ed.bs().wrap_prefix.len(), want.len(), "{case}: length");
+        let total = want[want.len() - 1];
+        assert_eq!(ed.bs().wrap_prefix.total(), total, "{case}: total");
+        for (r, starts_at) in want.iter().enumerate().take(want.len() - 1) {
+            assert_eq!(
+                ed.visual_pos(Pos { row: r, col: 0 }),
+                *starts_at,
+                "{case}: row {r} starts at visual row {starts_at}"
+            );
+        }
+        // The search the table replaced, run on the table it used to search.
+        let by_search = |v: usize| {
+            let v = v.min(total.saturating_sub(1));
+            let r = match want.binary_search(&v) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            (r, v - want[r])
+        };
+        for v in 0..=total {
+            assert_eq!(
+                ed.buf_row_of_visual(v),
+                by_search(v),
+                "{case}: visual row {v} of {total}"
+            );
+        }
+        assert_eq!(
+            ed.buf_row_of_visual(usize::MAX),
+            by_search(usize::MAX),
+            "{case}: past the last visual row"
+        );
+    }
+
+    let strategy = (
+        prop_oneof![
+            prop::collection::vec(a_row(), 0..12),
+            prop::collection::vec(a_row(), 0..2),
+        ],
+        prop::collection::vec(an_op(), 1..16),
+    );
+    let mut runner = TestRunner::new(Runner::default());
+    runner
+        .run(&strategy, |(rows, steps)| {
+            let text: String = rows
+                .iter()
+                .map(|r| r.iter().collect::<String>())
+                .collect::<Vec<String>>()
+                .join("\n");
+            let mut ed = test_ed(&text);
+            ed.show_line_numbers = false;
+            ed.text_w = 1 + rows.len() * 3;
+            ed.ensure_wrap_prefix();
+            for (i, op) in steps.iter().enumerate() {
+                let case = format!("{i}: {op:?}");
+                apply(&mut ed, op);
+                ed.ensure_wrap_prefix();
+                agree(&ed, &case);
+            }
+            Ok(())
+        })
+        .expect("the table must answer what a full rebuild answers");
+}
+
+/// Every visual row maps back to the buffer row it is a part of, and forward again: the two
+/// directions are the search and the sum, and a table whose search is off by one sends the
+/// cursor to the wrong row.
+#[test]
+fn every_visual_row_maps_back_to_the_row_it_is_on() {
+    let text: String = (0..40)
+        .map(|i| format!("{}{}\n", "中".repeat(i % 5), "x".repeat(i * 2)))
+        .collect();
+    let mut ed = test_ed(&text);
+    ed.show_line_numbers = false;
+    ed.text_w = 7;
+    ed.ensure_wrap_prefix();
+    let total = ed.bs().wrap_prefix.total();
+    assert!(total > ed.bs().buf.row_count(), "the rows wrap into more");
+    for r in 0..ed.bs().buf.row_count() {
+        for seg in 0..ed.seg_count(r) {
+            let (lo, _) = ed.seg_chars(r, seg);
+            let v = ed.visual_pos(Pos { row: r, col: lo });
+            assert_eq!(
+                ed.buf_row_of_visual(v),
+                (r, seg),
+                "row {r} segment {seg} is visual row {v}"
+            );
+        }
+    }
+    assert_eq!(
+        ed.buf_row_of_visual(total - 1).0,
+        ed.bs().buf.row_count() - 1
+    );
 }
 
 #[test]
@@ -5680,7 +5921,7 @@ fn a_row_that_stops_wrapping_is_still_measured_once() {
     ed.text_w = 10;
     ed.ensure_wrap_prefix();
     assert_eq!(
-        ed.bs().wrap_prefix,
+        ed.bs().wrap_prefix.snapshot(),
         vec![0, 3, 4],
         "30 cols → 3 visual rows"
     );
@@ -5689,7 +5930,11 @@ fn a_row_that_stops_wrapping_is_still_measured_once() {
         press(&mut ed, KeyCode::Backspace, Mods::NONE);
     }
     ed.ensure_wrap_prefix();
-    assert_eq!(ed.bs().wrap_prefix, vec![0, 1, 2], "5 cols → 1 visual row");
+    assert_eq!(
+        ed.bs().wrap_prefix.snapshot(),
+        vec![0, 1, 2],
+        "5 cols → 1 visual row"
+    );
 }
 
 /// Scrolling must re-highlight: the grid is a window over the viewport, and rows

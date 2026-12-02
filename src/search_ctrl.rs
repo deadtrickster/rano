@@ -17,6 +17,9 @@ pub struct SearchState {
 pub struct ReplaceState {
     pub find: String,
     pub with: String,
+    /// Where the first ask landed. `find_next` wraps, so the walk is over when it
+    /// comes back to this match.
+    pub start: Option<Pos>,
 }
 
 impl Editor {
@@ -165,24 +168,36 @@ impl Editor {
         }
         let cursor = self.bs().cursor;
         let found = self.bs().buf.find_next(cursor, &st.find);
-        self.replace_pos = found;
-        match self.replace_pos {
-            Some(_) => {
-                self.prompt = Some(Prompt {
-                    kind: PromptKind::ReplaceAsk,
-                    text: format!("Replace #{} (y,n,a,q): ", self.replace_count + 1),
-                    cursor: 0,
-                });
-            }
-            None => {
-                self.replace = None;
-                self.flash(&format!(
-                    "Replaced {} occurrence{}",
-                    self.replace_count,
-                    plural(self.replace_count)
-                ));
-            }
+        // The walk is over when the scan wraps back to the match it started at:
+        // `find_next` wraps, so without this the ask repeats the same matches forever
+        // and only Esc ends it.
+        let first = st.start.is_none();
+        let back_to_start = !first && found == st.start;
+        if first && let Some(st) = self.replace.as_mut() {
+            st.start = found;
         }
+        self.replace_pos = found;
+        if found.is_none() || back_to_start {
+            self.end_replace();
+            return;
+        }
+        self.prompt = Some(Prompt {
+            kind: PromptKind::ReplaceAsk,
+            text: format!("Replace #{} (y,n,a,q): ", self.replace_count + 1),
+            cursor: 0,
+        });
+    }
+
+    /// End an interactive replace and say how many were changed. Clears the position
+    /// too: a stale one would end the next replace as soon as it began.
+    fn end_replace(&mut self) {
+        self.replace = None;
+        self.replace_pos = None;
+        self.flash(&format!(
+            "Replaced {} occurrence{}",
+            self.replace_count,
+            plural(self.replace_count)
+        ));
     }
 
     /// One pass, left-to-right, non-overlapping, from the first match at or after
@@ -272,21 +287,9 @@ impl Editor {
                     self.finish_step();
                     self.edit_invalidate();
                 }
-                self.replace = None;
-                self.flash(&format!(
-                    "Replaced {} occurrence{}",
-                    self.replace_count,
-                    plural(self.replace_count)
-                ));
+                self.end_replace();
             }
-            _ => {
-                self.replace = None;
-                self.flash(&format!(
-                    "Replaced {} occurrence{}",
-                    self.replace_count,
-                    plural(self.replace_count)
-                ));
-            }
+            _ => self.end_replace(),
         }
     }
 

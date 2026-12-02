@@ -544,7 +544,7 @@ pub struct CardWindow {
 /// It keeps its own arithmetic rather than calling `pane::window`, and the two differences are the
 /// reasons: a card never pads — its box is the room exactly — and its seam spends a row of `room`
 /// that the host reads back as `shown`, where a pane has to place that row and record it for its
-/// click map. The SENTENCE is [`crate::agent::pane::seam_said`]'s, so one situation reads one way.
+/// click map. The SENTENCE is `crate::agent::pane::seam_said`'s, so one situation reads one way.
 pub fn card_window(content: &[Line], room: usize, scroll: usize) -> CardWindow {
     let len = content.len();
     if content.is_empty() || room == 0 {

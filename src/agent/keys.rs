@@ -32,7 +32,7 @@ pub struct Shared {
     pub hint: &'static str,
     /// Other commands a mode map may bind the same key to — the same action on a surface of its
     /// own, since Esc closes a palette exactly as it clears a mark. A binding to anything else is
-    /// a shadow, and [`tests`] fails on it.
+    /// a shadow, and `tests` fails on it.
     pub also: &'static [&'static str],
 }
 

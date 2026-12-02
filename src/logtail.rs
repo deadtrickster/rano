@@ -173,7 +173,7 @@ impl LogTail {
     }
 
     /// The last `n` rows, read from the file and returned to be dropped — they exist while
-    /// something is drawing them and not before. Reuses [`crate::loader::tail_offset`], so a
+    /// something is drawing them and not before. Reuses `crate::loader::tail_offset`, so a
     /// 2 GiB log's last screenful costs a few hundred KiB of reading.
     pub fn last_rows(&self, n: usize) -> io::Result<Vec<Vec<char>>> {
         Ok(self.last_rows_counted(n)?.0)

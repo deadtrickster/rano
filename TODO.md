@@ -49,9 +49,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   `:268`) and ignores the `M-C`/`M-R` toggles that search honours through `search::Matcher`
   (`src/search_ctrl.rs:69`). Decided earlier: replace stays literal. Then at least flash a notice
   when replace starts with `search_regex` on. Revisit driving replace from `Matcher`.
-- `^R` into a non-empty buffer overwrites its `crlf` and `encoding` with the inserted file's
-  (`src/editor.rs:3899`). Keep the buffer's. Decide whether mixed EOLs are refused or normalised.
-- `justify` counts chars, not display columns, and drops the indent (`src/editor.rs:4254`).
 - `sort_lines` sorts whole rows for a partial selection (`src/editor.rs:4305`). Sort only fully
   covered rows. It also lowercases two `String`s per comparison (`src/editor.rs:4317`). Compute
   the key once per row. `Buffer::sort_rows_by` (`src/buffer.rs:177`) needs a keyed variant.

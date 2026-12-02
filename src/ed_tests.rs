@@ -2394,6 +2394,35 @@ fn read_into_an_empty_buffer_takes_the_files_shape() {
     assert_eq!(lines(&ed), vec!["three", "four"]);
 }
 
+/// `C-j` keeps the paragraph's indent on every row it writes. `split_whitespace`
+/// collects the words and drops the leading run, so without putting it back an
+/// indented note justifies flat against the margin.
+#[test]
+fn justify_keeps_the_indent() {
+    let mut ed = test_ed("    aaa bbb ccc ddd eee fff ggg hhh iii jjj");
+    ed.text_w = 30;
+    ed.justify();
+    assert_eq!(
+        lines(&ed),
+        vec!["    aaa bbb ccc ddd eee fff", "    ggg hhh iii jjj"]
+    );
+}
+
+/// The wrap is measured in display columns, not chars: a CJK word is two columns
+/// per character, so counting chars lets a justified line run past the pane.
+#[test]
+fn justify_wraps_by_display_columns() {
+    let mut ed = test_ed("日本語語語 日本語語語 日本語語語 日本語語語");
+    ed.text_w = 30;
+    ed.justify();
+    let rows = lines(&ed);
+    assert_eq!(rows.len(), 2, "the wrap counted chars: {rows:?}");
+    for r in &rows {
+        let cols = crate::width::width(&r.chars().collect::<Vec<char>>(), ed.config.tab_width);
+        assert!(cols <= 28, "{r} is {cols} columns wide, the limit is 28");
+    }
+}
+
 #[test]
 fn undo_redo_after_new_edit() {
     let mut ed = test_ed("ab");

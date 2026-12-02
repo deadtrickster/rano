@@ -98,7 +98,6 @@ only work around it.
 
 - `-` as the file argument should read stdin. Today it opens a file named `-`.
 - No `^Z` suspend. Leave the alt screen, stop, restore on SIGCONT.
-- `NO_COLOR` is not honoured.
 - Bad config lines are ignored silently. Warn after startup.
 - Keymaps drive dispatch (`src/keys.rs:193`, `src/keymap.rs`), but the config cannot rebind a key.
 - Search prompt label is a static `"Search: "` (`src/prompt.rs:51`). Show `[case]`/`[re]`.

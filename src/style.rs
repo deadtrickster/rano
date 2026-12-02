@@ -360,6 +360,14 @@ pub enum Palette {
     None,
 }
 
+/// Whether the environment asks for no colour: `NO_COLOR` set to any non-empty value
+/// (<https://no-color.org>), which is a request from the reader and so outranks `COLORTERM`.
+/// A predicate over a getter, like [`Palette::detected_with`], so a test answers for the
+/// environment without touching the process's.
+pub fn no_colour_with(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
 impl Palette {
     /// The palette for a terminal: `light` from its OSC 11 answer, `exact` from whether it draws
     /// exact colours. The one place the two axes pick a variant.
@@ -379,8 +387,12 @@ impl Palette {
     }
 
     /// [`Palette::detected`] with the environment read through `get`, so a test can answer for it
-    /// without touching the process's.
+    /// without touching the process's. `NO_COLOR` is answered first: a request for no colour
+    /// outranks anything the terminal itself says.
     pub fn detected_with(light: bool, get: impl Fn(&str) -> Option<String>) -> Palette {
+        if no_colour_with(&get) {
+            return Palette::None;
+        }
         let said = get("COLORTERM").unwrap_or_default().to_ascii_lowercase();
         Palette::terminal(light, said.contains("truecolor") || said.contains("24bit"))
     }
@@ -803,6 +815,34 @@ mod tests {
         assert_eq!(Palette::terminal(true, false), Palette::Light);
         assert_eq!(Palette::terminal(false, true), Palette::Exact);
         assert_eq!(Palette::terminal(true, true), Palette::ExactLight);
+    }
+
+    /// `NO_COLOR` is the reader's request rather than the terminal's, so it answers first: set to
+    /// any non-empty value it picks the no-colour palette over a truecolor one, and unset or empty
+    /// it changes nothing. Read through the same getter, so the test never touches the process env.
+    #[test]
+    fn no_colour_in_the_environment_picks_the_no_colour_palette() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(no_colour_with(env(&[("NO_COLOR", "1")])));
+        // Any non-empty value is the request, so even a value of "0" is one.
+        assert!(no_colour_with(env(&[("NO_COLOR", "0")])));
+        assert!(!no_colour_with(env(&[("NO_COLOR", "")])));
+        assert!(!no_colour_with(env(&[])));
+        assert_eq!(
+            Palette::detected_with(false, env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])),
+            Palette::None
+        );
+        assert_eq!(
+            Palette::detected_with(true, env(&[("NO_COLOR", ""), ("COLORTERM", "24bit")])),
+            Palette::ExactLight
+        );
     }
 
     /// A light theme changes the two absolute colours and the user band, and nothing else. The band

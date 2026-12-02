@@ -42,7 +42,8 @@ pub struct Prompt {
     pub cursor: usize,
 }
 
-pub(crate) fn prompt_label(kind: PromptKind) -> &'static str {
+/// The fixed part of every prompt's label; [`prompt_label`] adds what a toggle has changed.
+fn label_text(kind: PromptKind) -> &'static str {
     match kind {
         PromptKind::WriteName => "File Name: ",
         PromptKind::ReadName => "Read File: ",
@@ -65,6 +66,27 @@ pub(crate) fn prompt_label(kind: PromptKind) -> &'static str {
         PromptKind::ConfirmMkdir => "Directory does not exist; create it? (y or n) ",
         PromptKind::ReplaceAsk => "Replace? (y, n, a, q) ",
     }
+}
+
+/// The label the prompt row starts with. The search prompt spells what its two toggles are left
+/// in - `Search [case] [re]: ` - because the flash that said `Case sensitive: on` has faded by
+/// the time the reader looks back at the row. The drawer calls this with the editor's own flags
+/// every frame, so `M-C` and `M-R` show at once rather than when the prompt next opens.
+pub(crate) fn prompt_label(kind: PromptKind, case_sensitive: bool, regex: bool) -> String {
+    if kind != PromptKind::Search {
+        return label_text(kind).to_string();
+    }
+    let mut flags = String::new();
+    if case_sensitive {
+        flags.push_str(" [case]");
+    }
+    if regex {
+        flags.push_str(" [re]");
+    }
+    if flags.is_empty() {
+        return label_text(kind).to_string();
+    }
+    format!("Search{flags}: ")
 }
 
 impl Editor {
@@ -664,4 +686,36 @@ pub(crate) fn complete_path(prefix: &str) -> Option<(String, Vec<String>)> {
         common = common.chars().take(len).collect();
     }
     Some((format!("{dir}{common}"), names))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The search label spells what its toggles are left in, and the other prompts keep their
+    /// fixed words - there is nothing to spell on a `File Name:` row.
+    #[test]
+    fn the_search_label_spells_the_toggles() {
+        assert_eq!(prompt_label(PromptKind::Search, false, false), "Search: ");
+        assert_eq!(
+            prompt_label(PromptKind::Search, true, false),
+            "Search [case]: "
+        );
+        assert_eq!(
+            prompt_label(PromptKind::Search, false, true),
+            "Search [re]: "
+        );
+        assert_eq!(
+            prompt_label(PromptKind::Search, true, true),
+            "Search [case] [re]: "
+        );
+        for kind in [
+            PromptKind::ReplaceFind,
+            PromptKind::WriteName,
+            PromptKind::Exec,
+            PromptKind::GoTo,
+        ] {
+            assert_eq!(prompt_label(kind, true, true), label_text(kind), "{kind:?}");
+        }
+    }
 }

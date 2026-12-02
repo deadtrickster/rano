@@ -96,7 +96,6 @@ only work around it.
 
 ## UX
 
-- `-` as the file argument should read stdin. Today it opens a file named `-`.
 - No `^Z` suspend. Leave the alt screen, stop, restore on SIGCONT.
 - Bad config lines are ignored silently. Warn after startup.
 - Keymaps drive dispatch (`src/keys.rs:193`, `src/keymap.rs`), but the config cannot rebind a key.

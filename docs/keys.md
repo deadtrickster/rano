@@ -78,7 +78,7 @@ the status row. Those two are the prompt's own; elsewhere `M-c` copies the file 
 | `C-e` | End of the line |
 | `<pgup>` / `<pgdn>` | Up / down a page |
 | `C-<left>` / `C-<right>`, `M-<left>` / `M-<right>` | Previous / next word |
-| `C-/` / `<f11>` | Go to a line, and a column |
+| `C-/` / `<f11>` | Go to a line, and a column; both count from 1 |
 | `M-]` | Jump to the bracket matching the one at the cursor, or - on no bracket - to the opening bracket of the innermost pair around it |
 | `C-c` | Say where the cursor is |
 

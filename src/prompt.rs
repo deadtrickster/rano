@@ -74,6 +74,12 @@ fn label_text(kind: PromptKind) -> &'static str {
 /// every frame, so `M-C` and `M-R` show at once rather than when the prompt next opens.
 pub(crate) fn prompt_label(kind: PromptKind, case_sensitive: bool, regex: bool) -> String {
     if kind != PromptKind::Search {
+        // Replace matches literally - decided. A reader with `M-R` on has just seen the
+        // search row say `[re]`, and `Find: ` gives no hint that `(foo)` here is five
+        // characters rather than a group.
+        if regex && matches!(kind, PromptKind::ReplaceFind | PromptKind::ReplaceWith) {
+            return format!("{} [literal]: ", label_text(kind).trim_end_matches(": "));
+        }
         return label_text(kind).to_string();
     }
     let mut flags = String::new();
@@ -733,13 +739,31 @@ mod tests {
             prompt_label(PromptKind::Search, true, true),
             "Search [case] [re]: "
         );
-        for kind in [
-            PromptKind::ReplaceFind,
-            PromptKind::WriteName,
-            PromptKind::Exec,
-            PromptKind::GoTo,
-        ] {
+        for kind in [PromptKind::WriteName, PromptKind::Exec, PromptKind::GoTo] {
             assert_eq!(prompt_label(kind, true, true), label_text(kind), "{kind:?}");
         }
+    }
+
+    /// Replace matches literally, and the row says so when the reader has `M-R` on: the
+    /// search row above said `[re]` and `Find: ` alone does not say the pattern is five
+    /// characters here. With `M-R` off there is nothing to warn about.
+    #[test]
+    fn the_replace_label_says_literal_when_regex_is_on() {
+        assert_eq!(
+            prompt_label(PromptKind::ReplaceFind, false, true),
+            "Find [literal]: "
+        );
+        assert_eq!(
+            prompt_label(PromptKind::ReplaceWith, false, true),
+            "Replace With [literal]: "
+        );
+        assert_eq!(
+            prompt_label(PromptKind::ReplaceFind, true, false),
+            label_text(PromptKind::ReplaceFind)
+        );
+        assert_eq!(
+            prompt_label(PromptKind::ReplaceFind, false, false),
+            label_text(PromptKind::ReplaceFind)
+        );
     }
 }

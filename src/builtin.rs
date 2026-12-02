@@ -23,6 +23,15 @@ pub const MANUAL: Builtin = Builtin {
     caps: &[],
 };
 
+/// The shipped folder viewer: `examples/plugin-dired`, answering `provider_open` for a
+/// directory with its listing. `crate::dirview` is what a folder opens as when this is
+/// absent, broken or declining, so a missing builtin costs the reader nothing.
+pub const DIRED: Builtin = Builtin {
+    name: "dired.wasm",
+    wasm: include_bytes!("../examples/plugin-dired/plugin.wasm"),
+    caps: &["read-dir"],
+};
+
 /// The shipped PDF reader: `rano paper.pdf` opens a page with no config.
 pub const PDF: Builtin = Builtin {
     name: "pdf.wasm",
@@ -31,7 +40,8 @@ pub const PDF: Builtin = Builtin {
 };
 
 /// Everything that ships, loaded at startup so one can claim a file nobody configured.
-pub const ALL: &[&Builtin] = &[&MANUAL, &PDF];
+/// The dired is before the pdf: a folder is answered by the one that lists folders.
+pub const ALL: &[&Builtin] = &[&MANUAL, &DIRED, &PDF];
 
 /// The marker recording what was unpacked and from which release.
 pub const MARKER: &str = ".rano-version";
@@ -201,6 +211,53 @@ mod tests {
         std::fs::write(&at, b"mine").unwrap();
         assert_eq!(unpack(&d, &MANUAL).unwrap(), at);
         assert_eq!(std::fs::read(&at).unwrap(), b"mine", "never overwritten");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Every builtin is shipped the same way, the dired included: unpacked, recorded by
+    /// release and by bytes, and never written over a file that is already there - a
+    /// person's own dired must survive an upgrade rather than be reverted by one.
+    #[test]
+    fn every_shipped_builtin_is_recorded_and_never_overwritten() {
+        let d = temp("all");
+        let names: Vec<&str> = ALL.iter().map(|b| b.name).collect();
+        assert!(
+            names.contains(&"dired.wasm"),
+            "the dired does not ship: {names:?}"
+        );
+        for b in ALL {
+            let at = unpack(&d, b).expect("unpacked");
+            assert_eq!(std::fs::read(&at).unwrap(), b.wasm, "{}", b.name);
+            let (version, sum) = recorded(&d, b).expect("recorded");
+            assert_eq!(version, VERSION, "{}", b.name);
+            assert_eq!(sum, Some(sum_of(b.wasm)), "{}: the bytes too", b.name);
+            assert_eq!(
+                newer_note(&d, b),
+                None,
+                "{}: release and bytes agree",
+                b.name
+            );
+            // A rebuild at the same version is still a different plugin.
+            std::fs::write(
+                builtin_dir(&d).join(MARKER),
+                format!("{} {VERSION} 1\n", b.name),
+            )
+            .unwrap();
+            let note = newer_note(&d, b).expect("the bytes changed");
+            assert!(note.contains("changed"), "{note}");
+            // An older unpacking: the shipped one is newer, and the note says so.
+            std::fs::write(
+                builtin_dir(&d).join(MARKER),
+                format!("{} 0.0.1 0\n", b.name),
+            )
+            .unwrap();
+            let note = newer_note(&d, b).expect("the shipped one is newer");
+            assert!(note.contains("newer") && note.contains("0.0.1"), "{note}");
+            // A file its owner replaced is left alone, and `unpack` still points at it.
+            std::fs::write(&at, b"mine").unwrap();
+            assert_eq!(unpack(&d, b).unwrap(), at);
+            assert_eq!(std::fs::read(&at).unwrap(), b"mine", "{}", b.name);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

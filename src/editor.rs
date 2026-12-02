@@ -3877,14 +3877,21 @@ impl Editor {
                 // detection as startup.
                 let lines = read.take_rows();
                 let count = lines.len();
-                self.bs_mut().buf.crlf = read.crlf;
-                self.bs_mut().buf.encoding = read.encoding;
                 assert!(!lines.is_empty(), "from_file always yields one row");
-                if self.bs().buf.row_count() == 1 && self.bs().buf.row(0).is_empty() {
+                let empty = self.bs().buf.row_count() == 1 && self.bs().buf.row(0).is_empty();
+                if empty {
+                    // The buffer had no shape of its own, so it takes the file's.
+                    self.bs_mut().buf.crlf = read.crlf;
+                    self.bs_mut().buf.encoding = read.encoding;
                     self.begin_action(ActionKind::ReadFile, 0, 1);
                     self.bs_mut().buf.set_rows(lines);
                     self.bs_mut().cursor = Pos { row: 0, col: 0 };
                 } else {
+                    // Inserting into a buffer that already has a shape keeps that shape.
+                    // A save writes the whole buffer in one style, so adopting the
+                    // inserted file's EOLs or encoding would silently rewrite every line
+                    // ending and every byte of the text that was already there: the
+                    // inserted lines are normalised to the buffer instead.
                     let c = self.bs().cursor;
                     // empty before-region: pure insertion at the cursor row
                     self.begin_action(ActionKind::ReadFile, c.row, c.row);

@@ -3,6 +3,17 @@ name = "rano"
 version = "0.11.0"
 license = "Apache-2.0"
 edition = "2024"
+description = "A nano clone for the terminal, in Rust: nano's keys, tree-sitter highlighting, an LSP client, a bottom terminal strip, and huge-file logs."
+repository = "https://github.com/deadtrickster/rano"
+homepage = "https://github.com/deadtrickster/rano"
+readme = "README.md"
+keywords = ["editor", "terminal", "nano", "text-editor", "tree-sitter"]
+categories = ["command-line-utilities", "text-editors"]
+# The floor is cranelift's, not rano's own: wasmtime 49 pins its codegen at 1.96, so a
+# toolchain under that cannot build the plugin engine whatever this line said. rano's own
+# source needs less. This is the honest number rather than the flattering one, and it is
+# what `cargo install` uses to say "your rustc is too old" before a 400-error build.
+rust-version = "1.96.0"
 
 [dependencies]
 # gzip, for reading a release asset. Pure Rust (miniz_oxide): a decompressor that

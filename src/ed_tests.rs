@@ -2676,6 +2676,22 @@ fn completion_accept_replaces_divergent_prefix() {
     assert_eq!(ed.bs().cursor, Pos { row: 0, col: 4 });
 }
 
+/// A snippet's `insertText` can carry newlines. They must break rows: a raw `\n`
+/// inside a row makes the wrap table, the renderer and search disagree with the
+/// buffer, which reads as one long row with an embedded break.
+#[test]
+fn completion_accept_splits_a_snippet_into_rows() {
+    let mut ed = test_ed("x.");
+    ed.bs_mut().cursor = Pos { row: 0, col: 2 };
+    ed.completion = Some(popup(vec![citem("a\nb", 15)], 0, 0));
+    ed.completion_accept();
+    assert_eq!(lines(&ed), vec!["x.a", "b"]);
+    assert_eq!(ed.bs().cursor, Pos { row: 1, col: 1 });
+    // The whole multi-row insert is one undo step, like a paste.
+    press(&mut ed, KeyCode::Char('u'), Mods::ALT);
+    assert_eq!(lines(&ed), vec!["x."]);
+}
+
 #[test]
 fn completion_nav_wraps_and_esc_closes() {
     let mut ed = test_ed("pri\n");

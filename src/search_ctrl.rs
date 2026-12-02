@@ -17,9 +17,11 @@ pub struct SearchState {
 pub struct ReplaceState {
     pub find: String,
     pub with: String,
-    /// Where the first ask landed. `find_next` wraps, so the walk is over when it
-    /// comes back to this match.
-    pub start: Option<Pos>,
+    /// The matches the operator has already been asked about, in current buffer
+    /// coordinates. `find_next` wraps, so the walk is over when it comes back to one.
+    /// Remembering only where the walk began is not enough: a `y` replaces the text AT
+    /// that position, so the match to return to is gone and the scan circles forever.
+    pub asked: Vec<Pos>,
 }
 
 impl Editor {
@@ -168,16 +170,20 @@ impl Editor {
         }
         let cursor = self.bs().cursor;
         let found = self.bs().buf.find_next(cursor, &st.find);
-        // The walk is over when the scan wraps back to the match it started at:
-        // `find_next` wraps, so without this the ask repeats the same matches forever
-        // and only Esc ends it.
-        let first = st.start.is_none();
-        let back_to_start = !first && found == st.start;
-        if first && let Some(st) = self.replace.as_mut() {
-            st.start = found;
+        // The walk is over when the scan comes back to a match it has already asked
+        // about: `find_next` wraps, so without this the ask repeats the same matches
+        // forever and only Esc ends it.
+        if let Some(f) = found {
+            if st.asked.contains(&f) {
+                self.end_replace();
+                return;
+            }
+            if let Some(st) = self.replace.as_mut() {
+                st.asked.push(f);
+            }
         }
         self.replace_pos = found;
-        if found.is_none() || back_to_start {
+        if found.is_none() {
             self.end_replace();
             return;
         }
@@ -198,6 +204,24 @@ impl Editor {
             self.replace_count,
             plural(self.replace_count)
         ));
+    }
+
+    /// Move the asked positions past an edit that turned `n_len` chars at `pos` into
+    /// `w_len`. Only the row the edit sits on moves, and only what is behind it:
+    /// `replace_at` splices inside one row, so no row index ever shifts.
+    fn shift_asked(&mut self, pos: Pos, n_len: usize, w_len: usize) {
+        let delta = w_len as isize - n_len as isize;
+        if delta == 0 {
+            return;
+        }
+        let Some(st) = self.replace.as_mut() else {
+            return;
+        };
+        for a in st.asked.iter_mut() {
+            if a.row == pos.row && a.col > pos.col {
+                a.col = (a.col as isize + delta).max(0) as usize;
+            }
+        }
     }
 
     /// One pass, left-to-right, non-overlapping, from the first match at or after
@@ -254,6 +278,7 @@ impl Editor {
                     self.begin_action(ActionKind::Replace, pos.row, pos.row + 1);
                     self.bs_mut().buf.replace_at(pos, &st.find, &st.with);
                     self.replace_count += 1;
+                    self.shift_asked(pos, st.find.chars().count(), st.with.chars().count());
                     self.bs_mut().cursor = Pos {
                         row: pos.row,
                         col: pos.col + st.with.chars().count(),

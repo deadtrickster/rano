@@ -129,7 +129,15 @@ After the swap:
 - Open question: `RowStore` holds 40 B/row of index plus 40 B/row of wrap geometry, ~7 GB for a
   2 GiB file of 22-byte lines. Paying only for what is visible needs a sparse block index (one
   entry per 256 KiB), visible-row wrap geometry and an edit overlay. Not designed.
-- Unexplained ~54 B/row resident on short-line files. Suspect: the wrap table. Untested.
+- The unexplained ~54 B/row is measured, and it is more than that: `rano FILE` holds 104 B/row over
+  the file's own characters at 22-char lines. The wrap table is 40 of them (a `usize` prefix plus
+  one 32-byte `RowWrap`, no per-row side allocation), 32 is the row's `Vec<char>` slot plus its
+  malloc header, and 32 is padding - `Chars::size_hint` counts BYTES, so `from_text`
+  (`src/buffer.rs:94`) collects a 22-character ASCII line into capacity 28. `fs::read`, the editor
+  and the windowed highlight cost about nothing per row. Method: `bench::resident_bytes_per_row`
+  (`src/bench.rs`), one child per cell, slope of VmRSS against row count at constant characters.
+  Undecided: rows sized by `chars().count()` (gives 32 B/row back, costs a pass over each line,
+  and 124 `chars().collect()` sites) and shrinking the table above.
 
 ## Streaming parse engine (`syntax::Stream`)
 

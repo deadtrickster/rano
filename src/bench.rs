@@ -1635,3 +1635,360 @@ fn bench_load_throughput() {
     assert!(rows > 0, "the load produced nothing");
     println!();
 }
+
+/// VmRSS in KiB. The same read `bench_read` makes, so the two sets of figures are comparable.
+fn rss_kib() -> u64 {
+    let s = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.trim().trim_end_matches(" kB").trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Where an open file's resident bytes go, per row, attributed to the structure that pays.
+///
+/// ```text
+/// cargo test --lib -- --exact bench::resident_bytes_per_row --ignored --nocapture
+/// ```
+///
+/// TODO.md carried "~54 B/row resident on short-line files. Suspect: the wrap table. Untested."
+/// The table is 40 B/row of it, and the rest is not wrap: 32 B/row is the row's own `Vec<char>`
+/// slot and its malloc header, and 32 B/row more is padding each row's character buffer picks up
+/// because `Chars::size_hint` counts BYTES, so `from_text` collects a 22-character ASCII line into
+/// capacity 28. Reading the file, the editor around it and the first frame's highlight all cost
+/// about nothing per row.
+///
+/// Every cell is its OWN PROCESS: it builds one shape at one size and writes its VmRSS before
+/// exiting, so nothing inside a child is freed and rebuilt and no allocator free list answers for
+/// the heap. The two sizes of a row hold the same 11M and 44M CHARACTERS at one line length, so
+/// the slope of RSS against row count is what a row costs, its characters included; `flat` is the
+/// same characters in ONE allocation, which is content and nothing structural. Every figure below
+/// is a difference of two shapes, so the process and its constant pages cancel and no absolute RSS
+/// is trusted.
+#[test]
+#[ignore = "children allocate up to ~500 MiB each and must not run beside another memory test"]
+fn resident_bytes_per_row() {
+    use crate::encoding::Encoding;
+
+    const SHAPE: &str = "RANO_RESIDENT_SHAPE";
+    const ROWS: &str = "RANO_RESIDENT_ROWS";
+    const LEN: &str = "RANO_RESIDENT_LEN";
+    const OUT: &str = "RANO_RESIDENT_OUT";
+    const PATH: &str = "RANO_RESIDENT_PATH";
+    // The same characters, spread over 4x as many rows, at each of three line lengths.
+    const CHARS: [usize; 2] = [11_000_000, 44_000_000];
+    const LENS: [usize; 3] = [22, 220, 2200];
+    const SHAPES: [&str; 6] = ["flat", "rows", "text_rows", "buffer", "noframe", "wrap"];
+
+    /// `rows` lines of `len` characters and their newlines: the decoded String that `from_file`
+    /// hands to `from_text`.
+    fn text_of(rows: usize, len: usize) -> String {
+        let line = "a".repeat(len);
+        let mut text = String::with_capacity(rows * (len + 1));
+        for _ in 0..rows {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text
+    }
+
+    /// `from_text`'s split with the row vector sized up front, and with the trailing empty piece
+    /// dropped as `from_text` drops it. Same rows, same chunking: the only difference is whether
+    /// the spine was reached by doubling, which is what this shape exists to price.
+    fn split_presized(text: &str, rows: usize) -> crate::rows::Rows {
+        let mut lines: Vec<Vec<char>> = Vec::with_capacity(rows + 1);
+        lines.extend(text.split('\n').map(|l| l.chars().collect::<Vec<char>>()));
+        if lines.len() > 1 && lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        crate::rows::Rows::from_vec(lines)
+    }
+
+    /// The rows the way `Buffer::from_file` reaches them: a decoded String, then a `Split` of
+    /// unknown length, so `collect` doubles the spine rather than sizing it.
+    fn open(rows: usize, len: usize) -> Buffer {
+        let text = text_of(rows, len);
+        Buffer::from_text(&text, None, Encoding::Utf8)
+    }
+
+    if let Ok(shape) = std::env::var(SHAPE) {
+        let rows: usize = std::env::var(ROWS).unwrap().parse().unwrap();
+        let len: usize = std::env::var(LEN).unwrap().parse().unwrap();
+        let kb = match shape.as_str() {
+            // The floor: these characters, in one allocation. A row costs nothing here.
+            "flat" => {
+                let all = vec!['a'; rows * len];
+                std::hint::black_box(&all);
+                rss_kib()
+            }
+            // The row store as `Buffer` holds it, each row allocated at its exact size: over
+            // `flat`, what a row costs before any of the read path is involved.
+            "rows" => {
+                let mut v: Vec<Vec<char>> = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(vec!['a'; len]);
+                }
+                let r = crate::rows::Rows::from_vec(v);
+                std::hint::black_box(&r);
+                rss_kib()
+            }
+            // The same rows reached through the same split, the String dropped first: over `rows`,
+            // what `chars().collect()` leaves inside each row's buffer.
+            "text_rows" => {
+                let text = text_of(rows, len);
+                let r = split_presized(&text, rows);
+                drop(text);
+                std::hint::black_box(&r);
+                rss_kib()
+            }
+            // What `Buffer::from_text` really does with the same String.
+            "buffer" => {
+                let b = open(rows, len);
+                std::hint::black_box(&b);
+                rss_kib()
+            }
+            // An Editor over that buffer that never builds the table, so the figure after it is
+            // the table alone rather than the editor plus the table.
+            "noframe" => {
+                let e = Editor::new(open(rows, len), config::Config::default());
+                std::hint::black_box(&e);
+                rss_kib()
+            }
+            // The same editor with the wrap table built, which is how the first frame leaves it.
+            "wrap" => {
+                let mut e = Editor::new(open(rows, len), config::Config::default());
+                e.text_w = 120;
+                e.text_h = 36;
+                e.ensure_wrap_prefix();
+                std::hint::black_box(&e);
+                rss_kib()
+            }
+            // The real read path: `fs::read`, the decode, the split into rows.
+            "file" => {
+                let b = Buffer::from_file(Path::new(&std::env::var(PATH).unwrap()))
+                    .expect("read the file");
+                assert_eq!(b.row_count(), rows, "the file on disk");
+                std::hint::black_box(&b);
+                rss_kib()
+            }
+            // What `rano FILE` holds once the first frame is drawn: the table and a windowed
+            // highlight. This is the figure a person feels.
+            "open" => {
+                let b = Buffer::from_file(Path::new(&std::env::var(PATH).unwrap()))
+                    .expect("read the file");
+                let mut e = Editor::new(b, config::Config::default());
+                e.text_w = 120;
+                e.text_h = 36;
+                e.ensure_wrap_prefix();
+                e.ensure_highlight();
+                assert_eq!(e.bs().buf.row_count(), rows, "the file on disk");
+                std::hint::black_box(&e);
+                rss_kib()
+            }
+            other => panic!("unknown shape {other}"),
+        };
+        fs::write(std::env::var(OUT).unwrap(), kb.to_string()).expect("write the RSS");
+        std::process::exit(0);
+    }
+
+    if rss_kib() == 0 {
+        eprintln!("no /proc/self/status here, so there is nothing to measure");
+        return;
+    }
+    let exe = std::env::current_exe().expect("my own path, to re-run one child");
+    let dir = std::env::temp_dir().join(format!("rano-resident-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("a temp dir for the children's answers");
+    // The files the two read-path shapes open, written once each by the parent.
+    let file_of = |rows: usize, len: usize| -> PathBuf {
+        let p = dir.join(format!("{rows}x{len}.txt"));
+        if !p.exists() {
+            fs::write(&p, text_of(rows, len).as_bytes()).expect("write the file to open");
+        }
+        p
+    };
+    let measure = |shape: &str, rows: usize, len: usize| -> u64 {
+        let out = dir.join(format!("{shape}-{rows}-{len}.rss"));
+        let _ = fs::remove_file(&out);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--exact")
+            .arg("bench::resident_bytes_per_row")
+            .arg("--ignored")
+            .arg("--test-threads=1")
+            .env(SHAPE, shape)
+            .env(ROWS, rows.to_string())
+            .env(LEN, len.to_string())
+            .env(OUT, &out)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if shape == "file" || shape == "open" {
+            cmd.env(PATH, file_of(rows, len));
+        }
+        assert!(
+            cmd.status().expect("spawn a child").success(),
+            "the {shape} child at {rows} rows of {len} did not finish"
+        );
+        let body = fs::read_to_string(&out)
+            .unwrap_or_else(|e| panic!("no RSS from the {shape} child at {rows}x{len}: {e}"));
+        body.trim().parse().expect("a KiB figure")
+    };
+
+    println!("\nresident bytes per row - one child per cell, VmRSS before it exits\n");
+    println!(
+        "{:<10} {:>5} {:>9} {:>11} {:>12} {:>9}",
+        "shape", "len", "rows", "RSS", "RSS x4", "B/row"
+    );
+    println!("{}", "-".repeat(60));
+    let mut slope: Vec<(&'static str, usize, f64)> = Vec::new();
+    for (shape, len) in SHAPES
+        .iter()
+        .flat_map(|s| LENS.iter().map(move |l| (*s, *l)))
+        .chain([("file", 22), ("open", 22)])
+    {
+        let (a, b) = (CHARS[0] / len, CHARS[1] / len);
+        let (kb_a, kb_b) = (measure(shape, a, len), measure(shape, b, len));
+        let per_row = (kb_b - kb_a) as f64 * 1024.0 / (b - a) as f64;
+        println!(
+            "{shape:<10} {len:>5} {a:>9} {:>11} {:>12} {:>9.1}",
+            human(kb_a * 1024),
+            human(kb_b * 1024),
+            per_row,
+        );
+        slope.push((shape, len, per_row));
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let at = |shape: &str, len: usize| -> f64 {
+        slope
+            .iter()
+            .find(|(s, l, _)| *s == shape && *l == len)
+            .map(|(_, _, v)| *v)
+            .expect("measured above")
+    };
+
+    // What each structure costs, at 22-character rows: each is one shape difference, and the
+    // chain from `flat` to `open` is complete, so the parts add up to the total below.
+    let per_char = at("flat", 22) / 22.0;
+    let spine = at("rows", 22) - at("flat", 22);
+    let oversized = at("text_rows", 22) - at("rows", 22);
+    let doubling = at("buffer", 22) - at("text_rows", 22);
+    let editor = at("noframe", 22) - at("buffer", 22);
+    let wrap = at("wrap", 22) - at("noframe", 22);
+    let read = at("file", 22) - at("buffer", 22);
+    // `open` holds the wrap table too, so the highlight is what is left after the table.
+    let highlight = at("open", 22) - at("file", 22) - wrap;
+    let total = at("open", 22) - at("flat", 22);
+    println!(
+        "\n  {:<44} {:>7} B/row",
+        "one character, in a single allocation", per_char
+    );
+    println!(
+        "  {:<44} {:>7} B/row",
+        "a row's slot and its malloc header", spine
+    );
+    println!(
+        "  {:<44} {:>7} B/row",
+        "rows sized by bytes, not by char count", oversized
+    );
+    println!(
+        "  {:<44} {:>7} B/row",
+        "from_text's doubling spine", doubling
+    );
+    println!("  {:<44} {:>7} B/row", "an Editor over the buffer", editor);
+    println!("  {:<44} {:>7} B/row", "THE WRAP TABLE", wrap);
+    println!(
+        "  {:<44} {:>7} B/row",
+        "fs::read and decode over from_text", read
+    );
+    println!(
+        "  {:<44} {:>7} B/row",
+        "the first frame's highlight", highlight
+    );
+    println!(
+        "  {:<44} {:>7} B/row",
+        "OPEN FILE, WRAP ON, OVER ITS CHARACTERS", total
+    );
+    println!();
+
+    // Each control is pinned to a size in the source, so changing a structure moves this assert
+    // rather than quietly moving what a file costs.
+    assert!(
+        (per_char - 4.0).abs() < 0.3,
+        "a character in one allocation cost {per_char} bytes, not 4"
+    );
+    assert!(
+        (spine - (std::mem::size_of::<Vec<char>>() as f64 + 8.0)).abs() < 4.0,
+        "a row cost {spine} bytes over its own characters, not the {} of a Vec<char> slot plus \
+         an 8-byte malloc header",
+        std::mem::size_of::<Vec<char>>() + 8
+    );
+    assert!(
+        (wrap - (std::mem::size_of::<usize>() + std::mem::size_of::<crate::RowWrap>()) as f64)
+            .abs()
+            < 4.0,
+        "the wrap table cost {wrap} bytes a row, not the {} of a usize prefix plus a RowWrap",
+        std::mem::size_of::<usize>() + std::mem::size_of::<crate::RowWrap>()
+    );
+    // The one surprise, and the reason a short-line file costs more than its rows: a row's buffer
+    // is sized by the line's BYTE length, so an ASCII row carries a quarter of its own payload
+    // again in padding. `doubling` says the spine is not the cause - one large allocation either
+    // way - so sizing the row vector up front would buy nothing here.
+    assert!(
+        (oversized - 32.0).abs() < 8.0,
+        "rows collected out of a &str cost {oversized} bytes a row over rows built at an exact \
+         capacity, not the 32 of a 128-byte chunk where 96 would have done"
+    );
+    assert!(
+        doubling.abs() < 8.0,
+        "from_text's doubling spine cost {doubling} bytes a row"
+    );
+    // `ensure_wrap_prefix` returns at once when wrap is off, so an editor that never builds the
+    // table pays nothing per row; and the highlight grid is a viewport, not a document.
+    assert!(
+        editor.abs() < 8.0,
+        "an Editor cost {editor} bytes a row over its buffer, so something in it scales with rows"
+    );
+    assert!(
+        highlight.abs() < 8.0,
+        "the first frame cost {highlight} bytes a row: the highlight grid is windowed, so it must \
+         not scale with rows"
+    );
+    assert!(
+        read.abs() < 12.0,
+        "reading from disk cost {read} bytes a row over the same text handed over in memory"
+    );
+    assert!(
+        (total - (spine + oversized + doubling + editor + wrap + read + highlight)).abs() < 3.0,
+        "the parts add to {} but an open file costs {total} bytes a row over its characters",
+        spine + oversized + doubling + editor + wrap + read + highlight
+    );
+}
+
+/// The sizes the measurement above attributes an open file's bytes to, pinned where a change to
+/// one of them is a change to that cost. `resident_bytes_per_row` is `#[ignore]`d, so this is the
+/// guard that runs in the suite: the wrap table is one `usize` prefix plus one `RowWrap` per row,
+/// and a plain row pays all of it and holds nothing extra, because the table is not sparse.
+#[test]
+fn the_wrap_table_costs_one_rowwrap_and_a_prefix_per_row() {
+    assert_eq!(std::mem::size_of::<usize>(), 8);
+    assert_eq!(std::mem::size_of::<Vec<char>>(), 24);
+    assert_eq!(std::mem::size_of::<crate::RowWrap>(), 32);
+
+    let mut text = String::new();
+    for i in 0..2_000 {
+        text.push_str(&format!("line {i} of a plain file\n"));
+    }
+    let mut e = Editor::new(
+        Buffer::from_text(&text, None, crate::encoding::Encoding::Utf8),
+        config::Config::default(),
+    );
+    e.text_w = 120;
+    e.text_h = 36;
+    e.ensure_wrap_prefix();
+    let bs = e.bs();
+    let rows = bs.buf.row_count();
+    assert_eq!(bs.wrap_rows.len(), rows);
+    assert_eq!(bs.wrap_prefix.len(), rows + 1);
+    assert!(
+        bs.wrap_rows.iter().all(|w| w.segs.is_none()),
+        "a plain row should need no segment vector"
+    );
+}

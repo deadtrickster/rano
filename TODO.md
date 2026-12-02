@@ -66,8 +66,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - `initialize` declares only diagnostics and sync (`src/lsp.rs:659`). Declare `completion`,
   `definition`, `hover`, `workDoneProgress`. Send `didClose`. Surface `showMessage`/`logMessage`
   (dropped at `src/lsp.rs:500`).
-- Every server request gets a `null` answer (`src/lsp.rs:714`). Answer by method: `[]` for
-  registerCapability, `[null,...]` for configuration, the real folders for workspaceFolders.
 - `didChange` sends the whole document (`src/lsp.rs:694`). Send ranges when the server allows.
 - `LspClient::shutdown` runs on the UI thread and waits up to 2 s: on close
   (`src/lsp_ctrl.rs:73`) and when a stale handshake client is dropped (`src/lsp_ctrl.rs:142`,

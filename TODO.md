@@ -31,6 +31,17 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   with nothing able to reach it: the filter's deadline and Esc both act on the current
   buffer only. Either poll every buffer's job, or stop a job when its buffer is closed
   or left.
+- Typing over a region that is a whole row's content leaves the cursor on a row that is gone.
+  `Buffer::cut_range` drains the row and then `remove_empty_line` removes the row itself
+  (`src/buffer.rs:348`, `:292`), and the caller sets the cursor to the region's start, whose
+  `row` index is now stale. On the last row the buffer ends up shorter than the cursor's row:
+  the typed character is dropped by `insert_char`'s `get_mut` guard (`src/buffer.rs:302`) and
+  the next `C-k`, Backspace or `RET` panics `index out of bounds` (`src/buffer.rs:132`, `:328`,
+  `:337`). On a middle row the character lands on the row that shifted up instead: mark `1:0`,
+  `End`, type `x` in `alpha`/`bravo charlie`/`delta` gives `alpha`/`xdelta`. `M-u` recovers.
+  Found by the random edit-sequence property; pinned by the `#[ignore]`d
+  `typing_over_the_whole_last_row_keeps_the_cursor_in_bounds` in `tests/edit_props.rs`, which
+  `Mark` stays out of that file's strategy for until this is fixed.
 
 ## Editing correctness
 
@@ -218,8 +229,6 @@ Engine is wasmtime (decided). No file watching or mtime polling (decided).
 
 ## Tests, CI, repo
 
-- Proptest over random edit sequences: undo restores the text, redo is its exact inverse, the
-  cursor stays in bounds.
 - CI: `cargo doc --no-deps`, `cargo deny` or `cargo audit`.
 - Cargo.toml has no `description` or `rust-version`. No CHANGELOG. Add `docs/ARCHITECTURE.md`
   (module map, event loop to draw).

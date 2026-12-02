@@ -50,11 +50,12 @@ pub enum LspEvent {
     },
     /// The result of a `textDocument/completion` request.
     Completion(Vec<CompletionItem>),
-    /// A request the server sent us (a method and an id): the client must answer it, and
-    /// a null result is enough for what rust-analyzer, gopls and bash-language-server send.
+    /// A request the server sent us (a method, an id and its params): the client must
+    /// answer it. The answer is by method - see [`server_response`].
     ServerRequest {
         id: u64,
         method: String,
+        params: Value,
     },
 }
 
@@ -476,6 +477,24 @@ fn parse_completion(v: &Value) -> Vec<CompletionItem> {
     out
 }
 
+/// The answer to a request the server sent us, by method. A bare `null` is not enough for
+/// the ones rust-analyzer, gopls and bash-language-server ask while setting up: a null
+/// `workspace/configuration` reads as "no settings" and a null `registerCapability` as a
+/// registration that failed, so each gets the shape the spec defines and everything else
+/// keeps the `null` that already worked.
+fn server_response(method: &str, params: &Value, folders: &Value) -> Value {
+    match method {
+        "client/registerCapability" | "client/unregisterCapability" => json!([]),
+        // One result per requested item, in order: a single `null` answers none of them.
+        "workspace/configuration" => {
+            let n = params["items"].as_array().map_or(0, |a| a.len());
+            Value::Array((0..n).map(|_| Value::Null).collect())
+        }
+        "workspace/workspaceFolders" => folders.clone(),
+        _ => Value::Null,
+    }
+}
+
 fn spawn_reader(
     stdout: ChildStdout,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
@@ -493,6 +512,7 @@ fn spawn_reader(
                     let _ = tx.send(LspEvent::ServerRequest {
                         id: i,
                         method: m.to_string(),
+                        params: v.get("params").cloned().unwrap_or(Value::Null),
                     });
                 }
                 // A notification from the server (method, no id).
@@ -704,18 +724,29 @@ impl LspClient {
     }
 
     /// Drain the notifications the reader thread delivered, and answer any request the
-    /// server sent (with a null result) so it is never left waiting on us.
+    /// server sent so it is never left waiting on us. See [`server_response`].
     pub fn poll(&mut self) -> Vec<LspEvent> {
         let mut out = Vec::new();
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                LspEvent::ServerRequest { id, method: _ } => {
-                    self.respond(id, Value::Null);
+                LspEvent::ServerRequest { id, method, params } => {
+                    let answer = server_response(&method, &params, &self.workspace_folders());
+                    self.respond(id, answer);
                 }
                 other => out.push(other),
             }
         }
         out
+    }
+
+    /// The workspace folders as we declared them at initialize, restated for a
+    /// `workspace/workspaceFolders` request.
+    fn workspace_folders(&self) -> Value {
+        let root_name = Path::new(&self.root_uri)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        json!([{ "uri": self.root_uri, "name": root_name }])
     }
 
     /// Fire-and-forget `textDocument/completion`; the response arrives as
@@ -1100,6 +1131,7 @@ mod tests {
         tx.send(LspEvent::ServerRequest {
             id: 5,
             method: "x".into(),
+            params: Value::Null,
         })
         .unwrap();
         let mut client = test_client(rx, buf.clone());
@@ -1114,6 +1146,64 @@ mod tests {
         let len = buf.lock().unwrap().len();
         assert!(client.poll().is_empty());
         assert_eq!(buf.lock().unwrap().len(), len);
+
+        // A configuration request is answered by method, on the way through poll.
+        tx.send(LspEvent::ServerRequest {
+            id: 6,
+            method: "workspace/configuration".into(),
+            params: json!({ "items": [ { "section": "a" }, { "section": "b" } ] }),
+        })
+        .unwrap();
+        assert!(client.poll().is_empty());
+        let written = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            written.contains("\"result\":[null,null]"),
+            "one answer per item: {written}"
+        );
+    }
+
+    /// The answer each server-request method gets. `null` for everything is what the
+    /// first client did, and it is the wrong shape for three of them.
+    #[test]
+    fn a_server_request_is_answered_by_method() {
+        let folders = json!([{ "uri": "file:///proj", "name": "proj" }]);
+        // A registration answers with an empty result, not a null the server reads
+        // as a failure.
+        assert_eq!(
+            server_response("client/registerCapability", &json!({}), &folders),
+            json!([])
+        );
+        assert_eq!(
+            server_response("client/unregisterCapability", &json!({}), &folders),
+            json!([])
+        );
+        // Configuration: one result per requested item, in order.
+        assert_eq!(
+            server_response(
+                "workspace/configuration",
+                &json!({ "items": [ { "section": "a" }, { "section": "b" }, { "section": "c" } ] }),
+                &folders
+            ),
+            json!([null, null, null])
+        );
+        assert_eq!(
+            server_response("workspace/configuration", &json!({}), &folders),
+            json!([])
+        );
+        // Workspace folders: the ones we declared, not a null that says none exist.
+        assert_eq!(
+            server_response("workspace/workspaceFolders", &Value::Null, &folders),
+            folders
+        );
+        // Anything else keeps the null that already satisfied it.
+        assert_eq!(
+            server_response("$/cancelRequest", &json!({ "id": 3 }), &folders),
+            Value::Null
+        );
+        assert_eq!(
+            server_response("window/workDoneProgress/create", &json!({}), &folders),
+            Value::Null
+        );
     }
 
     #[test]

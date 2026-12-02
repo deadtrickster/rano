@@ -48,6 +48,8 @@ prints them nano's way (^X, M-X). The keys do not change.
 | Key | What it does |
 |---|---|
 | `M-a` / `C-a` | Set or clear the mark. The region runs from it to the cursor |
+| `C-l` | Select the line the cursor is on |
+| `M-/` | Select the whole buffer |
 | `ESC` | Stop a running command, clear the mark, or cancel a prompt |
 | `C-k` | Cut the line, or the marked region. Repeat to cut more lines |
 | `M-6` | Copy the line, or the marked region |

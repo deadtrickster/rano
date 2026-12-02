@@ -344,6 +344,20 @@ pub fn commands() -> &'static [Command] {
                 |e| e.bs_mut().mark = None,
             ),
             cmd(
+                "select-line",
+                "Select Line",
+                Mark,
+                "Mark the row the cursor is on, whole.",
+                |e| e.select_line(),
+            ),
+            cmd(
+                "select-all",
+                "Select All",
+                Mark,
+                "Mark the whole buffer.",
+                |e| e.select_all(),
+            ),
+            cmd(
                 "cut",
                 "Cut",
                 Mark,
@@ -1115,6 +1129,8 @@ impl Keymaps {
             .bind("C-c", "show-location")
             .bind("C-/", "goto-line")
             .bind("C-a", "set-mark")
+            .bind("C-l", "select-line")
+            .bind("M-/", "select-all")
             .bind("C-d", "delete-char-cut")
             .bind("C-e", "line-end")
             .bind("C-h", "backspace")

@@ -48,7 +48,6 @@ only work around it.
 
 ## Features
 
-- Select line, select all.
 - LSP go-to-symbol, rename, format file or region (gofmt-on-save is the only formatter).
 - Undo history browser, undo count in the status line.
 - Session restore (`~/.local/state/rano/session.json`, `--no-session`).

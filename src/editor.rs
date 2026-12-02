@@ -3280,6 +3280,25 @@ impl Editor {
         };
     }
 
+    /// Select the row the cursor is on: the mark at its first character, the caret after its
+    /// last, so the region `cut`, `copy` and `filter` already derive is that row.
+    pub(crate) fn select_line(&mut self) {
+        let bs = self.bs_mut();
+        let row = bs.cursor.row;
+        let col = bs.buf.line_len(row);
+        bs.mark = Some(Pos { row, col: 0 });
+        bs.cursor = Pos { row, col };
+    }
+
+    /// Select the whole buffer: the mark before its first character, the caret after its last.
+    pub(crate) fn select_all(&mut self) {
+        let bs = self.bs_mut();
+        let row = bs.buf.row_count().saturating_sub(1);
+        let col = bs.buf.line_len(row);
+        bs.mark = Some(Pos { row: 0, col: 0 });
+        bs.cursor = Pos { row, col };
+    }
+
     pub(crate) fn start_goto(&mut self) {
         self.prompt = Some(Prompt {
             kind: PromptKind::GoTo,

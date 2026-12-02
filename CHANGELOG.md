@@ -23,6 +23,9 @@ Changes since `v0.11.0`, all of them on `master`.
 - A config line that cannot be parsed is said, with its line number, instead of being
   swallowed.
 - Help lists the keys the prompt line answers.
+- `C-l` selects the line under the cursor and `M-/` the whole buffer, as the mark's region,
+  so `C-k`, `M-6`, `M-|` and `M-r` act on it unchanged. Not `C-w`: in emacs that is
+  `kill-region` and in a readline shell delete-word.
 - `M-|` runs as a polled job with a 60 s deadline and Esc to stop, so a filter no
   longer blocks the UI.
 - The LSP client keeps the server's stderr, in memory and in `RANO_LSP_LOG`, so a

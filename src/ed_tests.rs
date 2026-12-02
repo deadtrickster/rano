@@ -3126,6 +3126,95 @@ fn a_mark_left_behind_by_a_join_is_a_region_the_buffer_still_has() {
     assert_eq!(ed.bs().cursor, Pos { row: 1, col: 1 });
 }
 
+#[test]
+fn select_all_then_cut_takes_the_whole_buffer() {
+    let mut ed = test_ed("alpha\nbravo\ncharlie");
+    press(&mut ed, KeyCode::Char('/'), Mods::ALT);
+    assert_eq!(ed.bs().mark, Some(Pos { row: 0, col: 0 }));
+    assert_eq!(ed.bs().cursor, Pos { row: 2, col: 7 });
+    assert_eq!(
+        ed.selection_text().as_deref(),
+        Some("alpha\nbravo\ncharlie\n"),
+        "every row, each with the newline that ends it"
+    );
+    press(&mut ed, KeyCode::Char('k'), Mods::CTRL);
+    assert_eq!(lines(&ed), vec![""], "the whole buffer was cut");
+    assert_eq!(ed.cut.len(), 3);
+    assert!(ed.cut_line, "pasting it back puts the rows back");
+}
+
+/// The last row is the one a file ends without a newline after, so its selection is the
+/// characters and nothing more: a newline there would be a character the file does not have.
+#[test]
+fn select_line_on_the_last_row_is_exactly_its_characters() {
+    let mut ed = test_ed("alpha\nbravo\ncharlie");
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    press(&mut ed, KeyCode::Char('l'), Mods::CTRL);
+    assert_eq!(ed.bs().mark, Some(Pos { row: 2, col: 0 }));
+    assert_eq!(ed.bs().cursor, Pos { row: 2, col: 7 });
+    assert_eq!(ed.selection_text().as_deref(), Some("charlie"));
+    press(&mut ed, KeyCode::Char('6'), Mods::ALT);
+    assert_eq!(ed.cut, vec!["charlie".chars().collect::<Vec<char>>()]);
+}
+
+#[test]
+fn select_line_from_the_middle_of_a_row_takes_the_row_whole() {
+    let mut ed = test_ed("alpha\nbravo tango\ncharlie");
+    ed.bs_mut().cursor = Pos { row: 1, col: 3 };
+    press(&mut ed, KeyCode::Char('l'), Mods::CTRL);
+    assert_eq!(ed.bs().mark, Some(Pos { row: 1, col: 0 }));
+    assert_eq!(ed.bs().cursor, Pos { row: 1, col: 11 });
+    assert_eq!(ed.selection_text().as_deref(), Some("bravo tango"));
+    press(&mut ed, KeyCode::Char('k'), Mods::CTRL);
+    assert_eq!(lines(&ed), vec!["alpha", "charlie"], "the row went whole");
+}
+
+#[test]
+fn select_all_in_an_empty_buffer_marks_a_region_with_nothing_in_it() {
+    let mut ed = test_ed("");
+    press(&mut ed, KeyCode::Char('/'), Mods::ALT);
+    assert_eq!(ed.bs().mark, Some(Pos { row: 0, col: 0 }));
+    assert_eq!(ed.bs().cursor, Pos { row: 0, col: 0 });
+    assert_eq!(ed.selection_text(), None, "nothing lies between them");
+    press(&mut ed, KeyCode::Char('k'), Mods::CTRL);
+    assert_eq!(lines(&ed), vec![""], "and a cut leaves the one empty row");
+}
+
+/// The mark a select sets is a position no edit owns: a Backspace that joins the row away
+/// leaves it naming a row the buffer no longer has, and only clamping it first keeps the
+/// region inside the text.
+#[test]
+fn a_select_then_a_shrinking_edit_cuts_the_region_the_buffer_still_has() {
+    let mut ed = test_ed("alpha\nbravo\ncharlie delta");
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    press(&mut ed, KeyCode::Char('l'), Mods::CTRL);
+    press(&mut ed, KeyCode::Home, Mods::NONE);
+    press(&mut ed, KeyCode::Backspace, Mods::NONE);
+    assert_eq!(lines(&ed), vec!["alpha", "bravocharlie delta"]);
+    assert_eq!(ed.bs().mark, Some(Pos { row: 2, col: 0 }), "past the end");
+    press(&mut ed, KeyCode::Char('k'), Mods::CTRL);
+    assert_eq!(lines(&ed), vec!["alpha", "charlie delta"]);
+}
+
+#[test]
+fn typing_over_select_all_replaces_the_whole_buffer() {
+    let mut ed = test_ed("alpha\nbravo");
+    press(&mut ed, KeyCode::Char('/'), Mods::ALT);
+    press_text(&mut ed, "new");
+    assert_eq!(lines(&ed), vec!["new"]);
+}
+
+#[test]
+fn typing_over_the_selected_line_replaces_exactly_that_row() {
+    let mut ed = test_ed("alpha\nbravo\ncharlie");
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    press(&mut ed, KeyCode::Char('l'), Mods::CTRL);
+    press_text(&mut ed, "X");
+    assert_eq!(lines(&ed), vec!["alpha", "X", "charlie"]);
+}
+
 /// Undo clamps the caret and not the mark, so a step that shortened the buffer left the mark
 /// pointing past the text that is back: the next region was measured from a column the row
 /// does not have.

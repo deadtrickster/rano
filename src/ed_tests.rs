@@ -199,6 +199,19 @@ fn sort_lines_leaves_the_row_the_selection_only_touches() {
     assert_eq!(lines(&ed), vec!["b", "c", "a"]);
 }
 
+/// The other end of the same rule: the selection end is exclusive, so a caret inside a
+/// row leaves that row unselected at the trailing end too. `cc`/`bb`/`aa` marked from
+/// `0:0` to `2:1` covers the first two rows, and `aa` stays where it is rather than
+/// moving to the top with its unselected tail behind it.
+#[test]
+fn sort_lines_leaves_the_row_the_selection_ends_inside() {
+    let mut ed = test_ed("cc\nbb\naa");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 2, col: 1 };
+    ed.sort_lines();
+    assert_eq!(lines(&ed), vec!["bb", "cc", "aa"]);
+}
+
 /// A selection inside one row covers no whole row, so nothing moves, no undo step is
 /// opened, and the line says so rather than pretending.
 #[test]

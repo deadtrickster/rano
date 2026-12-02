@@ -452,7 +452,7 @@ pub fn commands() -> &'static [Command] {
                 "match-bracket",
                 "To Bracket",
                 Move,
-                "Jump to the bracket matching the one at the cursor.",
+                "Jump to the bracket matching the one at the cursor, or the innermost one around it.",
                 |e| e.match_bracket(),
             ),
             cmd(

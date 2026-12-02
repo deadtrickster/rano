@@ -80,7 +80,7 @@ pub(crate) struct UndoStep {
 
 const WHEEL_LINES: isize = 3;
 
-/// The pairs `M-m` knows. `<` and `>` stay out: they are an operator in every language
+/// The pairs `M-]` knows. `<` and `>` stay out: they are an operator in every language
 /// where they are not a shift, so pairing them moves the caret somewhere unrelated.
 const BRACKET_PAIRS: [(char, char); 3] = [('(', ')'), ('{', '}'), ('[', ']')];
 
@@ -2878,7 +2878,7 @@ impl Editor {
         self.bs_mut().cursor = Pos { row: r, col: c };
     }
 
-    /// `M-m`: the bracket under the caret and its mate, or - on no bracket - the opening
+    /// `M-]`: the bracket under the caret and its mate, or - on no bracket - the opening
     /// bracket of the innermost pair still around it.
     pub(crate) fn match_bracket(&mut self) {
         let start = self.bs().cursor;

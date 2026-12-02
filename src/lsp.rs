@@ -67,7 +67,9 @@ pub enum LspEvent {
 }
 
 pub struct LspClient {
-    child: Child,
+    /// `None` once `shutdown` has handed the process to the thread that reaps it, which
+    /// is also what makes a second shutdown call do nothing.
+    child: Option<Child>,
     stdin: Box<dyn Write + Send>,
     next_id: u64,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
@@ -793,7 +795,7 @@ impl LspClient {
         );
 
         let mut client = Self {
-            child,
+            child: Some(child),
             stdin: Box::new(BufWriter::new(stdin)),
             next_id: 1,
             pending,
@@ -1038,14 +1040,55 @@ impl LspClient {
         let _ = write_message(self.stdin.as_mut(), &msg);
     }
 
+    /// How long the polite goodbye waits for the `shutdown` answer before the server is
+    /// killed: the same 2 s the synchronous client waited, now spent off the screen.
+    const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+    /// Ask the server to stop, and do not wait for it here. The goodbye is a `shutdown`
+    /// request whose answer can take the full 2 s, and this runs on the thread that owns
+    /// the screen twice over: when a buffer changes language (`lsp_ctrl::lsp_sync`) and
+    /// when a handshake that went stale is dropped (`lsp_poll`). A wedged server cost the
+    /// reader two frozen seconds at every close. The request still goes out here, so the
+    /// goodbye is not delayed by a thread being scheduled; its answer, the `exit` that
+    /// follows the answer and the reap go to a thread.
     pub fn shutdown(&mut self) {
-        if self.initialized {
-            let (id, rx) = self.request("shutdown", Value::Null);
-            let _ = self.wait(id, rx, Duration::from_secs(2));
-            self.notify("exit", Value::Null);
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let initialized = self.initialized;
+        self.initialized = false;
+        let id = self.next_id;
+        self.next_id += 1;
+        // Writes after this go to a sink: the client is on its way out, and dropping a
+        // message beats writing into a pipe nobody reads.
+        let mut stdin = std::mem::replace(&mut self.stdin, Box::new(std::io::sink()));
+        if !initialized {
+            // Nothing to say: the handshake never finished, so `exit` would be a
+            // message to a server that does not know us. Kill and reap, both immediate.
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let pending = self.pending.clone();
+        // Registering the id is what lets the reader thread deliver the answer, as
+        // `request` did; the spec's order is kept because `exit` waits for it.
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut m) = pending.lock() {
+            m.insert(id, tx);
+        }
+        let msg =
+            json!({ "jsonrpc": "2.0", "id": id, "method": "shutdown", "params": Value::Null });
+        let _ = write_message(stdin.as_mut(), &msg);
+        std::thread::spawn(move || {
+            let _ = rx.recv_timeout(Self::SHUTDOWN_WAIT);
+            if let Ok(mut m) = pending.lock() {
+                m.remove(&id);
+            }
+            let msg = json!({ "jsonrpc": "2.0", "method": "exit", "params": Value::Null });
+            let _ = write_message(stdin.as_mut(), &msg);
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
@@ -1432,7 +1475,7 @@ mod tests {
             "got: {written}"
         );
         assert!(written.contains("file:///tmp/x.rs"), "got: {written}");
-        // Drop would otherwise wait 2 s for a shutdown answer `cat` never sends.
+        // The goodbye is off the caller's thread now, but it still writes into `buf`.
         client.initialized = false;
 
         // Before the handshake the server has no document to close.
@@ -1445,6 +1488,33 @@ mod tests {
             buf2.lock().unwrap().is_empty(),
             "no didClose before initialize"
         );
+    }
+
+    /// The goodbye waits up to 2 s for an answer `cat` never sends. It used to wait on the
+    /// caller, and the caller is the thread that draws the screen: a wedged server cost two
+    /// frozen seconds every time a buffer changed language or a stale handshake landed.
+    #[test]
+    fn shutdown_does_not_wait_for_the_server_on_the_caller_s_thread() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (_, rx) = mpsc::channel();
+        let mut client = test_client(rx, buf.clone());
+        client.initialized = true;
+        let t = std::time::Instant::now();
+        client.shutdown();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "shutdown held the caller for {:?}",
+            t.elapsed()
+        );
+        // The request itself still goes out before the call returns, and a second call
+        // says nothing: the child is already handed over.
+        let written = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            written.contains("\"method\":\"shutdown\""),
+            "got: {written}"
+        );
+        client.shutdown();
+        assert_eq!(buf.lock().unwrap().len(), written.len());
     }
 
     #[test]
@@ -1487,7 +1557,7 @@ mod tests {
             .spawn()
             .unwrap();
         LspClient {
-            child,
+            child: Some(child),
             stdin: Box::new(SharedBuf(buf)),
             next_id: 1,
             pending: Arc::new(Mutex::new(HashMap::new())),

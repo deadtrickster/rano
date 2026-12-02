@@ -212,6 +212,9 @@ pub struct Editor {
     pub status: Option<Flash>,
     pub loc_until: Option<Instant>,
     pub quit: bool,
+    /// `C-z` was pressed: the host owns the terminal, so handing it back and stopping is its
+    /// work, not the editor's. Drained by [`Editor::take_suspend`].
+    pub suspend_wanted: bool,
     pub pending_write: Option<PathBuf>,
     pub(crate) pending_dir: Option<PathBuf>,
     pub quit_after_save: bool,
@@ -424,6 +427,7 @@ impl Editor {
             status: None,
             loc_until: None,
             quit: false,
+            suspend_wanted: false,
             pending_write: None,
             pending_dir: None,
             quit_after_save: false,

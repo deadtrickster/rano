@@ -13,6 +13,8 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Added
 
+- `^Z` suspends: the terminal is handed back whole (alternate screen, mouse, paste, cursor)
+  and `fg` re-enters it with a full repaint. Undo keeps `M-u`, so `C-z` is no longer its alias.
 - `-` as the file argument reads the document from stdin.
 - `NO_COLOR` is honoured. It is a request from the reader, so it outranks `COLORTERM`.
 - The search prompt's label carries `[case]` and `[re]`, and the replace prompt says

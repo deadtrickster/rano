@@ -106,6 +106,12 @@ impl Editor {
         self.quit
     }
 
+    /// `C-z` was pressed and the request is this host's to honour: hand the terminal back and
+    /// stop. Taken rather than read, so a host does it once per key.
+    pub fn take_suspend(&mut self) -> bool {
+        std::mem::take(&mut self.suspend_wanted)
+    }
+
     /// **Ask for the exit**: the same path `^X` takes - the modified buffers are offered for
     /// saving, and the editor decides. The server's `quit` and any host that wants a graceful
     /// end both come through here.
@@ -236,6 +242,22 @@ mod tests {
         assert!(ed.bs().syntax_diags.is_empty(), "not within the debounce");
         assert!(ed.tick(now + Duration::from_millis(400)));
         assert!(!ed.bs().syntax_diags.is_empty(), "flushed after it");
+    }
+
+    /// `^Z` suspends from an open prompt too: a prompt takes every key, and only a chord in the
+    /// HOST's map is answered over one, which is why the binary binds suspend in both.
+    #[test]
+    fn ctrl_z_reaches_the_host_over_an_open_prompt() {
+        let mut ed = ed("abc");
+        let mut host = crate::keymap::Keymap::new("host");
+        host.bind("C-z", "suspend");
+        ed.push_keymap(host);
+        ed.start_search();
+        assert!(ed.prompt.is_some(), "the premise: a prompt is open");
+        let out = super::key(&mut ed, key(crate::term::KeyCode::Char('z'), Mods::CTRL));
+        assert_eq!(out, crate::editor::KeyOutcome::Handled);
+        assert!(ed.take_suspend(), "^Z asked the host to suspend");
+        assert!(ed.prompt.is_some(), "and the prompt is still open after it");
     }
 
     #[test]

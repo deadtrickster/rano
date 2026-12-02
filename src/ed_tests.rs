@@ -4851,6 +4851,26 @@ fn a_filter_without_a_mark_flashes_instead_of_panicking() {
     assert_eq!(lines(&ed), vec!["b", "a"], "nothing was filtered");
 }
 
+/// `^Z` is the host's suspend, not a character and no longer undo: the editor types nothing,
+/// undoes nothing, and asks once.
+#[test]
+fn ctrl_z_asks_for_a_suspend_and_edits_nothing() {
+    let mut ed = test_ed("one\ntwo");
+    press_text(&mut ed, "ab");
+    assert!(!ed.take_suspend(), "nothing is asked before the key");
+    press(&mut ed, KeyCode::Char('z'), Mods::CTRL);
+    assert!(ed.take_suspend(), "^Z is the host's suspend");
+    assert!(
+        !ed.take_suspend(),
+        "asked once per press, not once per read"
+    );
+    assert_eq!(
+        lines(&ed),
+        vec!["abone", "two"],
+        "^Z typed or undid something"
+    );
+}
+
 /// M-| is a job: the command returns with the child still running, and the poll splices
 /// the output over the region as one undo step.
 #[test]

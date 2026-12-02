@@ -1,7 +1,8 @@
 //! Raw mode, the alternate screen, the window size, reading input, and the row-diffing
 //! painter. Fifty lines of `termios` rather than a TUI framework, because a framework's
 //! event loop would be the second one in the process. Every mode `enter` turns on is
-//! turned off by `restore`: on `Drop`, and in the panic hook before the message prints.
+//! turned off by `restore`: on `Drop`, in the panic hook before the message prints, and
+//! while a `^Z` suspend waits for its `fg`.
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -100,12 +101,12 @@ pub enum Progress {
 
 impl Progress {
     /// The OSC 9;4 state and value for this.
-    fn osc(self) -> &'static [u8] {
+    fn osc(self) -> &'static str {
         match self {
-            Progress::Idle => b"\x1b]9;4;0\x07",
-            Progress::Busy => b"\x1b]9;4;3\x07",
-            Progress::Waiting => b"\x1b]9;4;4;100\x07",
-            Progress::Failed => b"\x1b]9;4;2;100\x07",
+            Progress::Idle => "\x1b]9;4;0\x07",
+            Progress::Busy => "\x1b]9;4;3\x07",
+            Progress::Waiting => "\x1b]9;4;4;100\x07",
+            Progress::Failed => "\x1b]9;4;2;100\x07",
         }
     }
 }
@@ -177,43 +178,19 @@ impl Terminal {
         if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let mut raw = original;
-        unsafe { libc::cfmakeraw(&mut raw) };
-        // A 100 ms read timeout so the render loop can also service the network.
-        raw.c_cc[libc::VMIN] = 0;
-        raw.c_cc[libc::VTIME] = 1;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut out = std::io::stdout();
-        // Alternate screen, cursor hidden until a frame says where, bracketed paste, and the
-        // title stack (`CSI 22;0 t`). `let _ =` on every write: a lost mode sequence at startup
-        // is not worth aborting an editor over.
-        let _ = out.write_all(b"\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h");
-        match options.mouse {
-            Mouse::Off => {}
-            Mouse::Buttons => {
-                let _ = out.write_all(b"\x1b[?1002h\x1b[?1006h");
-            }
-            Mouse::Any => {
-                let _ = out.write_all(b"\x1b[?1003h\x1b[?1006h");
-            }
-        }
-        if options.block_cursor {
-            let _ = out.write_all(b"\x1b[2 q");
-        }
+        // **Raw mode before the terminal is asked what it speaks.** The kitty-graphics answer
+        // arrives on stdin with no newline, so in canonical mode `poll` never reports it and
+        // `Proto::detect` answers `None`: `src/term/proto.rs` says the exchange only works in raw
+        // mode, and it is the last rung of the detection ladder for exactly that reason.
+        set_raw(fd, &original)?;
         // The terminal's extras, each only where it is spoken (see `super::features`).
         let features = Features::detect();
-        if features.keys {
-            let _ = out.write_all(b"\x1b[>1u");
-        }
-        if features.notify {
-            let _ = out.write_all(b"\x1b[?1004h");
-        }
+        let mut out = std::io::stdout();
+        write_enter(&mut out, features, options);
         if features.background {
             let _ = out.write_all(b"\x1b]11;?\x1b\\");
+            let _ = out.flush();
         }
-        let _ = out.flush();
 
         // Restore before anything is printed, or the panic message is a staircase.
         let saved = original;
@@ -261,7 +238,7 @@ impl Terminal {
             return;
         }
         let mut out = std::io::stdout();
-        let _ = out.write_all(p.osc());
+        let _ = out.write_all(p.osc().as_bytes());
         let _ = out.flush();
         self.progress.set(p);
     }
@@ -495,6 +472,46 @@ impl Terminal {
         self.full.set(true);
     }
 
+    /// Hand the terminal back and stop: the whole teardown, then `SIGTSTP`. The line after the
+    /// raise is the resume, so no handler runs and nothing here has to be async-signal-safe.
+    /// `raise` is this process only: a `^T` job in its own group and the language server keep
+    /// running, and their pipes are never closed.
+    pub fn suspend(&self) {
+        if !self.entered {
+            return;
+        }
+        // Typeahead after the `^Z` is the shell's, and it is in this process's queue until the
+        // terminal is given back: flushed here or the shell never sees it.
+        unsafe { libc::tcflush(self.fd, libc::TCIFLUSH) };
+        restore(self.fd, &self.original, self.features, self.options);
+        unsafe { libc::raise(libc::SIGTSTP) };
+        self.resume();
+    }
+
+    /// Back on the alternate screen at whatever size the terminal is now, remembering nothing
+    /// about the glass: the next frame repaints every row, and `paint_to` sees a resize itself.
+    fn resume(&self) {
+        // Bytes typed at the shell are not events, and half an escape in the carry would poison
+        // the decoder, so both queues go.
+        unsafe { libc::tcflush(self.fd, libc::TCIFLUSH) };
+        self.pending.borrow_mut().clear();
+        self.last_raw.borrow_mut().clear();
+        self.resume_into(&mut std::io::stdout());
+    }
+
+    /// [`Terminal::resume`] writing where it is told, so a test can see the two things a resume
+    /// must do: enter again, and leave the glass unknown. A resume that cannot put raw mode back
+    /// still enters: the frame, not the keyboard, is what a `fg` visibly needs.
+    fn resume_into(&self, out: &mut dyn std::io::Write) {
+        let _ = set_raw(self.fd, &self.original);
+        write_enter(out, self.features, self.options);
+        // The teardown popped the title and took the tab's progress bar away, so neither cache may
+        // still claim its old value: their setters write only on a change, and the change happened.
+        self.title.borrow_mut().clear();
+        self.progress.set(Progress::Idle);
+        self.invalidate();
+    }
+
     /// Frames drawn, and how many of those wrote nothing.
     pub fn frame_counts(&self) -> (u64, u64) {
         (self.frames.get(), self.silent.get())
@@ -633,36 +650,81 @@ pub fn window_title_text(title: &str) -> String {
         .to_string()
 }
 
+/// Every mode `enter` turns on, written. Shared by the first entry and the resume after a suspend,
+/// so a resume cannot come back missing a mode the first entry set. `let _ =` on the write: a lost
+/// mode sequence is never worth aborting an editor over.
+fn write_enter(out: &mut dyn std::io::Write, features: Features, options: Options) {
+    let _ = out.write_all(enter_sequence(features, options).as_bytes());
+    let _ = out.flush();
+}
+
+/// `original` made raw, with the 100 ms read timeout that lets the render loop service the network.
+fn set_raw(fd: i32, original: &libc::termios) -> std::io::Result<()> {
+    let mut raw = *original;
+    unsafe { libc::cfmakeraw(&mut raw) };
+    raw.c_cc[libc::VMIN] = 0;
+    raw.c_cc[libc::VTIME] = 1;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Every mode `enter` turns on, in the order it turns them on: alternate screen, cursor hidden
+/// until a frame says where, bracketed paste, title stack (`CSI 22;0 t`), then the extras.
+fn enter_sequence(features: Features, options: Options) -> String {
+    let mut s = String::from("\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h");
+    match options.mouse {
+        Mouse::Off => {}
+        Mouse::Buttons => s.push_str("\x1b[?1002h\x1b[?1006h"),
+        Mouse::Any => s.push_str("\x1b[?1003h\x1b[?1006h"),
+    }
+    if options.block_cursor {
+        s.push_str("\x1b[2 q");
+    }
+    if features.keys {
+        s.push_str("\x1b[>1u");
+    }
+    if features.notify {
+        s.push_str("\x1b[?1004h");
+    }
+    s
+}
+
+/// Every mode `enter` turned on, off again in reverse. One list, so the suspend path and the exit
+/// path cannot drift: `every_mode_enter_turns_on_is_turned_off` pairs the two.
+fn leave_sequence(features: Features, options: Options) -> String {
+    let mut s = String::new();
+    // The extras first, each only where `enter` turned it on.
+    if features.keys {
+        s.push_str("\x1b[<u");
+    }
+    if features.notify {
+        s.push_str("\x1b[?1004l");
+    }
+    if features.progress {
+        s.push_str(Progress::Idle.osc());
+    }
+    // Then synchronised update, mouse, paste, cursor shape, the cursor shown, the alternate
+    // screen left, and the title popped.
+    s.push_str("\x1b[?2026l");
+    match options.mouse {
+        Mouse::Off => {}
+        Mouse::Buttons => s.push_str("\x1b[?1006l\x1b[?1002l"),
+        Mouse::Any => s.push_str("\x1b[?1006l\x1b[?1003l"),
+    }
+    s.push_str("\x1b[?2004l");
+    if options.block_cursor {
+        s.push_str("\x1b[0 q");
+    }
+    s.push_str("\x1b[?25h\x1b[?1049l\x1b[23;0t");
+    s
+}
+
 fn restore(fd: i32, original: &libc::termios, features: Features, options: Options) {
     unsafe { libc::tcsetattr(fd, libc::TCSANOW, original) };
     let mut out = std::io::stdout();
-    // The extras first, each only where `enter` turned it on.
-    if features.keys {
-        let _ = out.write_all(b"\x1b[<u");
-    }
-    if features.notify {
-        let _ = out.write_all(b"\x1b[?1004l");
-    }
-    if features.progress {
-        let _ = out.write_all(Progress::Idle.osc());
-    }
-    // Every mode `enter` turned on, off again in reverse: synchronised update, mouse, paste,
-    // cursor shape, then show the cursor, leave the alternate screen and pop the title.
-    let _ = out.write_all(b"\x1b[?2026l");
-    match options.mouse {
-        Mouse::Off => {}
-        Mouse::Buttons => {
-            let _ = out.write_all(b"\x1b[?1006l\x1b[?1002l");
-        }
-        Mouse::Any => {
-            let _ = out.write_all(b"\x1b[?1006l\x1b[?1003l");
-        }
-    }
-    let _ = out.write_all(b"\x1b[?2004l");
-    if options.block_cursor {
-        let _ = out.write_all(b"\x1b[0 q");
-    }
-    let _ = out.write_all(b"\x1b[?25h\x1b[?1049l\x1b[23;0t");
+    let _ = out.write_all(leave_sequence(features, options).as_bytes());
     let _ = out.flush();
 }
 
@@ -961,5 +1023,133 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64("ключ".as_bytes()), "0LrQu9GO0Yc=");
+    }
+
+    /// The `?N` modes a sequence turns on (`h`) or off (`l`), in the order written.
+    fn modes(s: &str) -> Vec<(String, char)> {
+        let mut out = Vec::new();
+        for piece in s.split("\x1b[?").skip(1) {
+            let Some(end) = piece.find(['h', 'l']) else {
+                continue;
+            };
+            let (param, on) = piece.split_at(end);
+            out.push((
+                param.to_string(),
+                on.chars().next().expect("the h or the l"),
+            ));
+        }
+        out
+    }
+
+    /// **Every mode `enter` turns on is turned off again**, which is what a suspend hands back to
+    /// the shell: mouse still on means the shell under us eats the operator's clicks, and paste
+    /// still on means a paste there inserts garbage. The suspend path writes `leave_sequence` and
+    /// nothing of its own, so this pairing is the whole of "the teardown is complete".
+    #[test]
+    fn every_mode_enter_turns_on_is_turned_off() {
+        for options in [
+            Options {
+                mouse: Mouse::Off,
+                block_cursor: false,
+            },
+            Options {
+                mouse: Mouse::Buttons,
+                block_cursor: true,
+            },
+            Options {
+                mouse: Mouse::Any,
+                block_cursor: false,
+            },
+        ] {
+            for features in [Features::default(), Features::ALL] {
+                let on = enter_sequence(features, options);
+                let off = leave_sequence(features, options);
+                assert!(
+                    on.contains("\x1b[?1049h") && off.contains("\x1b[?1049l"),
+                    "the alternate screen is left again: {off:?}"
+                );
+                assert!(
+                    off.contains("\x1b[?25h"),
+                    "the cursor is shown again, whatever the glass: {off:?}"
+                );
+                for (param, dir) in modes(&on) {
+                    let want = if dir == 'h' { 'l' } else { 'h' };
+                    assert!(
+                        modes(&off).iter().any(|(p, d)| *p == param && *d == want),
+                        "?{param}{dir} is turned on and never off: {on:?} then {off:?}"
+                    );
+                }
+                // The two modes that are not `?N`: the kitty keyboard and the cursor shape.
+                assert_eq!(on.contains("\x1b[>1u"), features.keys);
+                assert_eq!(off.contains("\x1b[<u"), features.keys);
+                assert_eq!(on.contains("\x1b[2 q"), options.block_cursor);
+                assert_eq!(off.contains("\x1b[0 q"), options.block_cursor);
+                // And the title stack: pushed on the way in, popped on the way out.
+                assert!(on.contains("\x1b[22;0t") && off.contains("\x1b[23;0t"));
+            }
+        }
+        // Mouse off in the reverse of the order it went on: the `?1006` encoding last on, first off.
+        let buttons = Options {
+            mouse: Mouse::Buttons,
+            block_cursor: false,
+        };
+        assert!(leave_sequence(Features::ALL, buttons).contains("\x1b[?1006l\x1b[?1002l"));
+        let any = Options {
+            mouse: Mouse::Any,
+            block_cursor: false,
+        };
+        assert!(leave_sequence(Features::ALL, any).contains("\x1b[?1006l\x1b[?1003l"));
+    }
+
+    /// A resume enters the alternate screen again and claims nothing about the glass, so the next
+    /// frame paints every row: a half-drawn frame after `fg` is a resume that kept a stale diff.
+    #[test]
+    fn a_resumed_terminal_enters_again_and_repaints_every_row() {
+        let t = Terminal::headless();
+        let frame: Vec<String> = ["one", "two", "three"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut sink = Vec::new();
+        t.paint_to(&mut sink, &frame, None);
+        assert_eq!(
+            *t.shown.borrow(),
+            frame,
+            "the premise: a frame is on the glass"
+        );
+
+        let mut entered = Vec::new();
+        t.resume_into(&mut entered);
+        let entered = String::from_utf8(entered).expect("escape bytes are ascii");
+        assert!(
+            entered.contains("\x1b[?1049h"),
+            "back on the alt screen: {entered:?}"
+        );
+        assert!(
+            entered.contains("\x1b[?2004h"),
+            "bracketed paste back on: {entered:?}"
+        );
+
+        let mut sink = Vec::new();
+        t.paint_to(&mut sink, &frame, None);
+        let sent = String::from_utf8(sink).expect("ascii");
+        assert!(sent.contains("\x1b[2J"), "a whole erase first: {sent:?}");
+        for row in &frame {
+            assert!(sent.contains(row.as_str()), "{row} is repainted: {sent:?}");
+        }
+    }
+
+    /// The teardown takes the tab's progress bar and the title away, so neither cache may still
+    /// claim one: `set_progress` and `set_title` write only on a change, and a stale value would
+    /// make them write nothing, leaving the bar gone and the title the shell's for the rest of
+    /// the run.
+    #[test]
+    fn a_resume_forgets_what_the_teardown_undid() {
+        let t = Terminal::headless();
+        t.progress.set(Progress::Busy);
+        t.title.borrow_mut().push_str("rano: notes.txt");
+        t.resume_into(&mut Vec::new());
+        assert_eq!(t.progress.get(), Progress::Idle);
+        assert!(t.title.borrow().is_empty());
     }
 }

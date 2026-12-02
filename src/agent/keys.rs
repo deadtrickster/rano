@@ -76,14 +76,9 @@ pub const SHARED: &[Shared] = &[
         hint: "next mark or diagnostic",
         also: &[],
     },
-    // The three aliases: the same actions both widgets already have, under one key each.
-    Shared {
-        action: "undo",
-        key: "C-z",
-        scope: Scope::Editor,
-        hint: "undo",
-        also: &[],
-    },
+    // The two aliases: the same actions both widgets already have, under one key each. Undo's
+    // `C-z` is gone from here: it suspends in rano, as it does in emacs, and `M-u` is the undo
+    // both programs keep.
     Shared {
         action: "redo",
         key: "M-z",

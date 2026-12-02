@@ -633,6 +633,14 @@ fn run(
                     // The terminal's keys come first: a focused terminal's typing must never
                     // edit the file behind it. Everything else is the editor's own maps.
                     let _ = rano::host::key(&mut ed, k);
+                    // `^Z`: the editor cannot hand back a terminal it does not own, so the key
+                    // only asks, and the teardown, the stop and the re-entry happen here.
+                    if ed.take_suspend() {
+                        // The resume draws nothing itself: the next pass reads `terminal.size()`
+                        // at the top and lays the frame out fresh, which is what a `fg` after a
+                        // resize needs.
+                        terminal.suspend();
+                    }
                     dirty = true;
                 }
                 Event::Paste(t) => {
@@ -1243,7 +1251,11 @@ fn panel_view<'a>(
 /// embedder that pushes no such map never gets them, and never forks a shell it cannot draw.
 fn host_map() -> rano::keymap::Keymap {
     let mut host = rano::keymap::Keymap::new("host");
-    host.bind("M-0", "toggle-terminal")
+    // `C-z` is here as well as in the global map, for the one case the global map cannot
+    // reach: a prompt takes every key, and only a host chord is answered over one, so
+    // suspending mid-search would otherwise do nothing.
+    host.bind("C-z", "suspend")
+        .bind("M-0", "toggle-terminal")
         .bind("M-i", "toggle-panel")
         .bind("C-]", "cross-panel")
         .bind("M-m", "zoom-panel");

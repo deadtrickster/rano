@@ -46,7 +46,6 @@ only work around it.
 
 ## UX
 
-- No `^Z` suspend. Leave the alt screen, stop, restore on SIGCONT.
 - Mouse support is not verified live (`tmux send-keys -M`).
 
 ## Features

@@ -587,6 +587,13 @@ pub fn commands() -> &'static [Command] {
                 |e| e.wrap = !e.wrap,
             ),
             cmd(
+                "suspend",
+                "Suspend",
+                Host,
+                "Give the terminal back and stop; `fg` puts the editor back on the screen.",
+                |e| e.suspend_wanted = true,
+            ),
+            cmd(
                 "toggle-terminal",
                 "Terminal",
                 Host,
@@ -1103,6 +1110,7 @@ impl Keymaps {
             .bind("C-k", "cut")
             .bind("C-u", "paste")
             .bind("C-t", "execute")
+            .bind("C-z", "suspend")
             .bind("C-j", "justify")
             .bind("C-c", "show-location")
             .bind("C-/", "goto-line")

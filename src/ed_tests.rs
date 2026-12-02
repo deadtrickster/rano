@@ -178,6 +178,40 @@ fn sort_lines_case_insensitive_and_region() {
     assert_eq!(lines(&ed), vec!["a", "A", "B", "b"]);
 }
 
+/// A selection that cuts a row is not a selection of that row: the rows at the ends move
+/// only when the selection covers them from column 0 to their end.
+#[test]
+fn sort_lines_sorts_only_the_rows_it_covers_whole() {
+    let mut ed = test_ed("d\nc\nb\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 1 });
+    ed.bs_mut().cursor = Pos { row: 3, col: 1 };
+    ed.sort_lines();
+    assert_eq!(lines(&ed), vec!["d", "a", "b", "c"]);
+}
+
+/// A caret at column 0 holds nothing of the row it sits on, so that row stays where it is.
+#[test]
+fn sort_lines_leaves_the_row_the_selection_only_touches() {
+    let mut ed = test_ed("c\nb\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 2, col: 0 };
+    ed.sort_lines();
+    assert_eq!(lines(&ed), vec!["b", "c", "a"]);
+}
+
+/// A selection inside one row covers no whole row, so nothing moves, no undo step is
+/// opened, and the line says so rather than pretending.
+#[test]
+fn sort_lines_with_no_whole_row_says_so_and_moves_nothing() {
+    let mut ed = test_ed("b\na");
+    ed.bs_mut().mark = Some(Pos { row: 0, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 0, col: 1 };
+    ed.sort_lines();
+    assert_eq!(lines(&ed), vec!["b", "a"], "nothing moved");
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("Nothing to sort"), "status: {st}");
+}
+
 #[test]
 fn save_preserves_crlf() {
     let d = temp_dir("crlf");

@@ -157,12 +157,14 @@ impl Buffer {
         self.lines.to_vec()
     }
 
-    /// Sort rows `[a, b)` in place: a chunked store cannot lend out a `&mut [Vec<char>]`.
-    pub fn sort_rows_by<F>(&mut self, a: usize, b: usize, f: F)
+    /// Sort rows `[a, b)` by a key built once per row: a chunked store cannot lend out a
+    /// `&mut [Vec<char>]`, and a comparator that builds a key pays for it per comparison.
+    pub fn sort_rows_keyed<K, F>(&mut self, a: usize, b: usize, key: F)
     where
-        F: FnMut(&Vec<char>, &Vec<char>) -> std::cmp::Ordering,
+        K: Ord,
+        F: FnMut(&Vec<char>) -> K,
     {
-        self.lines.sort_range_by(a, b, f);
+        self.lines.sort_range_keyed(a, b, key);
     }
 
     /// Replace row `r`. Out of range is a no-op, like every other row operation here.

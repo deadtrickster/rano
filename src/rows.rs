@@ -1203,6 +1203,31 @@ impl Rows {
             }
         }
     }
+
+    /// Sort rows `[a, b)` by a key built once per row. A comparator that builds a key pays
+    /// for it once per comparison, so O(n log n) times; this pays n. Stable, like
+    /// `sort_range_by`, so rows with the same key keep the order they had.
+    pub fn sort_range_keyed<K, F>(&mut self, a: usize, b: usize, mut key: F)
+    where
+        K: Ord,
+        F: FnMut(&Vec<char>) -> K,
+    {
+        let b = b.min(self.len);
+        if a >= b {
+            return;
+        }
+        let mut keyed: Vec<(K, Vec<char>)> = self
+            .range(a, b)
+            .into_iter()
+            .map(|row| (key(&row), row))
+            .collect();
+        keyed.sort_by(|x, y| x.0.cmp(&y.0));
+        for (k, (_, row)) in keyed.into_iter().enumerate() {
+            if let Some(slot) = self.get_mut(a + k) {
+                *slot = row;
+            }
+        }
+    }
 }
 
 impl Index<usize> for Rows {
@@ -1433,6 +1458,31 @@ mod rows_tests {
         // And nothing outside the region moved.
         assert_eq!(flat(&r.range(0, a)), flat(&want[0..a]));
         assert_eq!(flat(&r.range(b, rows.len())), flat(&want[b..rows.len()]));
+    }
+
+    /// `sort_range_keyed` sorts exactly as `sort_range_by` does on the same key, and builds
+    /// that key once per row: the whole reason it exists.
+    #[test]
+    fn sort_range_keyed_sorts_the_same_on_one_key_per_row() {
+        let rows: Vec<Vec<char>> = (0..2 * CHUNK)
+            .map(|i| format!("Row {i}").chars().collect())
+            .collect();
+        let mut r = Rows::from_vec(rows.clone());
+        let (a, b) = (CHUNK - 3, CHUNK + 40);
+        let mut want = rows.clone();
+        want[a..b].sort_by(|x, y| {
+            x.iter()
+                .collect::<String>()
+                .to_lowercase()
+                .cmp(&y.iter().collect::<String>().to_lowercase())
+        });
+        let mut built = 0usize;
+        r.sort_range_keyed(a, b, |row| {
+            built += 1;
+            row.iter().collect::<String>().to_lowercase()
+        });
+        assert_eq!(flat(&r.to_vec()), flat(&want), "sorted region");
+        assert_eq!(built, b - a, "one key per row, not one per comparison");
     }
 
     /// Splitting is the one place a chunk stops being its neighbours' size, so the index has to

@@ -4270,14 +4270,28 @@ impl Editor {
         let (top, bot) = match self.bs().mark {
             Some(mark) => {
                 let (a, b) = normalize(mark, self.bs().cursor);
-                (a.row, b.row)
+                // Only the rows the selection covers whole. A row the caret cut in half is
+                // not the row that was pointed at, and sorting it moves text nobody
+                // selected to a place outside the region.
+                let top = if a.col == 0 { a.row } else { a.row + 1 };
+                let bot = if b.col == 0 {
+                    b.row.saturating_sub(1)
+                } else {
+                    b.row
+                };
+                (top, bot)
             }
             None => (0, self.bs().buf.row_count().saturating_sub(1)),
         };
+        if top >= bot {
+            self.flash("Nothing to sort");
+            return;
+        }
         self.begin_action(ActionKind::Sort, top, bot + 1);
-        self.bs_mut().buf.sort_rows_by(top, bot + 1, |a, b| {
-            let key = |l: &Vec<char>| l.iter().collect::<String>().to_lowercase();
-            key(a).cmp(&key(b))
+        // The lowercased row is the key, and it is built once per row rather than twice
+        // per comparison.
+        self.bs_mut().buf.sort_rows_keyed(top, bot + 1, |l| {
+            l.iter().collect::<String>().to_lowercase()
         });
         self.bs_mut().mark = None;
         self.finish_step();

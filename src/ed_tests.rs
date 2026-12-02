@@ -212,6 +212,58 @@ fn sort_lines_with_no_whole_row_says_so_and_moves_nothing() {
     assert!(st.contains("Nothing to sort"), "status: {st}");
 }
 
+/// On a bracket, its mate.
+#[test]
+fn match_bracket_from_a_bracket_goes_to_its_mate() {
+    let mut ed = test_ed("fn f(a) { g(b + c); }");
+    ed.bs_mut().cursor = Pos { row: 0, col: 8 };
+    ed.match_bracket();
+    assert_eq!(ed.bs().cursor, Pos { row: 0, col: 20 });
+}
+
+/// Not on a bracket: the opening bracket of the innermost pair still around the caret,
+/// which is the block the reader is standing in. The old key looked ahead five chars and
+/// found nothing here.
+#[test]
+fn match_bracket_from_inside_goes_to_the_innermost_opening_bracket() {
+    let mut ed = test_ed("fn f(a) { g(b + c); }");
+    // `b` sits inside `(` at 11, which sits inside `{` at 8.
+    ed.bs_mut().cursor = Pos { row: 0, col: 12 };
+    ed.match_bracket();
+    assert_eq!(ed.bs().cursor, Pos { row: 0, col: 11 });
+}
+
+/// A `}` inside a comment is not the end of the block: the walk skips what the parse says
+/// is a comment and lands on the real one.
+#[test]
+fn match_bracket_walks_past_a_bracket_in_a_comment() {
+    let mut ed = named_ed("fn f() {\n    // }\n}\n", "t.rs");
+    ed.ensure_highlight();
+    ed.bs_mut().cursor = Pos { row: 0, col: 7 };
+    ed.match_bracket();
+    assert_eq!(ed.bs().cursor, Pos { row: 2, col: 0 });
+}
+
+/// A bracket inside a string is text. With the caret on it there is nothing to match and
+/// no pair around it, so the key says so rather than pairing two characters that have
+/// nothing to do with each other.
+#[test]
+fn match_bracket_ignores_a_bracket_inside_a_string() {
+    let text = "let s = \"(no)\";\nlet t = (1);\n";
+    let col = text.find('(').expect("the fixture has one");
+    let mut ed = named_ed(text, "t.rs");
+    ed.ensure_highlight();
+    ed.bs_mut().cursor = Pos { row: 0, col };
+    ed.match_bracket();
+    assert_eq!(
+        ed.bs().cursor,
+        Pos { row: 0, col },
+        "the caret stays on the bracket that is text"
+    );
+    let st = ed.status_text().unwrap();
+    assert!(st.contains("No matching bracket"), "status: {st}");
+}
+
 #[test]
 fn save_preserves_crlf() {
     let d = temp_dir("crlf");

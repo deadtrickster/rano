@@ -80,6 +80,10 @@ pub(crate) struct UndoStep {
 
 const WHEEL_LINES: isize = 3;
 
+/// The pairs `M-m` knows. `<` and `>` stay out: they are an operator in every language
+/// where they are not a shift, so pairing them moves the caret somewhere unrelated.
+const BRACKET_PAIRS: [(char, char); 3] = [('(', ')'), ('{', '}'), ('[', ']')];
+
 /// When the chrome's status row is drawn. `WhenBusy` is for a pane a host frames itself: the row
 /// is where rano's prompts and messages live, and the host's own status line has the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2841,22 +2845,17 @@ impl Editor {
         self.bs_mut().cursor = Pos { row: r, col: c };
     }
 
+    /// `M-m`: the bracket under the caret and its mate, or - on no bracket - the opening
+    /// bracket of the innermost pair still around it.
     pub(crate) fn match_bracket(&mut self) {
-        let pairs: [(char, char); 3] = [('(', ')'), ('{', '}'), ('[', ']')];
         let start = self.bs().cursor;
-        // Copy the at-cursor chars out so the search below can borrow the
-        // buffer freely.
-        let window: Vec<char> = {
-            let line = self.bs().buf.row(start.row);
-            (0..5)
-                .map(|o| start.col.saturating_add(o))
-                .take_while(|&i| i < line.len())
-                .map(|i| line[i])
-                .collect()
-        };
-        for (offset, ch) in window.into_iter().enumerate() {
-            let idx = start.col.saturating_add(offset);
-            for &(open, close) in &pairs {
+        let at = self.bs().buf.row(start.row).get(start.col).copied();
+        // The caret's own character and nothing else. Looking ahead five chars paired a
+        // bracket the caret was nowhere near.
+        if let Some(ch) = at
+            && !self.in_string_or_comment(start)
+        {
+            for &(open, close) in &BRACKET_PAIRS {
                 let (target, dir) = if ch == open {
                     (close, 1)
                 } else if ch == close {
@@ -2864,13 +2863,55 @@ impl Editor {
                 } else {
                     continue;
                 };
-                if let Some(pos) = self.find_matching(start.row, idx, target, dir) {
+                if let Some(pos) = self.find_matching(start.row, start.col, target, dir) {
                     self.bs_mut().cursor = pos;
                     return;
                 }
             }
         }
+        if let Some(pos) = self.enclosing_bracket(start) {
+            self.bs_mut().cursor = pos;
+            return;
+        }
         self.flash("No matching bracket");
+    }
+
+    /// What the parse says about a position. Outside the highlighted window there is no
+    /// answer, and no answer is read as code.
+    fn in_string_or_comment(&self, p: Pos) -> bool {
+        self.bs().hl.style_at(p).is_some_and(|s| {
+            s.roles()
+                .any(|r| matches!(r, Role::Comment | Role::StringLit))
+        })
+    }
+
+    /// The innermost pair still open at `at`: the text up to the caret walked with a stack
+    /// of the opens seen. O(document), like the walk to a mate, and the same keystroke.
+    fn enclosing_bracket(&self, at: Pos) -> Option<Pos> {
+        let mut stack: Vec<(char, Pos)> = Vec::new();
+        for r in 0..=at.row {
+            let line = self.bs().buf.row(r);
+            let last = if r == at.row {
+                at.col.min(line.len())
+            } else {
+                line.len()
+            };
+            for (c, &ch) in line.iter().enumerate().take(last) {
+                let Some(&(open, _)) = BRACKET_PAIRS.iter().find(|p| p.0 == ch || p.1 == ch) else {
+                    continue;
+                };
+                let p = Pos { row: r, col: c };
+                if self.in_string_or_comment(p) {
+                    continue;
+                }
+                if ch == open {
+                    stack.push((open, p));
+                } else if stack.last().is_some_and(|(o, _)| *o == open) {
+                    stack.pop();
+                }
+            }
+        }
+        stack.last().map(|(_, p)| *p)
     }
 
     fn find_matching(&self, row: usize, col: usize, target: char, dir: i64) -> Option<Pos> {
@@ -2902,15 +2943,26 @@ impl Editor {
                 continue;
             }
             let ch = line[c as usize];
-            if ch == start_ch {
-                depth += 1;
-            } else if ch == target {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(Pos {
-                        row: r as usize,
-                        col: c as usize,
-                    });
+            if ch == start_ch || ch == target {
+                // A bracket the parse puts inside a string or a comment is text: pairing
+                // across it joins two brackets with nothing to do with each other.
+                if self.in_string_or_comment(Pos {
+                    row: r as usize,
+                    col: c as usize,
+                }) {
+                    c += dir;
+                    continue;
+                }
+                if ch == start_ch {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(Pos {
+                            row: r as usize,
+                            col: c as usize,
+                        });
+                    }
                 }
             }
             c += dir;

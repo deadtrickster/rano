@@ -123,6 +123,12 @@ impl Args {
     fn file(&self) -> Option<&str> {
         self.files.first().map(String::as_str)
     }
+
+    /// `-` is stdin, not a file named `-`. It means that only as the first file: a pipe is
+    /// read once, and the first file is the one that opens current.
+    fn reads_stdin(&self) -> bool {
+        self.file() == Some("-")
+    }
 }
 
 const USAGE: &str = "\
@@ -138,6 +144,7 @@ usage: rano [options] [file...]
                     (all of these apply to the first file)
   file:LINE[:COL]   open that file at that position
   +LINE[,COL] file  the same, for the file after it
+  -               read stdin into a new unnamed buffer
   -h, --help        this
   -V, --version     the version
 
@@ -159,7 +166,10 @@ fn main() {
     // listening hands the file over instead of starting a second editor - emacsclient's shape.
     // Without `--server` nobody is listening and this rano starts normally, so the default
     // behaviour - two ranos are two editors - is unchanged.
+    // `-` is not handed over: the pipe belongs to this process, and a listening rano could not
+    // read it if it were told the name.
     if !args.files.is_empty()
+        && !args.reads_stdin()
         && let Some(answer) = server::send(&args.files)
     {
         println!("{answer}");
@@ -184,10 +194,23 @@ fn main() {
     }
     // The file is not read here: reading before the terminal is up made a huge file
     // a dead screen. The run loop starts a loader instead.
+    // `-` is the exception, and must be: a pipe cannot be reopened once it is drained, and by
+    // the time the loop runs the tty is raw and the bytes are gone. So stdin is read now, into
+    // a new unnamed buffer - what `rano` with no argument gives, fed from the pipe.
     let file = args.file().map(str::to_string);
     let mut buf = Buffer::new();
     let mut load: Option<PathBuf> = None;
-    if let Some(f) = &file {
+    if args.reads_stdin() {
+        let mut text = String::new();
+        if let Err(e) = io::Read::read_to_string(&mut io::stdin(), &mut text) {
+            eprintln!("rano: cannot read stdin: {e}");
+            std::process::exit(1);
+        }
+        buf.set_rows(text.lines().map(|l| l.chars().collect()).collect());
+        if buf.rows_is_empty() {
+            buf.push_row(Vec::new());
+        }
+    } else if let Some(f) = &file {
         let p = Path::new(f);
         buf.name = Some(p.to_path_buf());
         if p.exists() {
@@ -224,6 +247,9 @@ fn main() {
         .iter()
         .zip(args.positions.iter())
         .skip(1)
+        // A `-` past the first file names nothing to open: the pipe was read once, for the
+        // first file.
+        .filter(|(f, _)| f.as_str() != "-")
         .map(|(f, p)| (PathBuf::from(f), p.map(to_pos)))
         .collect();
     if !rest.is_empty() {
@@ -242,6 +268,13 @@ fn main() {
 
 /// Read a file (or stdin), colourise it, write it out; no terminal is touched.
 fn export_to_stdout(path: Option<String>, fmt: export::Format) -> io::Result<()> {
+    // `-` is stdin here as it is for the editor, so `seq 3 | rano --export ansi -` works and
+    // the export names itself `<stdin>` rather than a file called `-`.
+    let path = if path.as_deref() == Some("-") {
+        None
+    } else {
+        path
+    };
     let buf = match &path {
         Some(p) => match Buffer::from_file(Path::new(p)) {
             Ok(b) => b,
@@ -3274,6 +3307,29 @@ mod args_tests {
         assert!(!parse_args(&argv(&["server.log"])).expect("parse").edit);
         let a = parse_args(&argv(&["server.log", "--edit"])).expect("parse");
         assert!(a.edit && a.file() == Some("server.log"));
+    }
+
+    /// `-` is the pipe, and only as the first file: a pipe is read once, and the first file is
+    /// the one that opens current.
+    #[test]
+    fn a_dash_is_the_pipe_and_not_a_file_named_dash() {
+        let a = parse_args(&argv(&["-"])).expect("parse");
+        assert_eq!(a.file(), Some("-"), "the argument is still the file");
+        assert!(a.reads_stdin());
+        // The flags act on it, before or after, like every other file.
+        let a = parse_args(&argv(&["-", "-l", "3"])).expect("parse");
+        assert!(a.reads_stdin() && a.line == Some(3));
+        assert!(
+            parse_args(&argv(&["-l", "3", "-"]))
+                .expect("parse")
+                .reads_stdin()
+        );
+        // A second `-` is not a second pipe.
+        let a = parse_args(&argv(&["f.rs", "-"])).expect("parse");
+        assert!(a.files.len() == 2 && !a.reads_stdin());
+        // And neither a plain file nor no argument at all asks for the pipe.
+        assert!(!parse_args(&argv(&["f.rs"])).expect("parse").reads_stdin());
+        assert!(!parse_args(&argv(&[])).expect("parse").reads_stdin());
     }
 
     #[test]

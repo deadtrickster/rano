@@ -44,6 +44,7 @@ rano [options] [file...]
                     (these apply to the first file)
   file:LINE[:COL]   open that file at that position (any file, not just the first)
   +LINE[,COL] file  the same, nano/vi style, for the file after it
+  -               read stdin into a new unnamed buffer
   -h, --help        usage
   -V, --version     the version
 

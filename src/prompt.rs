@@ -235,7 +235,20 @@ impl Editor {
                 self.prompt = Some(p);
                 return;
             }
-            _ => {}
+            // The text prompts are typed into and submitted with Enter; no single key
+            // answers them. Named one by one so a nineteenth kind cannot land here.
+            PromptKind::WriteName
+            | PromptKind::ReadName
+            | PromptKind::OpenName
+            | PromptKind::DirName
+            | PromptKind::Search
+            | PromptKind::ReplaceFind
+            | PromptKind::ReplaceWith
+            | PromptKind::GoTo
+            | PromptKind::SetMode
+            | PromptKind::Exec
+            | PromptKind::FilterCmd
+            | PromptKind::BackupName => {}
         }
 
         match key.code {
@@ -323,7 +336,14 @@ impl Editor {
                     PromptKind::Exec => self.do_exec(&p.text),
                     PromptKind::FilterCmd => self.do_filter(&p.text),
                     PromptKind::BackupName => self.do_backup(p.text),
-                    _ => {}
+                    // Answered by the table above, which returns first: the five confirms
+                    // read a letter, and the ask reads Enter as `n` there.
+                    PromptKind::ConfirmSave
+                    | PromptKind::ConfirmClose
+                    | PromptKind::ConfirmOverwrite
+                    | PromptKind::ConfirmExternal
+                    | PromptKind::ConfirmMkdir
+                    | PromptKind::ReplaceAsk => {}
                 }
             }
             // Modifier-specific arms sit above the modifier-blind Char/Left/Right

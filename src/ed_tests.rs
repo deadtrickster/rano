@@ -2334,6 +2334,7 @@ fn undo_newline_join() {
     assert_eq!(lines(&ed), vec!["ab"]);
 }
 
+/// ^R (do_read) on an empty buffer replaces it; undo restores the empty buffer.
 #[test]
 fn undo_read_empty_replace() {
     let d = temp_dir("read_undo");
@@ -2346,6 +2347,51 @@ fn undo_read_empty_replace() {
     assert_eq!(lines(&ed), vec!["x", "y"]);
     press(&mut ed, KeyCode::Char('u'), Mods::ALT);
     assert_eq!(lines(&ed), vec![""]);
+}
+
+/// `^R` into a buffer that already has text keeps that buffer's EOL style and
+/// encoding. A save writes the whole buffer in one style, so adopting the inserted
+/// file's would rewrite every line ending and re-encode every byte already there.
+#[test]
+fn read_into_a_non_empty_buffer_keeps_its_shape() {
+    let d = temp_dir("read_shape");
+    let host = d.0.join("host.txt");
+    let guest = d.0.join("guest.txt");
+    fs::write(&host, "one\r\ntwo\r\n").unwrap();
+    // Not valid UTF-8: `read_file` detects this one as windows-1252.
+    fs::write(&guest, b"caf\xe9\n").unwrap();
+    let mut ed = Editor::new(Buffer::from_file(&host).unwrap(), config::Config::default());
+    assert!(ed.bs().buf.crlf, "the host file read as CRLF");
+    assert_eq!(ed.bs().buf.encoding, crate::encoding::Encoding::Utf8);
+
+    ed.do_read(guest.display().to_string());
+    assert!(
+        ed.bs().buf.crlf,
+        "^R took the inserted file's EOL style and would rewrite the buffer's"
+    );
+    assert_eq!(
+        ed.bs().buf.encoding,
+        crate::encoding::Encoding::Utf8,
+        "^R took the inserted file's encoding and would re-encode the buffer"
+    );
+    assert_eq!(lines(&ed), vec!["café", "one", "two"]);
+}
+
+/// Into an empty buffer there is no shape to keep, so the file's wins - the same
+/// detection a fresh open gets.
+#[test]
+fn read_into_an_empty_buffer_takes_the_files_shape() {
+    let d = temp_dir("read_shape_empty");
+    let guest = d.0.join("guest.txt");
+    fs::write(&guest, "three\r\nfour\r\n").unwrap();
+    let mut ed = test_ed("");
+    assert!(!ed.bs().buf.crlf);
+    ed.do_read(guest.display().to_string());
+    assert!(
+        ed.bs().buf.crlf,
+        "an empty buffer did not take the file's EOL"
+    );
+    assert_eq!(lines(&ed), vec!["three", "four"]);
 }
 
 #[test]

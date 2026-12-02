@@ -1022,6 +1022,8 @@ pub struct Keymaps {
     pub markdown: Keymap,
     /// A picture: one column, and no keys but its own scrolling.
     pub picture: Keymap,
+    /// A CSV or JSON file drawn as a table: one column, and the preview's own two keys.
+    pub table: Keymap,
     /// The keys that reach past a view, so a preview is not a place with no way out:
     /// F8, M-W, M-x, M-</M->. Not over the save question, which waits for an answer.
     pub view: Keymap,
@@ -1057,6 +1059,7 @@ impl Keymaps {
             "patch" => &mut self.patch,
             "markdown" => &mut self.markdown,
             "picture" => &mut self.picture,
+            "table" => &mut self.table,
             "view" => &mut self.view,
             "conflict" => &mut self.conflict,
             "review" => &mut self.review,
@@ -1209,6 +1212,12 @@ impl Keymaps {
         picture
             .bind("M-p", "diff-close")
             .bind("C-r", "reload-preview");
+        // The table preview is the markdown one's shape: one column, its own key, and a
+        // reread, because a CSV on disk changes under a preview the same way a file does.
+        let mut table = Keymap::new("table");
+        table
+            .bind("M-p", "diff-close")
+            .bind("C-r", "reload-preview");
         let mut view = Keymap::new("view");
         view.bind("<f8>", "open-file")
             .bind("M-w", "close-buffer")
@@ -1335,6 +1344,7 @@ impl Keymaps {
             patch,
             markdown,
             picture,
+            table,
             view,
             conflict,
             review,
@@ -1454,6 +1464,7 @@ impl Editor {
                 DiffKind::Patch => &k.patch,
                 DiffKind::Markdown => &k.markdown,
                 DiffKind::Picture => &k.picture,
+                DiffKind::Table => &k.table,
                 DiffKind::Conflict => &k.conflict,
                 DiffKind::Review => &k.review,
             };

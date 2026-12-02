@@ -6699,6 +6699,26 @@ fn a_tail_of_a_short_or_empty_file_is_whole() {
     assert_eq!(lines(&ed), vec![""], "an empty tail is one empty row");
 }
 
+/// A file with no row boundary inside the tail window is refused rather than opened: the
+/// alternative is reading the whole of it to show one row nobody can scroll.
+#[test]
+fn a_tail_with_no_row_boundary_in_the_window_is_refused() {
+    let d = temp_dir("tail_no_boundary");
+    let path = d.0.join("flat.log");
+    let size = 2 * crate::loader::TAIL_WINDOW_MAX as usize;
+    fs::write(&path, vec![b'x'; size]).unwrap();
+    let mut ed = test_ed("");
+    let err = ed
+        .start_tail(&path)
+        .expect_err("a newline-free file opened as a tail");
+    assert!(
+        err.to_string().contains("no row boundary"),
+        "the open said {err}"
+    );
+    assert!(ed.bs().tail.is_none(), "a refused tail took the buffer");
+    assert_eq!(lines(&ed), vec![""], "a refused tail wrote the buffer");
+}
+
 /// A tail keeps its own buffer's state: opening a second file plainly must not
 /// leave the tail flag on it.
 #[test]

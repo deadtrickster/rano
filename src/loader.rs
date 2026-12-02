@@ -23,8 +23,14 @@ pub const ADOPT_BUDGET: usize = 8 * BATCH;
 /// Rows a tail opens with: several screens, under one [`BATCH`].
 pub const TAIL_ROWS: usize = 200;
 
-/// The first window [`tail_offset`] reads, widened 4x until it holds [`TAIL_ROWS`] rows.
+/// The first window [`tail_offset`] reads, widened 4x until it holds [`TAIL_ROWS`] rows, up to
+/// [`TAIL_WINDOW_MAX`].
 pub const TAIL_WINDOW: u64 = CHUNK as u64;
+
+/// The widest window [`tail_offset`] will read looking back for a row boundary. 8 MiB is
+/// 200 000 rows of the 40-byte log line a tail is for - a thousand times [`TAIL_ROWS`] - so a
+/// real log answers inside it, and one that does not has no tail worth paying its size for.
+pub const TAIL_WINDOW_MAX: u64 = 8 * 1024 * 1024;
 
 /// A buffer opened at a file's tail, remembering the size at open: below it a row can be
 /// numbered and styled, at or above it rows are arriving.
@@ -227,16 +233,37 @@ fn decode_row(
 
 /// Where the tail begins: the byte offset of the first of the last `rows` rows, found by
 /// scanning backwards, so the cost is the tail.
+///
+/// Looking back costs at most [`TAIL_WINDOW_MAX`]: a file whose last rows are longer than that
+/// begins at the first row inside the window, and one with no newline in the window at all
+/// fails rather than starting a tail mid-row.
 pub fn tail_offset(file: &mut File, size: u64, rows: usize, window: u64) -> io::Result<u64> {
+    tail_offset_counted(file, size, rows, window).0
+}
+
+/// [`tail_offset`], and how many bytes it read. The count comes back even when the offset does
+/// not, because the cap is a claim about work done and a count asserts it without a clock.
+pub(crate) fn tail_offset_counted(
+    file: &mut File,
+    size: u64,
+    rows: usize,
+    window: u64,
+) -> (io::Result<u64>, u64) {
     if size == 0 || rows == 0 {
-        return Ok(size);
+        return (Ok(size), 0);
     }
-    let mut window = window.max(1);
+    let mut window = window.clamp(1, TAIL_WINDOW_MAX);
+    let mut read: u64 = 0;
     loop {
         let win_start = size.saturating_sub(window);
-        file.seek(SeekFrom::Start(win_start))?;
+        if let Err(e) = file.seek(SeekFrom::Start(win_start)) {
+            return (Err(e), read);
+        }
         let mut buf = vec![0u8; (size - win_start) as usize];
-        file.read_exact(&mut buf)?;
+        if let Err(e) = file.read_exact(&mut buf) {
+            return (Err(e), read);
+        }
+        read += buf.len() as u64;
 
         // A row start is the file's beginning or one past a newline — and never past EOF,
         // because a trailing newline does not begin a row.
@@ -260,23 +287,47 @@ pub fn tail_offset(file: &mut File, size: u64, rows: usize, window: u64) -> io::
                     continue; // a trailing newline begins nothing
                 }
                 if remaining == 1 {
-                    return Ok(abs);
+                    return (Ok(abs), read);
                 }
                 remaining -= 1;
             }
             // Fewer rows in the window than asked for: start at the first full row of the
             // window.
             if win_start == 0 {
-                return Ok(0);
+                return (Ok(0), read);
             }
-            return Ok(buf
+            let off = buf
                 .iter()
                 .position(|b| *b == b'\n')
                 .map(|i| win_start + i as u64 + 1)
-                .unwrap_or(size));
+                .unwrap_or(size);
+            return (Ok(off), read);
         }
-        window = window.saturating_mul(4);
+        if window >= TAIL_WINDOW_MAX {
+            // The window will not grow and holds fewer than `rows` starts, so take the first
+            // row it does begin: short but whole. One with no newline has no row to begin at,
+            // and a mid-row start would misnumber every row under it - that is said, not guessed.
+            let start = buf
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|i| win_start + i as u64 + 1)
+                .filter(|s| *s < size);
+            return match start {
+                Some(start) => (Ok(start), read),
+                None => (Err(no_row_boundary(size - win_start)), read),
+            };
+        }
+        window = window.saturating_mul(4).min(TAIL_WINDOW_MAX);
     }
+}
+
+/// The tail has no start to offer: the scan read this many bytes back from the end and found
+/// no newline, so every row it could show whole begins further back than the window may reach.
+fn no_row_boundary(checked: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("no row boundary in the last {checked} bytes of the file"),
+    )
 }
 
 /// The rows of `[from, size)` — the tail a caller reads after [`tail_offset`].
@@ -753,6 +804,68 @@ mod tail_tests {
             big_ns < small_ns.max(1) * 3,
             "the scan cost {big_ns} ns on {size} bytes and {small_ns} ns on {small_size} — that is \
              proportional to the file"
+        );
+    }
+
+    /// A file with no newline at all costs the capped window and not its size, and says it
+    /// found no row boundary rather than starting the tail in the middle of a row.
+    #[test]
+    fn a_newline_free_tail_costs_the_window_and_not_the_file() {
+        let size = 3 * TAIL_WINDOW_MAX;
+        let t = Temp::new("nonewline.log", &vec![b'x'; size as usize]);
+        let mut f = File::open(t.path()).expect("open");
+        let (got, read) = tail_offset_counted(&mut f, size, TAIL_ROWS, TAIL_WINDOW);
+        // The count is the claim, and it is a count and not a clock: widening by 4 ends at
+        // the cap, so the whole scan is under two windows whatever the file's size is.
+        assert!(
+            read <= 2 * TAIL_WINDOW_MAX,
+            "the scan read {read} bytes of a {size}-byte newline-free file; \
+             the window cap is {TAIL_WINDOW_MAX}"
+        );
+        println!("a newline-free tail: {read} bytes read of {size}");
+        let err = got.expect_err("a newline-free tail handed back an offset");
+        assert!(
+            err.to_string().contains("no row boundary"),
+            "the tail said {err}"
+        );
+    }
+
+    /// A capped window still begins a tail on a row: the first row it holds, whole, rather
+    /// than the whole file.
+    #[test]
+    fn a_capped_window_starts_a_tail_on_a_row_and_not_mid_row() {
+        let mut body = vec![b'a'; 2 * 1024 * 1024];
+        body.push(b'\n');
+        body.extend_from_slice(&vec![b'b'; 6 * 1024 * 1024]);
+        body.push(b'\n');
+        body.extend_from_slice(&vec![b'c'; 1024 * 1024]);
+        let size = body.len() as u64;
+        assert!(
+            size > TAIL_WINDOW_MAX,
+            "the fixture must pass the cap: {size}"
+        );
+        let t = Temp::new("fewrows.log", &body);
+        let mut f = File::open(t.path()).expect("open");
+        let (got, read) = tail_offset_counted(&mut f, size, TAIL_ROWS, TAIL_WINDOW);
+        assert!(
+            read <= 2 * TAIL_WINDOW_MAX,
+            "the scan read {read} of {size}"
+        );
+        let off = got.expect("a capped window with a newline in it has a row to start at");
+        assert_eq!(
+            off,
+            2 * 1024 * 1024 + 1,
+            "not the first row the window holds"
+        );
+        assert_eq!(body[(off - 1) as usize], b'\n', "the offset is mid-row");
+        let mut g = File::open(t.path()).expect("open");
+        let bytes = read_from(&mut g, off).expect("read");
+        let rows = rows_of(&bytes);
+        assert_eq!(rows.len(), 2, "the tail is not two whole rows");
+        assert_eq!(
+            rows[0].len(),
+            6 * 1024 * 1024,
+            "the first row is a fragment"
         );
     }
 }

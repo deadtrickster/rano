@@ -1524,6 +1524,125 @@ fn a_trapping_plugin_leaves_the_save_intact() {
     );
 }
 
+/// The load probe: what each hook costs, said the moment the plugin is set. The hook's answer
+/// to the probe's 64 KiB is not an edit - it reaches no buffer, no cursor and no file.
+#[test]
+fn the_load_probe_says_what_each_hook_costs_and_touches_nothing() {
+    let d = temp_dir("plugin_probe_load");
+    let f = d.0.join("notes.txt");
+    fs::write(&f, "keep me\n").unwrap();
+    let mut ed = test_ed("");
+    assert!(ed.open_at(&f, 1, None).is_ok());
+    let before = lines(&ed);
+    ed.set_plugin_bytes(
+        &wat_hook("on_open", "PROBED\n"),
+        PathBuf::from("probe_says.wasm"),
+    );
+    let said = ed.status_text().unwrap_or_default();
+    assert!(said.contains("on_open"), "the hook is named: {said}");
+    assert!(said.contains("ms/MiB"), "the rate is printed: {said}");
+    assert!(said.contains("fuel"), "the fuel is printed: {said}");
+    assert_eq!(ed.plugin_probe.len(), 1, "one report per hook");
+    let cost = ed.plugin_probe[0].cost.expect("the hook ran");
+    assert_eq!(cost.bytes, crate::plugin::PROBE_BYTES, "on 64 KiB");
+    assert!(
+        cost.fuel > 0,
+        "the figure `last_fuel` used to hold: {}",
+        cost.fuel
+    );
+    assert_eq!(
+        lines(&ed),
+        before,
+        "the probe's answer never entered the buffer"
+    );
+    assert!(!ed.bs().buf.modified, "a probe is not an edit");
+    assert_eq!(
+        ed.bs().cursor,
+        Pos { row: 0, col: 0 },
+        "the cursor never moved"
+    );
+    assert_eq!(
+        fs::read_to_string(&f).unwrap(),
+        "keep me\n",
+        "nothing was written"
+    );
+}
+
+/// A hook stood down for slowness costs the transform and never the save: what the reader
+/// typed is what lands on disk, and the line still says `Wrote`.
+#[test]
+fn a_stood_down_hook_still_saves_what_the_reader_typed() {
+    let d = temp_dir("plugin_slow_save");
+    let f = d.0.join("out.txt");
+    fs::write(&f, "typed\n").unwrap();
+    let mut ed = test_ed("typed\n");
+    ed.bs_mut().buf.name = Some(f.clone());
+    ed.set_plugin_bytes(
+        &wat_hook("on_save", "hooked\n"),
+        PathBuf::from("slow_save.wasm"),
+    );
+    // Every call this hook makes counts as slow, so the three are the next three saves.
+    ed.plugin
+        .as_mut()
+        .expect("the plugin loaded")
+        .set_slow_call(Duration::ZERO);
+    let save = |ed: &mut Editor| {
+        press(ed, KeyCode::Char('o'), Mods::CTRL);
+        press(ed, KeyCode::Enter, Mods::NONE);
+    };
+    save(&mut ed);
+    assert_eq!(
+        fs::read_to_string(&f).unwrap(),
+        "hooked\n",
+        "the hook still ran"
+    );
+    let said = ed.status_text().unwrap_or_default();
+    assert!(said.contains("Wrote"), "the save's own line: {said}");
+    assert!(
+        said.contains("on_save") && said.contains("over 0 ms"),
+        "the first slow call is said: {said}"
+    );
+    save(&mut ed);
+    let said = ed.status_text().unwrap_or_default();
+    assert!(said.contains("Wrote"), "{said}");
+    assert!(
+        !said.contains("stood down"),
+        "the second is silence: {said}"
+    );
+    save(&mut ed);
+    let said = ed.status_text().unwrap_or_default();
+    assert!(
+        said.contains("Wrote"),
+        "the stand-down does not fail the save: {said}"
+    );
+    assert!(
+        said.contains("stood down"),
+        "and the stand-down is said: {said}"
+    );
+    assert!(ed.plugin.as_ref().expect("loaded").is_disabled("on_save"));
+    // The hook never runs again. The reader's own text is what the save writes.
+    ed.bs_mut()
+        .buf
+        .set_rows(vec!["typed again".chars().collect()]);
+    save(&mut ed);
+    assert_eq!(
+        fs::read_to_string(&f).unwrap(),
+        "typed again\n",
+        "the save went through without the hook"
+    );
+    let said = ed.status_text().unwrap_or_default();
+    assert!(said.contains("Wrote"), "{said}");
+    assert!(
+        !said.contains("plugin"),
+        "and nothing is complained about: {said}"
+    );
+    assert_eq!(
+        ed.plugin.as_ref().expect("loaded").slow_calls("on_save"),
+        3,
+        "a stood-down hook is not called again just to be counted"
+    );
+}
+
 /// A binary never reaches a plugin: it is read-only and its text is not the file.
 #[test]
 fn a_binary_file_never_reaches_the_plugin() {

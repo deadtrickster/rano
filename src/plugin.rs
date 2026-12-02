@@ -2,8 +2,11 @@
 //! module answers by enumerating exports, so a new hook is a host-side function, not an ABI
 //! change. A module imports exactly what the config granted, under the caps below.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -15,6 +18,20 @@ pub const HOOK_MEMORY: usize = 64 << 20;
 
 /// The largest text handed to a hook, and the largest it may hand back.
 pub const MAX_HOOK_BYTES: usize = 16 << 20;
+
+/// A hook call at or over this is slow enough to say so about, once per session per hook.
+pub const SLOW_CALL: Duration = Duration::from_millis(50);
+
+/// Slow calls of one hook before the host stands that hook down for the rest of the session.
+pub const SLOW_CALLS_BEFORE_DISABLE: u32 = 3;
+
+/// The rate above which the load-time probe calls a hook `SLOW`, in milliseconds per MiB.
+pub const SLOW_RATE: f64 = 250.0;
+
+/// The probe's input, and the divisor of its rate. 64 KiB is big enough for a per-MiB figure
+/// to mean something and small enough that a hook which only looks slow on a big file is not
+/// punished for it.
+pub const PROBE_BYTES: usize = 64 << 10;
 
 /// The ABI this host speaks. A module that says anything else is refused rather than guessed at.
 pub const ABI: i32 = 1;
@@ -72,6 +89,69 @@ impl Picture {
     }
 }
 
+/// One measured hook call. The load probe and the running counter read the same figure, because
+/// both are asking the same question: what does this hook cost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HookCost {
+    /// Bytes handed to the hook.
+    pub bytes: usize,
+    /// Milliseconds the call took, instantiation included - it is paid per call.
+    pub ms: u128,
+    /// Fuel burnt, of [`HOOK_FUEL`]. The number `Plugin::last_fuel` holds at the call's end.
+    pub fuel: u64,
+}
+
+impl HookCost {
+    /// Milliseconds per MiB: the figure that compares a 64 KiB probe with a 4 MiB save.
+    pub fn ms_per_mib(&self) -> f64 {
+        let mib = self.bytes.max(1) as f64 / (1 << 20) as f64;
+        self.ms as f64 / mib
+    }
+
+    /// Over the probe's rate.
+    pub fn slow(&self) -> bool {
+        self.ms_per_mib() > SLOW_RATE
+    }
+
+    /// The three figures, with `SLOW` on the end when the rate earns it.
+    pub fn line(&self) -> String {
+        let rate = self.ms_per_mib();
+        format!(
+            "{ms} ms, {rate:.0} ms/MiB, fuel {fuel}{mark}",
+            ms = self.ms,
+            fuel = self.fuel,
+            mark = if self.slow() { " SLOW" } else { "" }
+        )
+    }
+}
+
+/// What the load-time probe found for one hook.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub hook: String,
+    /// The one call's cost, when the guest ran.
+    pub cost: Option<HookCost>,
+    /// Why it did not, when it did not.
+    pub error: Option<String>,
+}
+
+impl Probe {
+    pub fn slow(&self) -> bool {
+        self.cost.is_some_and(|c| c.slow())
+    }
+
+    /// One line for a person: the hook's name and its cost, or why there is none. A hook that
+    /// trapped is worth its figures too, so both go.
+    pub fn line(&self) -> String {
+        match (&self.error, &self.cost) {
+            (Some(e), Some(cost)) => format!("{}: {e} ({})", self.hook, cost.line()),
+            (Some(e), None) => format!("{}: {e}", self.hook),
+            (None, Some(cost)) => format!("{}: {}", self.hook, cost.line()),
+            (None, None) => format!("{}: not called", self.hook),
+        }
+    }
+}
+
 /// A loaded plugin: its module, compiled once, and the hooks it answers.
 #[derive(Debug)]
 pub struct Plugin {
@@ -84,6 +164,10 @@ pub struct Plugin {
     caps: Capabilities,
     /// Fuel the last call burned; an atomic because `call` takes `&self`.
     fuel: AtomicU64,
+    /// A line a call over `slow_call` earned, waiting for the next flash. Said once.
+    note: Mutex<Option<String>>,
+    /// What a call has to reach to count as slow. [`SLOW_CALL`] unless the host says otherwise.
+    slow_call: Duration,
 }
 
 impl Plugin {
@@ -194,6 +278,8 @@ impl Plugin {
             hooks,
             caps,
             fuel: AtomicU64::new(0),
+            note: Mutex::new(None),
+            slow_call: SLOW_CALL,
         })
     }
 
@@ -225,6 +311,83 @@ impl Plugin {
     /// so an out-of-fuel hook reads as the whole budget.
     pub fn last_fuel(&self) -> u64 {
         self.fuel.load(Ordering::Relaxed)
+    }
+
+    /// The load-time probe: each hook that receives a file's text, called once on a synthetic
+    /// 64 KiB input, with what it cost - the figures an operator wants before a hook is in
+    /// their save path, and the reason `last_fuel` was being recorded. It is the host's call,
+    /// not the reader's: the figures are printed and the session's counter is left alone.
+    ///
+    /// What bounds it is fuel. The guest gets the same [`HOOK_FUEL`] a real call gets and it
+    /// has no import that can block, so a hook that never finishes ends in `OutOfFuel` here
+    /// too: measured, the whole budget burnt on 64 KiB costs 10 ms, per hook.
+    ///
+    /// A provider is not probed. Its input is a path rather than a text, so a 64 KiB path
+    /// measures a call no plugin is ever asked about, and a provider whose `rano_alloc` hands
+    /// out room for a path refuses the payload outright instead of running slowly. Providers
+    /// are still timed on every real call by the counter below.
+    pub fn probe(&self) -> Vec<Probe> {
+        let text = probe_text();
+        self.hooks
+            .iter()
+            .filter(|hook| !hook.starts_with("provider_"))
+            .map(|hook| {
+                if self.is_disabled(hook) {
+                    return Probe {
+                        hook: hook.clone(),
+                        cost: None,
+                        error: Some("stood down for this session".to_string()),
+                    };
+                }
+                let (cost, outcome) = self.call_measured(hook, &text, None, false);
+                Probe {
+                    hook: hook.clone(),
+                    cost,
+                    error: outcome.err(),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the session has stood this hook down for this file. Its calls answer "leave the
+    /// text alone"; the plugin stays loaded and every other hook keeps running.
+    pub fn is_disabled(&self, hook: &str) -> bool {
+        let table = lock(hook_records_table());
+        table
+            .get(&(self.path.clone(), hook.to_string()))
+            .is_some_and(|r| r.disabled)
+    }
+
+    /// How many of this hook's calls the session has counted slow. Keyed by file and hook name,
+    /// so it outlives the `Plugin` value that a reload replaces.
+    pub fn slow_calls(&self, hook: &str) -> u32 {
+        let table = lock(hook_records_table());
+        table
+            .get(&(self.path.clone(), hook.to_string()))
+            .map(|r| r.slow)
+            .unwrap_or(0)
+    }
+
+    /// What a call has to reach to count as slow: [`SLOW_CALL`] unless the host says otherwise.
+    /// The seam a test uses to call every call slow without waiting 50 ms for one.
+    pub fn set_slow_call(&mut self, limit: Duration) {
+        self.slow_call = limit;
+    }
+
+    /// What the host has to say about this plugin that the operator has not heard yet: a first
+    /// slow call, a hook stood down. Taken, so each sentence is said once.
+    pub fn take_note(&self) -> Option<String> {
+        lock(&self.note).take()
+    }
+
+    /// Hold a sentence for the next flash, after whatever is already waiting there.
+    fn earn(&self, said: Option<String>) {
+        let Some(said) = said else { return };
+        let mut note = lock(&self.note);
+        *note = Some(match note.take() {
+            Some(old) => format!("{old}; {said}"),
+            None => said,
+        });
     }
 
     /// `provider_open`: what this path should open as, or `None` when the plugin does not
@@ -486,82 +649,130 @@ impl Plugin {
         text: &str,
         viewport: Option<(i32, i32)>,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.call_measured(hook, text, viewport, true).1
+    }
+
+    /// One hook call and what it cost, the cost travelling with the failure as well as with
+    /// the answer. `count` says whether it counts toward this hook's session counter: the load
+    /// probe is the host's own call and its figure is already said out loud, so it must not
+    /// spend the one sentence a real slow call is owed.
+    fn call_measured(
+        &self,
+        hook: &str,
+        text: &str,
+        viewport: Option<(i32, i32)>,
+        count: bool,
+    ) -> (Option<HookCost>, Result<Option<Vec<u8>>, String>) {
         // A call that never ran a guest must not report the previous call's fuel as its own.
         self.fuel.store(0, Ordering::Relaxed);
         if !self.has(hook) {
-            return Ok(None);
+            return (None, Ok(None));
+        }
+        // A stood-down hook is never called: the text comes back as the answer, exactly as if
+        // the hook had returned the sentinel. Losing a hook costs a transform, never a save.
+        if self.is_disabled(hook) {
+            return (None, Ok(None));
         }
         if text.len() > MAX_HOOK_BYTES {
-            return Err(format!(
-                "{hook}: {} MiB is above the {} MiB cap",
-                text.len() >> 20,
-                MAX_HOOK_BYTES >> 20
-            ));
+            return (
+                None,
+                Err(format!(
+                    "{hook}: {} MiB is above the {} MiB cap",
+                    text.len() >> 20,
+                    MAX_HOOK_BYTES >> 20
+                )),
+            );
         }
-        // `read_file`'s scope: a provider's input is a path, so that path is
-        // the one file this call is about; a text hook has none.
-        let scope = viewport.map(|_| PathBuf::from(text));
-        let mut store = Self::store(&self.engine);
-        let instance = Self::linker(&self.engine, self.caps, scope)
-            .instantiate(&mut store, &self.module)
-            .map_err(|e| match Self::refusal(&e) {
-                Some(why) => why,
-                None => format!("cannot instantiate: {e}"),
-            })?;
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .ok_or_else(|| "no `memory` export".to_string())?;
-        let alloc = instance
-            .get_typed_func::<i32, i32>(&mut store, "rano_alloc")
-            .map_err(|_| "no `rano_alloc` export (wanted (i32) -> i32)".to_string())?;
-        // The input goes where the guest asked; an offset outside its own
-        // memory is a broken hook, not a transformed file.
-        let at = alloc
-            .call(&mut store, text.len() as i32)
-            .map_err(|e| format!("`rano_alloc` failed: {e}"))?;
-        let at = usize::try_from(at)
-            .map_err(|_| "`rano_alloc` answered a negative offset".to_string())?;
-        {
-            let data = memory.data_mut(&mut store);
-            let end = at
-                .checked_add(text.len())
-                .filter(|end| *end <= data.len())
-                .ok_or_else(|| "`rano_alloc` answered outside the guest's memory".to_string())?;
-            data[at..end].copy_from_slice(text.as_bytes());
-        }
-        let got = match viewport {
-            None => {
-                let f = instance
-                    .get_typed_func::<(i32, i32), i32>(&mut store, hook)
-                    .map_err(|_| {
-                        format!("`{hook}` has the wrong signature (wanted (i32, i32) -> i32)")
+        let mut cost: Option<HookCost> = None;
+        let outcome = (|| -> Result<Option<Vec<u8>>, String> {
+            let started = Instant::now();
+            // `read_file`'s scope: a provider's input is a path, so that path is
+            // the one file this call is about; a text hook has none.
+            let scope = viewport.map(|_| PathBuf::from(text));
+            let mut store = Self::store(&self.engine);
+            let instance = Self::linker(&self.engine, self.caps, scope)
+                .instantiate(&mut store, &self.module)
+                .map_err(|e| match Self::refusal(&e) {
+                    Some(why) => why,
+                    None => format!("cannot instantiate: {e}"),
+                })?;
+            let memory = instance
+                .get_memory(&mut store, "memory")
+                .ok_or_else(|| "no `memory` export".to_string())?;
+            let alloc = instance
+                .get_typed_func::<i32, i32>(&mut store, "rano_alloc")
+                .map_err(|_| "no `rano_alloc` export (wanted (i32) -> i32)".to_string())?;
+            // The input goes where the guest asked; an offset outside its own
+            // memory is a broken hook, not a transformed file.
+            let at = alloc
+                .call(&mut store, text.len() as i32)
+                .map_err(|e| format!("`rano_alloc` failed: {e}"))?;
+            let at = usize::try_from(at)
+                .map_err(|_| "`rano_alloc` answered a negative offset".to_string())?;
+            {
+                let data = memory.data_mut(&mut store);
+                let end = at
+                    .checked_add(text.len())
+                    .filter(|end| *end <= data.len())
+                    .ok_or_else(|| {
+                        "`rano_alloc` answered outside the guest's memory".to_string()
                     })?;
-                f.call(&mut store, (at as i32, text.len() as i32))
+                data[at..end].copy_from_slice(text.as_bytes());
             }
-            Some((cols, rows)) => {
-                let f = instance
-                    .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, hook)
-                    .map_err(|_| {
-                        format!(
-                            "`{hook}` has the wrong signature (wanted (i32, i32, i32, i32) -> i32)"
-                        )
-                    })?;
-                f.call(&mut store, (at as i32, text.len() as i32, cols, rows))
+            let got = match viewport {
+                None => {
+                    let f = instance
+                        .get_typed_func::<(i32, i32), i32>(&mut store, hook)
+                        .map_err(|_| {
+                            format!("`{hook}` has the wrong signature (wanted (i32, i32) -> i32)")
+                        })?;
+                    f.call(&mut store, (at as i32, text.len() as i32))
+                }
+                Some((cols, rows)) => {
+                    let f = instance
+                        .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, hook)
+                        .map_err(|_| {
+                            format!(
+                                "`{hook}` has the wrong signature (wanted (i32, i32, i32, i32) -> i32)"
+                            )
+                        })?;
+                    f.call(&mut store, (at as i32, text.len() as i32, cols, rows))
+                }
+            };
+            // Recorded before the trap becomes a sentence: the gate wants the
+            // number either way.
+            let left = store.get_fuel().unwrap_or(0);
+            let burnt = HOOK_FUEL.saturating_sub(left);
+            self.fuel.store(burnt, Ordering::Relaxed);
+            let took = started.elapsed();
+            cost = Some(HookCost {
+                bytes: text.len(),
+                ms: took.as_millis(),
+                fuel: burnt,
+            });
+            if count && took >= self.slow_call {
+                self.earn(record_slow_call(&self.path, hook, took, self.slow_call));
             }
-        };
-        // Recorded before the trap becomes a sentence: the gate wants the
-        // number either way.
-        let left = store.get_fuel().unwrap_or(0);
-        self.fuel
-            .store(HOOK_FUEL.saturating_sub(left), Ordering::Relaxed);
-        let got = got.map_err(|e| format!("trapped: {e}"))?;
+            let got = got.map_err(|e| format!("trapped: {e}"))?;
+            Self::read_answer(&memory, &store, hook, got)
+        })();
+        (cost, outcome)
+    }
+
+    /// The result block a hook answered: two little-endian u32s at the offset it returned, and
+    /// the bytes they point at. The sentinel is "leave the text alone".
+    fn read_answer(
+        memory: &wasmtime::Memory,
+        store: &Store<StoreLimits>,
+        hook: &str,
+        got: i32,
+    ) -> Result<Option<Vec<u8>>, String> {
         if got == UNCHANGED {
             return Ok(None);
         }
-        // The result block: two little-endian u32s at the offset the hook answered.
         let block =
             usize::try_from(got).map_err(|_| format!("`{hook}` answered a negative offset"))?;
-        let data = memory.data(&store);
+        let data = memory.data(store);
         let head = block
             .checked_add(8)
             .filter(|end| *end <= data.len())
@@ -619,6 +830,75 @@ impl Plugin {
             format!("{} ({})", self.path.display(), self.hooks.join(", "))
         }
     }
+}
+
+/// What the session has seen of one hook of one file. Keyed by the file and the hook name, so a
+/// reload of the same `.wasm` finds the counter it had, and one hook's slowness says nothing
+/// about its neighbour's.
+#[derive(Debug, Default, Clone, Copy)]
+struct HookRecord {
+    /// Calls that reached the limit.
+    slow: u32,
+    /// The slow call has been said about once already.
+    flagged: bool,
+    /// Stood down for the rest of the session.
+    disabled: bool,
+}
+
+/// The table is process-wide because `Plugin` is not: a reload throws the value away, and the
+/// row that stood a hook down must outlive it.
+fn hook_records_table() -> &'static Mutex<HashMap<(PathBuf, String), HookRecord>> {
+    static TABLE: LazyLock<Mutex<HashMap<(PathBuf, String), HookRecord>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &TABLE
+}
+
+/// One lock, and a panic somewhere else is no reason to stop measuring.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Count a call that reached the limit. The first of a hook is said; the third stands it down;
+/// the ones in between are counted in silence, because a flash on every save is noise.
+fn record_slow_call(path: &Path, hook: &str, took: Duration, limit: Duration) -> Option<String> {
+    let mut table = lock(hook_records_table());
+    let r = table
+        .entry((path.to_path_buf(), hook.to_string()))
+        .or_default();
+    r.slow = r.slow.saturating_add(1);
+    if r.disabled {
+        return None;
+    }
+    if r.slow >= SLOW_CALLS_BEFORE_DISABLE {
+        r.disabled = true;
+        return Some(format!(
+            "`{hook}` stood down after {} calls over {} ms; saves run without it",
+            r.slow,
+            limit.as_millis()
+        ));
+    }
+    if r.flagged {
+        return None;
+    }
+    r.flagged = true;
+    Some(format!(
+        "`{hook}` took {} ms, over {} ms: it is stood down after {SLOW_CALLS_BEFORE_DISABLE} such calls",
+        took.as_millis(),
+        limit.as_millis()
+    ))
+}
+
+/// The probe's input: 64 KiB of ordinary text. Lines, so a line-oriented hook does the work a
+/// real file of that size would make it do, and nothing a hook could mistake for its own state.
+fn probe_text() -> String {
+    let line = "rano probe 0001 the quick brown fox jumps over the lazy dog\n";
+    let mut text = String::with_capacity(PROBE_BYTES + line.len());
+    while text.len() < PROBE_BYTES {
+        text.push_str(line);
+    }
+    // ASCII, so the cut lands on a character boundary.
+    text.truncate(PROBE_BYTES);
+    text
 }
 
 /// The path an import was handed, read out of the guest's own memory.
@@ -1421,6 +1701,242 @@ mod tests {
             .unwrap()
             .expect("the limiter refused the growth, so the 1x1 picture is the answer");
         assert_eq!((pic.width, pic.height), (1, 1));
+    }
+
+    /// A plugin at a path only one test uses: the slow-call counter is keyed by path, so two
+    /// tests that both trip `fixture.wasm` would read each other's count.
+    fn plugin_at(name: &str, src: &str) -> Plugin {
+        Plugin::from_bytes(&wat(src), PathBuf::from(format!("{name}.wasm"))).expect("loads")
+    }
+
+    const ONE_HOOK: &str = r#"
+        (func (export "on_save") (param i32 i32) (result i32) i32.const -1)"#;
+
+    #[test]
+    fn the_probe_input_is_64_kib_of_ordinary_text() {
+        let text = probe_text();
+        assert_eq!(text.len(), PROBE_BYTES);
+        assert!(
+            text.lines().count() > 1000,
+            "a line-oriented hook has work to do"
+        );
+    }
+
+    #[test]
+    fn the_probe_calls_every_text_hook_once_on_64_kib() {
+        let p = plugin(&format!(
+            r#"{BASE}
+            (func (export "on_open") (param i32 i32) (result i32) i32.const -1)
+            (func (export "on_save") (param i32 i32) (result i32) i32.const -1)
+            (func (export "provider_open") (param i32 i32 i32 i32) (result i32) i32.const -1)"#
+        ));
+        let probes = p.probe();
+        let names: Vec<&str> = probes.iter().map(|x| x.hook.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["on_open", "on_save"],
+            "one report per text hook, and the provider is not asked"
+        );
+        for probe in probes {
+            assert_eq!(probe.error, None, "{}: {:?}", probe.hook, probe.error);
+            let cost = probe.cost.expect("the hook ran");
+            assert_eq!(
+                cost.bytes, PROBE_BYTES,
+                "{} was not probed on 64 KiB",
+                probe.hook
+            );
+            assert!(cost.fuel > 0 && cost.fuel <= HOOK_FUEL, "{}", cost.fuel);
+        }
+    }
+
+    /// A provider takes a path, not a text: `examples/plugin-stl` hands out room for a path
+    /// from a 4 KiB arena and refuses anything larger, so probing one on 64 KiB would report a
+    /// refusal where there is no slowness to report.
+    #[test]
+    fn a_provider_is_not_probed() {
+        let p = stl_plugin();
+        assert_eq!(
+            p.hooks(),
+            vec!["provider_open".to_string(), "provider_picture".to_string()],
+            "it does answer hooks"
+        );
+        assert_eq!(p.probe().len(), 0, "providers answer a path, not a text");
+    }
+
+    #[test]
+    fn a_probe_reports_a_hook_that_never_finishes_and_the_fuel_it_burnt() {
+        let p = plugin(&format!(
+            r#"{BASE}
+            (func (export "on_save") (param i32 i32) (result i32) (loop $l (br $l)) (i32.const -1))"#
+        ));
+        let probes = p.probe();
+        let e = probes[0].error.as_deref().unwrap_or_default();
+        assert!(e.contains("fuel") || e.contains("trapped"), "{e}");
+        // The fuel is the number that says why: the whole budget went on a 64 KiB input.
+        assert_eq!(probes[0].cost.map(|c| c.fuel), Some(HOOK_FUEL));
+        assert!(
+            probes[0].line().starts_with("on_save: trapped"),
+            "{}",
+            probes[0].line()
+        );
+    }
+
+    #[test]
+    fn the_probe_marks_a_slow_rate_and_only_the_rate() {
+        let at = |ms: u128| HookCost {
+            bytes: PROBE_BYTES,
+            ms,
+            fuel: 0,
+        };
+        // 64 KiB is a sixty-fourth of a MiB, so 16 ms there is 256 ms/MiB, and 15 is 240.
+        assert_eq!(at(16).ms_per_mib(), 256.0);
+        assert_eq!(at(15).ms_per_mib(), 240.0);
+        assert!(at(16).slow(), "{} is over the rate", at(16).line());
+        assert!(!at(15).slow(), "{} is under it", at(15).line());
+        // The line says the three figures, and `SLOW` when the rate earns it.
+        let slow = at(16).line();
+        assert!(
+            slow.contains("16 ms") && slow.contains("ms/MiB") && slow.contains("fuel"),
+            "{slow}"
+        );
+        assert!(slow.ends_with("SLOW"), "{slow}");
+        assert!(!at(15).line().contains("SLOW"), "{}", at(15).line());
+    }
+
+    #[test]
+    fn the_probe_does_not_spend_the_session_counter() {
+        let mut p = plugin_at("probe-no-count", &format!("{BASE}{ONE_HOOK}"));
+        // Every call this plugin makes is slow, and the probe makes one before any real one.
+        p.set_slow_call(Duration::ZERO);
+        let probes = p.probe();
+        assert_eq!(probes[0].cost.map(|c| c.bytes), Some(PROBE_BYTES));
+        assert_eq!(
+            p.slow_calls("on_save"),
+            0,
+            "the host's call is not the reader's"
+        );
+        assert!(p.take_note().is_none(), "and the probe says nothing");
+        p.save("hello").unwrap();
+        assert_eq!(p.slow_calls("on_save"), 1, "the first real call counts");
+    }
+
+    /// The probe is not an event the plugin can see: every call gets a fresh instantiation, so
+    /// nothing the probe did survives into the reader's call. The hook's own counter says one
+    /// call, not the three it was actually asked for.
+    #[test]
+    fn a_plugin_cannot_see_that_it_was_probed() {
+        let p = plugin(
+            r#"(module
+            (memory (export "memory") 4)
+            (global $seen (mut i32) (i32.const 0))
+            (func (export "rano_abi") (result i32) i32.const 1)
+            (func (export "rano_alloc") (param i32) (result i32) i32.const 1024)
+            (data (i32.const 4096) "123456789")
+            (func (export "on_open") (param i32 i32) (result i32)
+              (global.set $seen (i32.add (global.get $seen) (i32.const 1)))
+              (i32.store (i32.const 2048) (i32.add (i32.const 4095) (global.get $seen)))
+              (i32.store (i32.const 2052) (i32.const 1))
+              i32.const 2048))"#,
+        );
+        assert_eq!(p.probe().len(), 1);
+        assert_eq!(p.probe().len(), 1);
+        assert_eq!(
+            p.open("x").unwrap().as_deref(),
+            Some("1"),
+            "the hook starts from zero"
+        );
+    }
+
+    #[test]
+    fn a_slow_call_is_said_once_and_the_third_stands_the_hook_down() {
+        let mut p = plugin_at("slow-flag", &format!("{BASE}{ONE_HOOK}"));
+        p.set_slow_call(Duration::ZERO);
+        assert_eq!(p.slow_calls("on_save"), 0, "nothing has been called yet");
+        p.save("a").unwrap();
+        let said = p.take_note().expect("the first slow call is said");
+        assert!(
+            said.contains("on_save") && said.contains("stood down after 3"),
+            "{said}"
+        );
+        p.save("a").unwrap();
+        assert!(p.take_note().is_none(), "the second is silence");
+        assert_eq!(p.slow_calls("on_save"), 2);
+        p.save("a").unwrap();
+        let said = p.take_note().expect("the third is the stand-down");
+        assert!(
+            said.contains("stood down") && said.contains("saves run without it"),
+            "{said}"
+        );
+        assert!(p.is_disabled("on_save"));
+        p.save("a").unwrap();
+        assert!(
+            p.take_note().is_none(),
+            "a stood-down hook has nothing more to say"
+        );
+        assert_eq!(
+            p.slow_calls("on_save"),
+            3,
+            "and it is not called again to count"
+        );
+    }
+
+    #[test]
+    fn standing_one_hook_down_leaves_its_neighbours_running() {
+        let mut p = plugin_at(
+            "slow-one-hook",
+            &format!(
+                r#"{BASE}
+                (data (i32.const 4096) "opened")
+                (func (export "on_open") (param i32 i32) (result i32)
+                  (i32.store (i32.const 2048) (i32.const 4096))
+                  (i32.store (i32.const 2052) (i32.const 6))
+                  i32.const 2048)
+                {ONE_HOOK}"#
+            ),
+        );
+        p.set_slow_call(Duration::ZERO);
+        for _ in 0..3 {
+            p.save("x").unwrap();
+        }
+        assert!(p.is_disabled("on_save"), "the slow one is stood down");
+        assert!(!p.is_disabled("on_open"), "its neighbour is not");
+        assert_eq!(p.open("x").unwrap().as_deref(), Some("opened"));
+        assert_eq!(
+            p.save("x").unwrap(),
+            None,
+            "a stood-down hook leaves the text alone"
+        );
+    }
+
+    #[test]
+    fn the_counter_survives_a_reload() {
+        let mut p = plugin_at("slow-reload", &format!("{BASE}{ONE_HOOK}"));
+        p.set_slow_call(Duration::ZERO);
+        p.save("x").unwrap();
+        assert_eq!(p.slow_calls("on_save"), 1);
+        // A reload replaces the `Plugin` value; the count must not go with it.
+        let mut again = plugin_at("slow-reload", &format!("{BASE}{ONE_HOOK}"));
+        assert_eq!(
+            again.slow_calls("on_save"),
+            1,
+            "the count outlived the value"
+        );
+        again.set_slow_call(Duration::ZERO);
+        again.save("x").unwrap();
+        assert!(
+            !again.is_disabled("on_save"),
+            "two of three is not a stand-down"
+        );
+        again.save("x").unwrap();
+        assert!(
+            again.is_disabled("on_save"),
+            "the third call after the reload stands it down, not the third from scratch"
+        );
+        // A different file is a different hook: one plugin's slow save says nothing about
+        // another's.
+        let other = plugin_at("slow-reload-other", &format!("{BASE}{ONE_HOOK}"));
+        assert_eq!(other.slow_calls("on_save"), 0);
+        assert!(!other.is_disabled("on_save"));
     }
 }
 

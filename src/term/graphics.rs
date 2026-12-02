@@ -101,7 +101,7 @@ pub fn placeholder_style(id: u32) -> Style {
     })
 }
 
-/// Whether a row is a picture's placeholder row: first cell is [`PLACEHOLDER`].
+/// Whether a row is a picture's placeholder row: first cell is `PLACEHOLDER`.
 pub fn is_placeholder_row(row: &[char]) -> bool {
     row.first() == Some(&PLACEHOLDER)
 }

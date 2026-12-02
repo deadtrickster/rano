@@ -5,7 +5,7 @@
 //! reported as a whole replacement — honest, and what a reader would conclude anyway. [`Diff::degraded`]
 //! says when that happened, so it is never silent.
 //!
-//! Within a changed region every deletion precedes every addition, and [`pair_rows`] depends on it: the
+//! Within a changed region every deletion precedes every addition, and `pair_rows` depends on it: the
 //! k-th removal pairs with the k-th addition for the intra-line highlight. The unified gutter carries
 //! one number, the line's own in its own file, because two columns leave one of them blank on every
 //! changed line — exactly where the reader is looking.
@@ -55,7 +55,7 @@ pub struct Diff {
 ///
 /// Within one maximal run of non-`Equal` ops every `Delete` comes before every `Insert`. It falls out of
 /// Myers' greedy walk rather than of anything asserted here, which is exactly why it is written down:
-/// [`pair_rows`] finds a run of removals followed by a run of additions and pairs the k-th of each, so
+/// `pair_rows` finds a run of removals followed by a run of additions and pairs the k-th of each, so
 /// reordering the halves would silently take every intra-line highlight away and fail no test.
 pub fn diff_lines(old: &[&str], new: &[&str]) -> Diff {
     diff_lines_with(old, new, DEFAULT_MAX_D)

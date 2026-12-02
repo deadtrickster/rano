@@ -1,5 +1,5 @@
 //! Talking to a host: being told where to go ([`Editor::open_at`]), and telling it
-//! where the reader is ([`Editor::send_position`], M-S). Both are in-process calls.
+//! where the reader is (`Editor::send_position`, M-S). Both are in-process calls.
 
 use std::io::Write;
 use std::path::Path;

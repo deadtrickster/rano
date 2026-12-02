@@ -16,7 +16,7 @@
 //! simply still there.
 //!
 //! - The change is carried by the **sign**, a glyph, so it survives
-//!   [`Palette::None`]. On a colour palette the row is also tinted inside its own
+//!   [`crate::style::Palette::None`]. On a colour palette the row is also tinted inside its own
 //!   role to the panel's full width — an added line green, a removed one red —
 //!   while the text keeps its syntax foregrounds.
 //! - Syntax colour is [`crate::syntax`]'s captures mapped through
@@ -24,7 +24,7 @@
 //!   grammar's, the capture → colour decision is the palette's.
 //! - Split or unified is the **caller's** choice ([`edit_view`]), never the
 //!   width's: a narrow pane gets a narrow split rather than no diff. The renderer
-//!   degrades under [`MIN_BODY`]; it does not refuse.
+//!   degrades under `MIN_BODY`; it does not refuse.
 //!
 //! # Everything here is a pure function of its inputs
 //!

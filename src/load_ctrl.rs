@@ -292,11 +292,13 @@ impl Editor {
                 self.load_saturated = false;
                 // Once whole, re-run the diagnostics — once, not per batch.
                 self.diag_dirty = true;
+                let stray = self.bs().load.as_ref().and_then(|j| j.stray_at);
                 let rows = {
                     let bs = self.bs_mut();
                     bs.load = None;
                     bs.partial = false;
-                    bs.load_error = None;
+                    // A whole read clears a failure note, but not a stray line: it is in the file.
+                    bs.load_error = stray.map(stray_text);
                     bs.buf.crlf = crlf;
                     if bs.buf.rows_is_empty() {
                         bs.buf.push_row(Vec::new());
@@ -356,6 +358,14 @@ impl Editor {
                     bs.load = None;
                     bs.load_error = Some(msg.clone());
                 }
+                self.flash(&msg);
+                dirty = true;
+            }
+            Adopted::Stray { at } => {
+                // Not a failure: the load goes on and the row keeps the line's own bytes. Said
+                // here as it arrives (a follower's tail has no `Finished` to say it at).
+                let msg = stray_text(at);
+                self.bs_mut().load_error = Some(msg.clone());
                 self.flash(&msg);
                 dirty = true;
             }
@@ -446,6 +456,12 @@ impl Editor {
             Err(e) => self.flash(&format!("Cannot read {}: {e}", path.display())),
         }
     }
+}
+
+/// The words for a line that is not a docker record: where it is, since the row cannot say it
+/// in words and the flash lasts three seconds.
+fn stray_text(at: u64) -> String {
+    format!("Not a docker record at byte {at} - shown as its bytes")
 }
 
 #[cfg(test)]
@@ -734,6 +750,78 @@ mod tests {
                 .unwrap()
                 .starts_with(&[0xEF, 0xBB, 0xBF])
         );
+    }
+
+    /// One record that fills the first read to three bytes short of its end, then a line that is
+    /// not a record and spans that boundary. Returns the body and where that line starts.
+    fn a_broken_line_across_a_read_boundary() -> (Vec<u8>, u64) {
+        // 64 KiB is one `read` (loader's `CHUNK`); its edge is what strands bytes in `pending`.
+        const BOUNDARY: usize = 64 * 1024;
+        let head = b"{\"log\":\"";
+        let tail = b"\\n\",\"stream\":\"stdout\",\"time\":\"t\"}\n";
+        let mut body = head.to_vec();
+        body.resize(BOUNDARY - 3 - tail.len(), b'p');
+        body.extend_from_slice(tail);
+        assert_eq!(body.len(), BOUNDARY - 3, "the stray line starts here");
+        body.extend_from_slice(b"abc\xff");
+        body.extend_from_slice(b"\xfe def\n{\"log\":\"after\\n\",\"stream\":\"stdout\"}\n");
+        (body, (BOUNDARY - 3) as u64)
+    }
+
+    /// A docker line that is neither a record nor UTF-8 keeps its bytes: cp1252 is one byte to
+    /// one character, so the row is the only reading of it that loses nothing.
+    #[test]
+    fn a_docker_line_that_is_not_a_record_keeps_its_bytes() {
+        let body = b"{\"log\":\"one\\n\",\"stream\":\"stdout\"}\n\
+                     garbage \xff\xfe bytes\n\
+                     {\"log\":\"after\\n\",\"stream\":\"stdout\"}\n";
+        assert!(
+            crate::dockerlog::looks_like(body),
+            "the reader unwraps this"
+        );
+        let t = Temp::new("docker_bytes.log", body);
+        let mut ed = ed();
+        ed.start_load(&t.0).expect("start");
+        finish(&mut ed);
+        let all = rows(&ed);
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all[1], "garbage \u{ff}\u{fe} bytes");
+        assert!(
+            !all.iter().any(|r| r.contains('\u{fffd}')),
+            "no byte was replaced by U+FFFD: {all:?}"
+        );
+    }
+
+    /// The report is the line's offset in the file, and it stands after the flash: the row shows
+    /// the bytes but reads as content, so something has to say they are not.
+    #[test]
+    fn a_docker_line_that_is_not_a_record_is_cited_where_it_starts() {
+        let (body, at) = a_broken_line_across_a_read_boundary();
+        let t = Temp::new("docker_cited.log", &body);
+        let mut ed = ed();
+        ed.start_load(&t.0).expect("start");
+        finish(&mut ed);
+        // The flash expiring is `tick_status` clearing the field; no clock needed.
+        ed.status = None;
+        let status = ed.status_text().unwrap_or_default();
+        assert!(
+            status.ends_with(&format!("at byte {at} - shown as its bytes")),
+            "the line's offset in the file, still said: {status:?}"
+        );
+    }
+
+    /// The boundary is one row only if it is one line: `pending` carries the start of a line that
+    /// the read cut, and the row shows the whole of it.
+    #[test]
+    fn a_broken_docker_line_that_spans_a_read_is_still_one_row() {
+        let (body, _) = a_broken_line_across_a_read_boundary();
+        let t = Temp::new("docker_spanning.log", &body);
+        let mut ed = ed();
+        ed.start_load(&t.0).expect("start");
+        finish(&mut ed);
+        let all = rows(&ed);
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all[1], "abc\u{ff}\u{fe} def", "across the read boundary");
     }
 
     #[test]

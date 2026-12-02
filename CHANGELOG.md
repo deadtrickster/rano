@@ -39,6 +39,9 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Fixed
 
+- A line in a docker log that is not a json record became U+FFFD and nothing said so, so a
+  corrupt byte read as the container's own output. The row now keeps the line's bytes, and the
+  status line says the file's offset of the line that is not a record.
 - A file whose first bad UTF-8 byte was past the first 64 KiB opened truncated: the rows decoded
   just before it were dropped with the last batch that never went out, the message named the bad
   byte's offset inside its row rather than in the file, and once the three-second flash had gone

@@ -61,6 +61,9 @@ pub enum LoadMsg {
     CaughtUp { crlf: bool },
     /// The read failed — a message, so it becomes a status line rather than vanishing.
     Failed(String),
+    /// A docker line that is not a record, at its offset in the file. Sent once: the row keeps
+    /// the line's own bytes, so this is the pointer to it, not the whole report.
+    Stray { at: u64 },
 }
 
 /// What one [`LoadJob::poll`] did.
@@ -78,6 +81,8 @@ pub enum Adopted {
     CaughtUp { rows: usize, crlf: bool },
     /// The read failed; the string is for the status line.
     Failed(String),
+    /// A line that is not a docker record; `at` is where it begins in the file.
+    Stray { at: u64 },
     /// The reader decided the encoding before any row arrived.
     Encoding(crate::encoding::Encoding),
     /// The file cannot be streamed (UTF-16) and its owner should read it whole.
@@ -94,6 +99,8 @@ pub struct LoadJob {
     caught_up: bool,
     /// Rows handed out so far, for the status line.
     pub rows_read: usize,
+    /// Where the first line that was not a docker record begins, once one has been seen.
+    pub stray_at: Option<u64>,
     /// The encoding the reader decided, once it has.
     pub encoding: Option<crate::encoding::Encoding>,
 }
@@ -132,6 +139,7 @@ impl LoadJob {
             done: false,
             caught_up: false,
             rows_read: 0,
+            stray_at: None,
             encoding: None,
         })
     }
@@ -174,6 +182,10 @@ impl LoadJob {
                     let took = out.len() - before;
                     self.rows_read += took;
                     return Adopted::Finished { rows: took, crlf };
+                }
+                Ok(LoadMsg::Stray { at }) => {
+                    self.stray_at.get_or_insert(at);
+                    return Adopted::Stray { at };
                 }
                 Ok(LoadMsg::CaughtUp { crlf }) => {
                     // NOT done: the point of a follower is that more comes.
@@ -384,6 +396,7 @@ fn read_all(
     let mut said_caught_up = false;
     let mut docker = false;
     let mut unwrap = crate::dockerlog::Unwrap::default();
+    let mut said_stray = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -467,7 +480,10 @@ fn read_all(
                 crlf = true;
             }
             if docker {
-                docker_rows(&mut unwrap, &pending, &mut batch);
+                let stray = docker_rows(&mut unwrap, &pending, row_at, &mut batch);
+                if !report_stray(stray, &mut said_stray, tx) {
+                    return;
+                }
             } else {
                 match decode_row(&pending, encoding, row_at) {
                     Ok(row) => batch.push(row),
@@ -495,7 +511,10 @@ fn read_all(
             crlf = true;
         }
         if docker {
-            docker_rows(&mut unwrap, &pending, &mut batch);
+            let stray = docker_rows(&mut unwrap, &pending, row_at, &mut batch);
+            if !report_stray(stray, &mut said_stray, tx) {
+                return;
+            }
         } else {
             match decode_row(&pending, encoding, row_at) {
                 Ok(row) => batch.push(row),
@@ -517,13 +536,38 @@ fn read_all(
 }
 
 /// One record into rows: its `log` is a chunk of a line, so only complete lines become rows.
-fn docker_rows(unwrap: &mut crate::dockerlog::Unwrap, line: &[u8], batch: &mut Vec<Vec<char>>) {
+/// A line that is not a record comes back as its offset and reaches its row as its own bytes:
+/// cp1252 maps every byte to a character, so nothing is replaced by U+FFFD and lost.
+fn docker_rows(
+    unwrap: &mut crate::dockerlog::Unwrap,
+    line: &[u8],
+    at: u64,
+    batch: &mut Vec<Vec<char>>,
+) -> Option<u64> {
+    use crate::encoding::{Encoding, decode};
     let mut done: Vec<String> = Vec::new();
+    let mut stray = None;
     match crate::dockerlog::record(line) {
         Some(rec) => unwrap.feed(&rec.text, &mut done),
-        None => done.push(String::from_utf8_lossy(line).into_owned()),
+        None => {
+            stray = Some(at);
+            done.push(decode(line, Encoding::Cp1252).expect("cp1252 decodes every byte"));
+        }
     }
     batch.extend(done.into_iter().map(|l| l.chars().collect()));
+    stray
+}
+
+/// Say where the first line that is not a docker record begins, once; whether to keep reading.
+/// A later one is the same defect, and its row says so by holding its bytes rather than U+FFFD.
+fn report_stray(at: Option<u64>, said: &mut bool, tx: &mpsc::Sender<LoadMsg>) -> bool {
+    match at {
+        Some(at) if !*said => {
+            *said = true;
+            tx.send(LoadMsg::Stray { at }).is_ok()
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -941,6 +985,8 @@ mod tests {
                 // helper.
                 Adopted::CaughtUp { .. } => panic!("a follower has no end to drain"),
                 Adopted::Failed(e) => panic!("load failed: {e}"),
+                // A docker fixture with a line that is not a record; `job.stray_at` holds it.
+                Adopted::Stray { .. } => {}
             }
             assert!(
                 rows.len() - before <= ADOPT_BUDGET,

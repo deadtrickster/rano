@@ -34,7 +34,9 @@ impl Editor {
         // writing into a pipe nobody read. One that has already finished is collected first,
         // so what it printed lands as the edit it would have been — including one whose
         // readers have not reached EOF yet, which the poll alone leaves here to be dropped.
-        if self.bs().exec_job.is_some() && !self.exec_poll() {
+        // This buffer's job only: landing another buffer's command from here would move the
+        // caret and spend the flash on a command the operator is not looking at.
+        if self.bs().exec_job.is_some() && !self.exec_poll_current() {
             self.exec_drain();
         }
         let replaced = self.bs_mut().exec_job.take();
@@ -60,10 +62,29 @@ impl Editor {
         }
     }
 
-    /// Poll the active job. On completion its output lands as one undo step, inserted
-    /// below the spawn row for `^T` or spliced over the region for `M-|`, or the failure
-    /// is flashed (no step, no invalidation).
+    /// Poll every buffer's job. A command asked for in a buffer that was since switched
+    /// away from still has to land, and its output belongs to that buffer, so the current
+    /// buffer is moved to it for the landing and put back after. Everything the landing
+    /// touches - undo capture, `edit_gen`, the wrap prefix - is read through `bs_mut()`,
+    /// so switching is what makes it land in the right place rather than on screen.
     pub(crate) fn exec_poll(&mut self) -> bool {
+        let home = self.cur;
+        let mut dirty = false;
+        for i in 0..self.buffers.len() {
+            if self.buffers[i].exec_job.is_none() {
+                continue;
+            }
+            self.cur = i;
+            dirty |= self.exec_poll_current();
+            self.cur = home;
+        }
+        dirty
+    }
+
+    /// Poll the current buffer's job. On completion its output lands as one undo step,
+    /// inserted below the spawn row for `^T` or spliced over the region for `M-|`, or the
+    /// failure is flashed (no step, no invalidation).
+    pub(crate) fn exec_poll_current(&mut self) -> bool {
         let Some(job) = self.bs_mut().exec_job.as_mut() else {
             return false;
         };

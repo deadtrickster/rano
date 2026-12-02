@@ -26,11 +26,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 ## Crashes and data loss
 
-- The `^T` / `M-|` job slot is per buffer and only the current buffer is polled
-  (`src/host.rs:38`, `src/exec_ctrl.rs:71`). Switching away leaves the command running
-  with nothing able to reach it: the filter's deadline and Esc both act on the current
-  buffer only. Either poll every buffer's job, or stop a job when its buffer is closed
-  or left.
 - Typing over a region that is a whole row's content leaves the cursor on a row that is gone.
   `Buffer::cut_range` drains the row and then `remove_empty_line` removes the row itself
   (`src/buffer.rs:348`, `:292`), and the caller sets the cursor to the region's start, whose

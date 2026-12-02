@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -227,18 +227,47 @@ pub(crate) fn path_to_uri(path: &Path) -> String {
     }
 }
 
-/// If `RANO_LSP_RAW` names a file, append every LSP message there for
-/// debugging (one JSON object per line, prefixed with direction).
+/// The raw message log, when `RANO_LSP_RAW` names a file: every LSP message appended
+/// there as one JSON object per line, prefixed with direction. The handle is opened on
+/// the first message and kept for the process.
+struct RawLog {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+static RAW_LOG: OnceLock<Mutex<Option<RawLog>>> = OnceLock::new();
+
 fn raw_log(dir: &str, value: &Value) {
-    use std::io::Write as _;
-    if let Ok(path) = std::env::var("RANO_LSP_RAW")
-        && let Ok(mut f) = std::fs::OpenOptions::new()
+    let slot = RAW_LOG.get_or_init(|| match std::env::var("RANO_LSP_RAW") {
+        Ok(p) => Mutex::new(Some(RawLog {
+            path: PathBuf::from(p),
+            file: None,
+        })),
+        Err(_) => Mutex::new(None),
+    });
+    if let Ok(mut g) = slot.lock()
+        && let Some(log) = g.as_mut()
+    {
+        raw_log_line(log, dir, value);
+    }
+}
+
+/// Append one line, opening the file on the first call. Each line is flushed, so a crash
+/// loses nothing the log had already been told; a failed open is retried with the next
+/// message rather than closing the log for the session.
+fn raw_log_line(log: &mut RawLog, dir: &str, value: &Value) {
+    if log.file.is_none() {
+        log.file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)
-    {
-        let _ = writeln!(f, "[{dir}] {value}");
+            .open(&log.path)
+            .ok();
     }
+    let Some(f) = log.file.as_mut() else {
+        return;
+    };
+    let _ = writeln!(f, "[{dir}] {value}");
+    let _ = f.flush();
 }
 
 fn write_message(w: &mut dyn Write, value: &Value) -> std::io::Result<()> {
@@ -793,6 +822,39 @@ mod tests {
         assert_eq!(parsed["id"], 7);
         assert_eq!(parsed["method"], "x");
         assert_eq!(parsed["n"], 3);
+    }
+
+    /// The raw log keeps one handle: the second line goes through the file the first
+    /// line opened, not through a fresh open.
+    #[test]
+    fn raw_log_opens_the_file_once_and_flushes_every_line() {
+        let base = std::env::temp_dir().join(format!("rano_lsp_raw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("raw.log");
+        let mut log = RawLog {
+            path: path.clone(),
+            file: None,
+        };
+
+        raw_log_line(&mut log, "->", &json!({ "id": 1 }));
+        assert!(log.file.is_some(), "the handle is kept");
+        // Flushed, not buffered: the line is readable while the handle is still open.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[->] {\"id\":1}\n");
+
+        raw_log_line(&mut log, "<-", &json!({ "id": 2 }));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[->] {\"id\":1}\n[<-] {\"id\":2}\n"
+        );
+
+        // The writer holds the file it opened: with the path gone, the next line still
+        // lands on the open handle and nothing re-creates the file. Per-message opening
+        // would create it again here.
+        std::fs::remove_file(&path).unwrap();
+        raw_log_line(&mut log, "->", &json!({ "id": 3 }));
+        assert!(!path.exists(), "the file was not opened a second time");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

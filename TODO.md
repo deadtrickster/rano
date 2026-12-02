@@ -73,7 +73,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   (`src/lsp_ctrl.rs:73`) and when a stale handshake client is dropped (`src/lsp_ctrl.rs:142`,
   `src/lsp.rs:797`). Hand it to a background thread.
 - `M-.` blocks for up to 3 s (`src/editor.rs:1782`). Make it async like completion.
-- `raw_log` opens the log file per message (`src/lsp.rs:253`). Open it once.
 
 ### Completion junk on the repo path
 

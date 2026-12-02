@@ -2407,6 +2407,88 @@ fn undo_selection_overwrite() {
     assert!(ed.bs().mark.is_none());
 }
 
+/// A region that is a whole row's content is typed OVER, not into the row next to it.
+/// `cut_range` drains the row and `remove_empty_line` then removes the row itself, so the
+/// cursor the caller sets to the region's start was left on a row that no longer exists:
+/// the character went onto the row that had shifted up.
+#[test]
+fn typing_over_a_whole_row_leaves_that_row_for_the_character() {
+    let mut ed = test_ed("alpha\nbravo charlie\ndelta");
+    ed.bs_mut().mark = Some(Pos { row: 1, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 13 };
+    press(&mut ed, KeyCode::Char('x'), Mods::NONE);
+    assert_eq!(lines(&ed), vec!["alpha", "x", "delta"]);
+    assert_eq!(ed.bs().cursor, Pos { row: 1, col: 1 });
+}
+
+/// The same on the last row, where the stale index is past the end of the buffer: the
+/// character was dropped by `insert_char`'s bounds guard and the next `^K` read a row that
+/// is not there and panicked.
+#[test]
+fn typing_over_the_last_row_s_content_keeps_the_cursor_inside_the_buffer() {
+    let mut ed = test_ed("alpha\nbravo");
+    ed.bs_mut().mark = Some(Pos { row: 1, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 5 };
+    press(&mut ed, KeyCode::Char('a'), Mods::NONE);
+    assert_eq!(lines(&ed), vec!["alpha", "a"]);
+    assert_eq!(ed.bs().cursor, Pos { row: 1, col: 1 });
+    // The panic was one key away.
+    press(&mut ed, KeyCode::Char('k'), Mods::CTRL);
+    assert_eq!(lines(&ed), vec!["alpha"]);
+}
+
+/// `^K` over the same region does mean the row goes, but the cursor still has to land on a
+/// row that exists: it was left on the one the cut removed.
+#[test]
+fn cutting_a_region_that_ends_the_buffer_leaves_the_cursor_on_a_row() {
+    let mut ed = test_ed("alpha\nbravo");
+    ed.bs_mut().mark = Some(Pos { row: 1, col: 0 });
+    ed.bs_mut().cursor = Pos { row: 1, col: 5 };
+    press(&mut ed, KeyCode::Char('k'), Mods::CTRL);
+    assert_eq!(lines(&ed), vec!["alpha"]);
+    assert_eq!(ed.bs().cursor, Pos { row: 0, col: 5 });
+    press(&mut ed, KeyCode::Char('k'), Mods::CTRL);
+    assert_eq!(lines(&ed), vec![""]);
+}
+
+/// The mark is not part of an edit, so a Backspace that joins rows leaves it naming the row
+/// that went. Ordered against the caret before being clamped, the region ran backwards and
+/// `cut_range` asked its row for characters 13 through 0.
+#[test]
+fn a_mark_left_behind_by_a_join_is_a_region_the_buffer_still_has() {
+    let mut ed = test_ed("alpha\nbravo charlie\ndelta");
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    press(&mut ed, KeyCode::Down, Mods::NONE);
+    press(&mut ed, KeyCode::Char('a'), Mods::ALT);
+    press(&mut ed, KeyCode::Backspace, Mods::NONE);
+    assert_eq!(lines(&ed), vec!["alpha", "bravo charliedelta"]);
+    // The mark names the start of what was row 2, now the middle of row 1, so the region from
+    // it to the caret is `bravo charlie` and typing replaces exactly that.
+    press(&mut ed, KeyCode::Char('x'), Mods::NONE);
+    assert_eq!(lines(&ed), vec!["alpha", "xdelta"]);
+    assert_eq!(ed.bs().cursor, Pos { row: 1, col: 1 });
+}
+
+/// Undo clamps the caret and not the mark, so a step that shortened the buffer left the mark
+/// pointing past the text that is back: the next region was measured from a column the row
+/// does not have.
+#[test]
+fn undo_clamps_the_mark_to_the_text_that_is_left() {
+    let mut ed = test_ed("alpha");
+    press(&mut ed, KeyCode::End, Mods::NONE);
+    press_text(&mut ed, "abc");
+    assert_eq!(lines(&ed), vec!["alphaabc"]);
+    press(&mut ed, KeyCode::Char('a'), Mods::ALT);
+    press(&mut ed, KeyCode::Char('u'), Mods::ALT);
+    assert_eq!(lines(&ed), vec!["alpha"]);
+    assert_eq!(ed.bs().cursor, Pos { row: 0, col: 5 });
+    assert_eq!(
+        ed.bs().mark,
+        Some(Pos { row: 0, col: 5 }),
+        "the mark was left past the row's end"
+    );
+}
+
 #[test]
 fn undo_delete_selection() {
     let mut ed = test_ed("abcd");

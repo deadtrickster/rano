@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use crate::send::{Point, Selection, SendEvent};
 
 use crate::buffer::Pos;
-use crate::editor::{Editor, canonical, normalize};
+use crate::editor::{Editor, canonical, marked_region};
 
 /// What a host does with a [`SendEvent`]: `Ok` carries what to tell the reader.
 pub type OnSend = Box<dyn FnMut(&SendEvent) -> Result<String, String>>;
@@ -64,8 +64,7 @@ impl Editor {
                 .as_ref()
                 .and_then(|dir| crate::dirview::path_at(dir, &text(bs.cursor.row)));
             let selection = bs.mark.and_then(|m| {
-                let (a, b) = normalize(m, bs.cursor);
-                (a != b).then(|| Selection {
+                marked_region(&bs.buf, m, bs.cursor).map(|(a, b)| Selection {
                     // The view's own rows; for a listing, the entry names.
                     start: point(a),
                     end: point(b),
@@ -89,8 +88,7 @@ impl Editor {
             };
         }
         let selection = bs.mark.and_then(|m| {
-            let (a, b) = normalize(m, bs.cursor);
-            (a != b).then(|| Selection {
+            marked_region(&bs.buf, m, bs.cursor).map(|(a, b)| Selection {
                 start: point(a),
                 end: point(b),
                 text: bs

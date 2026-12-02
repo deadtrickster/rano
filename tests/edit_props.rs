@@ -26,6 +26,9 @@ enum Op {
     Cut,
     Paste(&'static str),
     Move(Move),
+    /// `M-a`: set or clear the mark. The region is then the mark to the cursor, and the next
+    /// op types over it, cuts it, or deletes it.
+    Mark,
     Undo,
     Redo,
 }
@@ -105,6 +108,7 @@ fn apply(ed: &mut Editor, op: &Op) {
         ),
         Op::Undo => undo(ed),
         Op::Redo => redo(ed),
+        Op::Mark => key(ed, KeyCode::Char('a'), Mods::ALT),
     }
 }
 
@@ -139,10 +143,9 @@ fn in_bounds(ed: &mut Editor, what: &str) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// The sequences. No region op: typing over a region that is a whole row's content leaves the
-/// cursor on the row `cut_range` removed, which is TODO's "Crashes and data loss" row and is
-/// reproduced on its own by `typing_over_the_whole_last_row_keeps_the_cursor_in_bounds` below.
-/// A partial region is covered by `typing_over_a_partial_region_replaces_just_that`, which runs.
+/// The sequences, regions included: `M-a` sets the mark and the moves that follow decide
+/// what the region covers, so typing over a whole row's content - the shape that used to
+/// leave the cursor on a row `cut_range` had removed - is in the mix.
 fn ops() -> impl Strategy<Value = Vec<Op>> {
     prop::collection::vec(
         prop_oneof![
@@ -164,6 +167,7 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
             .prop_map(Op::Move),
             3 => Just(Op::Undo),
             2 => Just(Op::Redo),
+            2 => Just(Op::Mark),
         ],
         1..40,
     )
@@ -277,14 +281,13 @@ fn typing_over_a_partial_region_replaces_just_that() {
 /// makes it two, and then the mark takes the SECOND row's whole content and a key types over
 /// it. What is owed: the character lands there and the cursor stays inside the buffer.
 ///
-/// What happens today: `cut_range` drains the row and `remove_empty_line` then removes the row
-/// itself (`src/buffer.rs:348`, `:292`), the caller sets the cursor to the region's start, and
-/// that row index is stale. The buffer is left with one row and the cursor on row 1, the
-/// character is dropped by `Buffer::insert_char`'s `get_mut` guard (`src/buffer.rs:302`), and
-/// the next `C-k`, Backspace or `RET` panics with `index out of bounds` (`src/buffer.rs:132`,
-/// `:328`, `:337`). `M-u` recovers. TODO.md "Crashes and data loss" carries the row.
+/// What used to happen: `cut_range` drained the row and `remove_empty_line` then removed the
+/// row itself (`src/buffer.rs:348`, `:292`), the caller set the cursor to the region's start,
+/// and that row index was stale. The buffer was left with one row and the cursor on row 1, the
+/// character was dropped by `Buffer::insert_char`'s `get_mut` guard (`src/buffer.rs:302`), and
+/// the next `C-k`, Backspace or `RET` panicked with `index out of bounds` (`src/buffer.rs:132`,
+/// `:328`, `:337`).
 #[test]
-#[ignore = "typing over a whole-row region leaves the cursor on the row cut_range removed: TODO.md"]
 fn typing_over_the_whole_last_row_keeps_the_cursor_in_bounds() {
     let mut ed = editor();
     key(&mut ed, KeyCode::Char('k'), Mods::CTRL);

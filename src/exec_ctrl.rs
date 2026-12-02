@@ -201,7 +201,13 @@ impl Editor {
             self.flash(&format!("Already running: {} — Esc stops it", job.cmd));
             return;
         }
-        let (a, b) = normalize(mark, self.bs().cursor);
+        // Clamp before ordering - a mark whose row an edit removed would give the range a
+        // start past its end - and keep the no-width case: with the mark on the caret `M-|`
+        // filters the caret's own row, which is what it did before.
+        let (a, b) = {
+            let bs = self.bs();
+            normalize(bs.buf.clamp(mark), bs.buf.clamp(bs.cursor))
+        };
         let input: String = self
             .bs()
             .buf

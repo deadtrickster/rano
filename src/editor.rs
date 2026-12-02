@@ -1139,9 +1139,9 @@ impl Editor {
     const UNDO_LIMIT: usize = 500;
 
     pub(crate) fn sel_span(&self) -> Option<(usize, usize)> {
-        let mark = self.bs().mark?;
-        let (a, b) = normalize(mark, self.bs().cursor);
-        (a != b).then_some((a.row, b.row))
+        let bs = self.bs();
+        let (a, b) = marked_region(&bs.buf, bs.mark?, bs.cursor)?;
+        Some((a.row, b.row))
     }
 
     pub(crate) fn begin_action(
@@ -1298,6 +1298,7 @@ impl Editor {
             bs.last_kind = None;
             self.edit_invalidate();
             self.clamp_cursor();
+            self.clamp_mark();
             self.push_redo(step);
         }
     }
@@ -1317,25 +1318,49 @@ impl Editor {
             bs.last_kind = None;
             self.edit_invalidate();
             self.clamp_cursor();
+            self.clamp_mark();
             self.push_undo(step);
         }
     }
 
-    fn delete_selection_if_any(&mut self) -> bool {
-        if let Some(mark) = self.bs().mark {
-            let (a, b) = normalize(mark, self.bs().cursor);
-            if a != b {
-                {
-                    let bs = self.bs_mut();
-                    let _ = bs.buf.cut_range(a, b);
-                    bs.cursor = a;
-                    bs.mark = None;
-                }
-                self.edit_invalidate();
-                return true;
-            }
+    /// The mark is not part of an undo step, so a step that shortened the buffer leaves it
+    /// pointing at text that is gone. Typing `abc`, `M-a` and `M-u` left it at column 8 of a
+    /// five-character row, and the next region was measured from a column the row does not
+    /// have.
+    fn clamp_mark(&mut self) {
+        let bs = self.bs_mut();
+        if let Some(m) = bs.mark {
+            let c = bs.buf.clamp(m);
+            bs.mark = Some(c);
         }
-        false
+    }
+
+    fn delete_selection_if_any(&mut self) -> bool {
+        let region = {
+            let bs = self.bs();
+            bs.mark.and_then(|m| marked_region(&bs.buf, m, bs.cursor))
+        };
+        let Some((a, b)) = region else {
+            return false;
+        };
+        {
+            let bs = self.bs_mut();
+            let before = bs.buf.row_count();
+            let _ = bs.buf.cut_range(a, b);
+            // `cut_range` drops the merged row when the cut leaves it empty, and the operator
+            // was about to type into it. A region that starts at column 0 and ends at its row's
+            // end has no prefix and no suffix, so the merged row IS empty while the newline
+            // after it survives - the row goes back, or the typed text lands on the row that
+            // followed the region ("adelta" for a paste over two whole rows) and the undo step,
+            // which counted rows, cannot put the text back.
+            if bs.buf.row_count() < before - (b.row - a.row) {
+                bs.buf.insert_lines_at(a.row, vec![Vec::new()]);
+            }
+            bs.cursor = bs.buf.clamp(a);
+            bs.mark = None;
+        }
+        self.edit_invalidate();
+        true
     }
 
     /// Insert text at the caret as one undo step. Newlines break rows the way paste
@@ -2405,36 +2430,41 @@ impl Editor {
             Some(format!("{line}\n"))
         });
         self.clipboard_out = clip;
-        let (first, last) = match self.bs().mark {
-            Some(mark) => {
-                let (a, b) = normalize(mark, self.bs().cursor);
-                if a != b {
-                    (a.row, b.row + 1)
-                } else {
-                    (self.bs().cursor.row, self.bs().cursor.row + 1)
-                }
-            }
+        let region = {
+            let bs = self.bs();
+            bs.mark.and_then(|m| marked_region(&bs.buf, m, bs.cursor))
+        };
+        let (first, last) = match region {
+            Some((a, b)) => (a.row, b.row + 1),
             None => (self.bs().cursor.row, self.bs().cursor.row + 1),
         };
         self.begin_action(ActionKind::Cut, first, last);
-        if let Some(mark) = self.bs().mark {
-            let (a, b) = normalize(mark, self.bs().cursor);
-            if a != b {
-                let rows = {
-                    let bs = self.bs_mut();
-                    let rows = bs.buf.cut_range(a, b);
-                    bs.cursor = a;
-                    rows
+        if let Some((a, b)) = region {
+            let rows = {
+                let bs = self.bs_mut();
+                let rows = bs.buf.cut_range(a, b);
+                // `a` can name a row the cut removed - the region ran to the end of the
+                // buffer and started a row. The place that row occupied is the end of the
+                // row above it; `clamp` alone would drop the cursor to that row's start.
+                bs.cursor = if a.row < bs.buf.row_count() {
+                    bs.buf.clamp(a)
+                } else {
+                    let r = (a.row - 1).min(bs.buf.row_count() - 1);
+                    Pos {
+                        row: r,
+                        col: bs.buf.line_len(r),
+                    }
                 };
-                self.cut = rows;
-                self.cut_line = a.col == 0 && b.row > a.row;
-                self.bs_mut().mark = None;
-                self.finish_step();
-                self.edit_invalidate();
-                return;
-            }
+                rows
+            };
+            self.cut = rows;
+            self.cut_line = a.col == 0 && b.row > a.row;
             self.bs_mut().mark = None;
+            self.finish_step();
+            self.edit_invalidate();
+            return;
         }
+        self.bs_mut().mark = None;
         let c = self.bs().cursor;
         let l = self.bs().buf.line_len(c.row);
         if c.col == l {
@@ -2584,11 +2614,8 @@ impl Editor {
     /// The marked region as text, rows joined with newlines: the form a reader
     /// pastes elsewhere. A whole-line selection keeps its trailing newline.
     pub fn selection_text(&self) -> Option<String> {
-        let mark = self.bs().mark?;
-        let (a, b) = normalize(mark, self.bs().cursor);
-        if a == b {
-            return None;
-        }
+        let bs = self.bs();
+        let (a, b) = marked_region(&bs.buf, bs.mark?, bs.cursor)?;
         let mut out = self
             .bs()
             .buf
@@ -2636,15 +2663,16 @@ impl Editor {
     }
 
     pub(crate) fn copy(&mut self) {
-        if let Some(mark) = self.bs().mark {
-            let (a, b) = normalize(mark, self.bs().cursor);
-            if a != b {
-                let rows = self.bs_mut().buf.copy_range(a, b);
-                self.cut = rows;
-                self.cut_line = a.col == 0 && b.row > a.row;
-                self.copy_to_clipboard();
-                return;
-            }
+        let region = {
+            let bs = self.bs();
+            bs.mark.and_then(|m| marked_region(&bs.buf, m, bs.cursor))
+        };
+        if let Some((a, b)) = region {
+            let rows = self.bs_mut().buf.copy_range(a, b);
+            self.cut = rows;
+            self.cut_line = a.col == 0 && b.row > a.row;
+            self.copy_to_clipboard();
+            return;
         }
         let c = self.bs().cursor;
         let line = self.bs().buf.row(c.row).clone();
@@ -4326,13 +4354,16 @@ impl Editor {
         }
         let (top, bot) = match self.bs().mark {
             Some(mark) => {
-                let (a, b) = normalize(mark, self.bs().cursor);
+                // Clamp before ordering: a mark whose row an edit removed would order
+                // against a position the buffer no longer has.
+                let bs = self.bs();
+                let (a, b) = normalize(bs.buf.clamp(mark), bs.buf.clamp(bs.cursor));
                 // Only the rows the selection covers whole. The end is exclusive, so the
                 // caret sitting at a row's end is the same as sitting past it: a row cut in
                 // half at either end is not the row that was pointed at, and sorting it
                 // moves text nobody selected to a place outside the region.
                 let top = if a.col == 0 { a.row } else { a.row + 1 };
-                let bot = if b.col > 0 && b.col >= self.bs().buf.line_len(b.row) {
+                let bot = if b.col > 0 && b.col >= bs.buf.line_len(b.row) {
                     b.row
                 } else {
                     b.row.saturating_sub(1)
@@ -4371,13 +4402,15 @@ impl Editor {
         {
             return Style::of(Role::Match);
         }
-        if let Some(mark) = self.bs().mark {
-            let (a, b) = normalize(mark, self.bs().cursor);
-            if a <= p && p < b {
-                // Explicit colours, not reverse: reverse comes out white-on-white
-                // on some terminals.
-                return Style::of(Role::Selection);
-            }
+        let bs = self.bs();
+        if let Some(m) = bs.mark
+            && let Some((a, b)) = marked_region(&bs.buf, m, bs.cursor)
+            && a <= p
+            && p < b
+        {
+            // Explicit colours, not reverse: reverse comes out white-on-white
+            // on some terminals.
+            return Style::of(Role::Selection);
         }
         // Diagnostics: underline in severity colour. LSP cols are UTF-16 units
         // and can drift on astral chars.
@@ -4404,6 +4437,15 @@ pub(crate) fn diag_role(severity: u64) -> Role {
 
 pub(crate) fn normalize(a: Pos, b: Pos) -> (Pos, Pos) {
     if a <= b { (a, b) } else { (b, a) }
+}
+
+/// The marked region: both ends inside the buffer, then in order, and `None` when nothing lies
+/// between them. Clamp BEFORE ordering - an edit that removed the mark's row leaves it naming a
+/// row the buffer no longer has, and ordering the stale pair first hands `cut_range` a start
+/// past its end.
+pub(crate) fn marked_region(buf: &Buffer, mark: Pos, cursor: Pos) -> Option<(Pos, Pos)> {
+    let (a, b) = normalize(buf.clamp(mark), buf.clamp(cursor));
+    (a != b).then_some((a, b))
 }
 
 pub(crate) fn plural(n: usize) -> &'static str {

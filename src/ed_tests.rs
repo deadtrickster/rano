@@ -3017,6 +3017,28 @@ fn replacing_a_finished_exec_keeps_its_output() {
     );
 }
 
+/// The window that drain closes, without a race in it: `sh` is gone but the backgrounded
+/// `sleep` inherited its stdout and holds the pipe open, so the poll answers no and the
+/// old code dropped what the command had already printed.
+#[test]
+fn replacing_an_exec_whose_pipe_is_still_held_keeps_its_output() {
+    let mut ed = test_ed("");
+    ed.do_exec("printf held; sleep 0.5 &");
+    wait_child_exited(&mut ed);
+    ed.do_exec("printf next");
+    assert!(
+        lines(&ed).iter().any(|l| l == "held"),
+        "the finished command's output landed even with its pipe held open: {:?}",
+        lines(&ed)
+    );
+    poll_until(&mut ed, |ed| ed.bs().exec_job.is_none());
+    assert!(
+        lines(&ed).iter().any(|l| l == "next"),
+        "and so did the new one's: {:?}",
+        lines(&ed)
+    );
+}
+
 /// Quitting stops a command still running: no child outlives the editor.
 #[test]
 fn quitting_stops_a_running_command() {
@@ -3328,8 +3350,10 @@ fn esc_on_an_exited_job_discards_rather_than_stops() {
 
 /// A replaced `^T` job is never described as stopped once its child has exited. The
 /// window is real, not a race: a grandchild that inherited the pipe keeps it open, so
-/// `try_finish` holds the job for `READER_GRACE` after the child is gone, and a second
-/// `^T` in that window drops a child that was already dead.
+/// `try_finish` holds the job for `READER_GRACE` after the child is gone.
+///
+/// A second `^T` in that window collects it rather than dropping it, so the line names
+/// neither word: the old command ran, printed nothing, and its output landed as an edit.
 ///
 /// The `sleep 30` outlives the test for its remaining seconds. The first `try_wait` to
 /// get there reaps and caches the status, here `wait_child_exited`, in the editor the
@@ -3345,9 +3369,10 @@ fn replacing_an_exited_exec_never_says_stopped() {
     ed.do_exec("printf next");
     let st = ed.status_text().unwrap();
     assert!(
-        st.contains("discarded sleep 30 &"),
-        "the dead child is named as discarded: {st}"
+        !st.contains("sleep 30 &"),
+        "the finished job was collected, so the line names only the new command: {st}"
     );
+    assert!(st.contains("printf next"), "the new command runs: {st}");
 }
 
 /// Spin until the job in the slot has a child that is gone. Polling `try_wait` rather

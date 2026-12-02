@@ -198,6 +198,31 @@ impl ExecJob {
         let err = self.err.take_text();
         Some((outcome, out, err))
     }
+
+    /// For a job that is going away before its next poll and whose child has exited: wait
+    /// out the readers, on the same `READER_GRACE` the poll allows them, and hand back what
+    /// it printed. Dropping the job here loses the only thing the command produced; a
+    /// grandchild holding a pipe open costs the wait and nothing more. None while the child
+    /// still runs, which is the caller's cue that this is a stop, not a collection.
+    pub fn finish_drained(&mut self) -> Option<(Outcome, String, String)> {
+        let status = self.child.try_wait().ok().flatten()?;
+        let deadline = Instant::now() + READER_GRACE;
+        while Instant::now() < deadline {
+            self.out.poll();
+            self.err.poll();
+            if self.out.closed && self.err.closed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.out.poll();
+        self.err.poll();
+        Some((
+            Outcome::Exited(status.code()),
+            self.out.take_text(),
+            self.err.take_text(),
+        ))
+    }
 }
 
 /// SIGKILL the child's whole process group, which is what `spawn_sh` put it in; a plain

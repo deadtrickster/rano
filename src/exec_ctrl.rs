@@ -32,26 +32,21 @@ impl Editor {
         }
         // A job already in the slot is not overwritten: that orphaned the first child, still
         // writing into a pipe nobody read. One that has already finished is collected first,
-        // so what it printed lands as the edit it would have been.
-        if self.bs().exec_job.is_some() {
-            self.exec_poll();
+        // so what it printed lands as the edit it would have been — including one whose
+        // readers have not reached EOF yet, which the poll alone leaves here to be dropped.
+        if self.bs().exec_job.is_some() && !self.exec_poll() {
+            self.exec_drain();
         }
         let replaced = self.bs_mut().exec_job.take();
         match exec::spawn_job(cmd, self.bs().cursor.row + 1) {
             Ok(job) => {
                 match replaced {
-                    // Dropping it is what stops it: `ExecJob::drop` kills the group. The
-                    // child can have exited while its readers drain, and then the output
-                    // is what was lost, not a running process: say which.
-                    Some(mut old) => {
+                    // Dropping it is what stops it: `ExecJob::drop` kills the group. Only a
+                    // running child gets here — one that had exited was collected above.
+                    Some(old) => {
                         let old_cmd = old.cmd.clone();
-                        let word = if matches!(old.child.try_wait(), Ok(Some(_))) {
-                            "discarded"
-                        } else {
-                            "stopped"
-                        };
                         drop(old);
-                        self.flash(&format!("Running: {cmd} — {word} {old_cmd}"));
+                        self.flash(&format!("Running: {cmd} — stopped {old_cmd}"));
                     }
                     None => self.flash(&format!("Running: {}", cmd)),
                 }
@@ -75,6 +70,27 @@ impl Editor {
         let Some((outcome, stdout, stderr)) = job.try_finish() else {
             return false;
         };
+        self.exec_collect(outcome, stdout, stderr);
+        true
+    }
+
+    /// The same collection for a job whose child has exited while its readers are still
+    /// open: it waits on them for at most `READER_GRACE`, so only `do_exec` calls it, and
+    /// only after the poll said no. Without it a second `^T` dropped a finished command's
+    /// output whenever it landed inside that grace.
+    fn exec_drain(&mut self) -> bool {
+        let Some(job) = self.bs_mut().exec_job.as_mut() else {
+            return false;
+        };
+        let Some((outcome, stdout, stderr)) = job.finish_drained() else {
+            return false;
+        };
+        self.exec_collect(outcome, stdout, stderr);
+        true
+    }
+
+    /// Take the finished job out of the slot and land its output where its sink says.
+    fn exec_collect(&mut self, outcome: exec::Outcome, stdout: String, stderr: String) {
         let job = self.bs_mut().exec_job.take().expect("job held above");
         // A `Drop` type cannot give up its fields, so what the landing needs is read out.
         let cmd = job.cmd.clone();
@@ -84,7 +100,6 @@ impl Editor {
                 self.filter_landed(&cmd, outcome, stdout, stderr, start, end, job.spawn_gen)
             }
         }
-        true
     }
 
     /// `^T` finished: insert stdout below the spawn row, or flash the failure.

@@ -36,6 +36,20 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
+      # The dependency graph, before anything is compiled: a crate with an advisory or an
+      # unexpected licence should cost seconds, not a build. The prebuilt binary comes from
+      # `taiki-e/install-action` because compiling cargo-deny in order to check a lockfile
+      # is the check's whole cost and then some.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # `deny.toml` is the licence allow-list, and it is the set the lockfile actually
+      # holds, so a dependency arriving under another licence is a decision in a commit
+      # rather than a line nobody read. The advisories half is RustSec, and it is what said
+      # wasmtime 49.0.3 carries thirteen vulnerabilities and rustix 1.1.5 one unsound one.
+      - name: Deny
+        run: cargo deny check
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -44,6 +58,15 @@ jobs:
       # so it never needs fixing later under time pressure.
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+
+      # rustdoc is a build too, and the one nobody runs by accident. `-D warnings` makes a
+      # dangling doc link a failure: nine had accumulated before this step existed, every
+      # one of them pointing at a private item a reader of the published docs cannot
+      # follow. `--lib` only: documenting the bin target alongside the lib hits
+      # <https://github.com/rust-lang/cargo/issues/6313> and prints a collision warning
+      # that is cargo's, not the code's.
+      - name: Documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --lib
 
       # Deliberately WITHOUT `--ignored`. The ignored set is not "tests we
       # forgot to enable": it is the rust-analyzer e2e (slow, and it needs a

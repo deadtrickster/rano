@@ -1,6 +1,7 @@
 //! The sweep that found the stale-range panic, kept so a slice site cannot reintroduce it: a corpus
 //! of fences, quotes, lists, tables and multibyte text through a whole `lex` and through
-//! `IncrementalMarkdown` in six delta sizes. `#[ignore]`d: run it after touching a `slice` site.
+//! `IncrementalMarkdown` in six delta sizes. `#[ignore]`d: run it after touching a `slice` site, or
+//! `cargo test --release --test stale_range_sweep -- --ignored`. CI runs that on every push.
 use rano::markdown::parse::{IncrementalMarkdown, lex};
 
 const TOKENS: &[&str] = &[

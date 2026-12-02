@@ -57,8 +57,33 @@ jobs:
             exit 1
           fi
 
-  build:
+  # The row this closes: nothing in this file ran a test, so a tag could publish
+  # a binary whose tests had never run in the profile users get. A tag can also
+  # point at a commit `ci.yml` never saw (one pushed from a branch, a cancelled
+  # run), and that is the gap this job closes. Before `build`, so a red test
+  # costs one runner rather than four.
+  test:
     needs: names
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # `--release`, not the default profile: the shipped binary is a release
+      # build, and a test that passes only in debug is exactly what `build`
+      # cannot see. It is also what makes the sweep below cheap.
+      - name: Test
+        run: cargo test --release
+
+      # `#[ignore]`d so a developer's `cargo test` stays fast; it still compiles
+      # as part of every test build, so it cannot rot silently. `--test` selects
+      # this binary alone, because the rest of the ignored set is measurements.
+      - name: Stale-range sweep
+        run: cargo test --release --test stale_range_sweep -- --ignored --nocapture
+
+  build:
+    needs: [names, test]
     runs-on: ${{ matrix.runs }}
     strategy:
       fail-fast: false

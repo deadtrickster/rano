@@ -61,8 +61,6 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 - The completion queue is popped once per response (`src/editor.rs:1613`), so an unanswered
   request shifts every later answer. Key it by request id (`completion_ids`, `src/lsp.rs:77`)
   and prune that on timeout.
-- Server stderr is discarded (`src/lsp.rs:568` `Stdio::null()`). Pipe it to a ring buffer and a
-  file under `RANO_LSP_LOG`, and show the last line when the server dies.
 - `initialize` declares only diagnostics and sync (`src/lsp.rs:659`). Declare `completion`,
   `definition`, `hover`, `workDoneProgress`. Send `didClose`. Surface `showMessage`/`logMessage`
   (dropped at `src/lsp.rs:500`).

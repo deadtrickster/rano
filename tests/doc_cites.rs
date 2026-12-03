@@ -94,13 +94,52 @@ fn ident_of(span: &str) -> Option<String> {
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
         .collect();
-    let pick = if s.contains(": ") || s.contains('<') {
-        words.first()
+    let pick = if s.contains("::") {
+        // Keep the qualifier: `Buffer::text` cut down to `text` is a word any prose holds.
+        Some(s)
+    } else if s.contains(": ") || s.contains('<') {
+        words.first().copied()
     } else {
-        words.last()
+        words.last().copied()
     };
-    let picked = (*pick?).to_string();
+    let picked = pick?.to_string();
     (picked.len() >= 2).then_some(picked)
+}
+
+/// Whether `line` names `want`, as a whole token.
+///
+/// A qualified name is a precise claim and has to be met by code: `Buffer::text` counts where
+/// the line writes `Buffer::text` or its own member `text`, and a comment saying "the typed
+/// text" is neither. A bare symbol may be met by the comment on the line, because a cite that
+/// points at the note explaining the thing - `ADOPT_BUDGET` at the adoption it bounds - is a
+/// true cite, and the note is where a reader would be sent.
+fn names(line: &str, want: &str) -> bool {
+    let code = match line.find("//") {
+        Some(i) => &line[..i],
+        None => line,
+    };
+    match want.rsplit_once("::") {
+        Some((_, member)) => has_token(code, want) || has_token(code, member),
+        None => has_token(line, want),
+    }
+}
+
+/// `want` standing alone: not `text` inside `typing_text`, and `::` or `:` on either side is a
+/// boundary, so `search::Matcher` is found in `search::Matcher::regex`.
+fn has_token(hay: &str, want: &str) -> bool {
+    let b = hay.as_bytes();
+    let mut from = 0;
+    while let Some(off) = hay[from..].find(want) {
+        let at = from + off;
+        let end = at + want.len();
+        let before = at == 0 || !is_ident_byte(b[at - 1]);
+        let after = end >= b.len() || !is_ident_byte(b[end]);
+        if before && after {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
 }
 
 /// A span that is itself a cite - `src/exec.rs:12`, `:201` - names no identifier: the next
@@ -152,12 +191,14 @@ fn numbers(b: &[u8], at: usize) -> Option<(usize, usize, usize)> {
     Some((first, last, i))
 }
 
-/// Every cite on one line, in the order it is written.
-fn scan(line: &str) -> Vec<Raw> {
+/// Every cite on one line, in the order it is written. `last_path` is the file's, not the
+/// line's: a TODO row that names `src/editor.rs:71-77` and then writes `:1338`, `:1418` is two
+/// more lines of that same file, and reading them only where the path sits on the same line is
+/// the shape keyed on one shape that missed eighteen cites in the first place.
+fn scan(line: &str, last_path: &mut String) -> Vec<Raw> {
     let b = line.as_bytes();
     let mut out: Vec<Raw> = Vec::new();
     let mut i = 0;
-    let mut last_path = String::new();
     while i < b.len() {
         if b[i..].starts_with(b".rs:") {
             let mut s = i;
@@ -170,7 +211,7 @@ fn scan(line: &str) -> Vec<Raw> {
                     from -= 1;
                     to += 1;
                 }
-                last_path = line[s..i + 3].to_string();
+                *last_path = line[s..i + 3].to_string();
                 out.push(Raw {
                     from,
                     to,
@@ -308,12 +349,33 @@ fn row_symbol(row: &str) -> Option<String> {
         };
         if delimiter {
             let name = token.rsplit('.').next().unwrap_or(token);
-            if name.len() >= 2 && !STOP.contains(&name) {
+            // A word with no lowercase in it is a signal, an env var or a constant the row is
+            // about - `SIGHUP/SIGTERM` - and the file holds it as a string, not as a call.
+            let code = name.chars().any(|c| c.is_lowercase());
+            if name.len() >= 2 && code && !STOP.contains(&name) {
                 return Some(name.to_string());
             }
         }
     }
     None
+}
+
+/// A cite whose parenthetical goes on to name a symbol - (`src/config.rs:112`, `detect_indent`) -
+/// does not say which of the two the number belongs to, so it is checked for file and line only
+/// rather than be attributed to whichever name happens to sit nearest.
+fn named_after(line: &str, raw: &Raw) -> bool {
+    let rest = line[raw.to..].trim_start();
+    let Some(tail) = rest.strip_prefix(',') else {
+        return false;
+    };
+    let Some((span, after)) = tail
+        .trim_start()
+        .strip_prefix('`')
+        .and_then(|t| t.split_once('`'))
+    else {
+        return false;
+    };
+    !is_a_cite_span(span) && after.trim_start().starts_with(')')
 }
 
 /// Whether a drawn row opens a step of its own: a step number after the box drawing. A row that
@@ -424,13 +486,14 @@ fn check() -> Checked {
         let text = std::fs::read_to_string(&md).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut fenced = false;
         let mut row: Option<String> = None;
+        let mut last_path = String::new();
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("```") {
                 fenced = !fenced;
                 row = None;
                 continue;
             }
-            let raws = scan(line);
+            let raws = scan(line, &mut last_path);
             if fenced {
                 // The row a continuation line belongs to: a row that opens with a step number
                 // names its own symbol, and one that does not keeps the step above it.
@@ -456,6 +519,8 @@ fn check() -> Checked {
                     // back nearest-first, so the first cite takes the last of them named.
                     let want = if fenced {
                         row.clone()
+                    } else if named_after(line, &raws[r]) {
+                        None
                     } else {
                         let back = g.len().saturating_sub(1 + k);
                         idents
@@ -507,15 +572,14 @@ fn check_one(
             raw.last
         ));
     }
-    let body: String = src[raw.first - 1..raw.last].join("\n");
     let want = want?;
-    if body.contains(want) {
+    if src[raw.first - 1..raw.last].iter().any(|l| names(l, want)) {
         return None;
     }
     let mut elsewhere: Vec<usize> = src
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.contains(want))
+        .filter(|(_, l)| names(l, want))
         .map(|(i, _)| i + 1)
         .collect();
     // A definition first: that is the line a cite usually means, and the one to point at.

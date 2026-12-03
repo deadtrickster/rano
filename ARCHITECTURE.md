@@ -184,7 +184,7 @@ One pass of `run`'s loop (`loop` at `src/main.rs:488`), in order:
  │ 7  the --server requests, as any other event               main.rs:517
  │ 8  the clipboard out (OSC 52) if one was queued            main.rs:570
  │ 9  if dirty: picture bytes, draw_frame, draw_buffer, ack   main.rs:573-596
- │ 10 FATAL.swap(0): recovery writes, stop jobs, restore      main.rs:597-613
+ │ 10 SIGHUP/SIGTERM: recovery writes, stop jobs, restore     main.rs:597-613
  │ 11 ed.wants_quit() → break                                 main.rs:614
  │ 12 poll_inputs: the tty fd + every pty master, ms = next_wakeup
  │            the one blocking call in the pass               main.rs:622  (685)

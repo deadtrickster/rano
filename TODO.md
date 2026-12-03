@@ -27,7 +27,7 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 ## LSP
 
-- `didChange` sends the whole document (`src/lsp.rs:839`). Send ranges when the server allows.
+- `didChange` sends the whole document (`src/lsp.rs:1067`). Send ranges when the server allows.
 
 ### Completion junk on the repo path
 
@@ -93,11 +93,11 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   kept, and the status line goes on saying the rest is not shown. `RowStore::read_row`
   (`src/rows.rs`) is the same case for stage B and has no caller yet: when the swap lands, its
   error must reach that same report rather than a blank row.
-- `indent_unit`, called by `detect_indent` (`src/config.rs:112`), walked every row on
-  Enter/Tab/Backspace, ~13 ms at 2.6M rows, and blocked the swap. Done in stage A: every chunk of
-  `Rows` (`src/rows.rs`) carries an `IndentSummary`, so the answer is a fold over the chunks and an
-  edit re-summarises only the chunk it landed in. The swap has to carry that summary into
-  `RowStore`, or the cost comes back with it.
+- `indent_unit` (`src/config.rs:112`, `detect_indent`) walked every row on Enter/Tab/Backspace,
+  ~13 ms at 2.6M rows, and blocked the swap. Done in stage A: every chunk of `Rows`
+  (`src/rows.rs`) carries an `IndentSummary`, so the answer is a fold over the chunks and an edit
+  re-summarises only the chunk it landed in. The swap has to carry that summary into `RowStore`,
+  or the cost comes back with it.
 - Wrap measuring for narrow rows. The row arrives as `&[char]`, so its character count was always
   `len()` and the arithmetic `ceil(len / view_w)` was already what an ASCII row got; what cost the
   table a cluster walk was any non-ASCII character in it. Done: `width::is_simple_prefix`
@@ -107,7 +107,7 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   bytes" is not a thing UTF-8 can settle: a 2-byte lead byte is a combining mark as readily as a
   letter (`0xCC` against `0xC3`), and `is_wide_cp` takes a codepoint.
 - Undo stores whole rows: `UndoStep.before/after: Vec<Vec<char>>` (`src/editor.rs:71-77`), filled by
-  `begin_action` (`:1338`) and `current_after` (`:1418`). About 31 ms of a 33.5 ms keystroke on a
+  `begin_action` (`:1256`) and `current_after` (`:1358`). About 31 ms of a 33.5 ms keystroke on a
   20.9 MB single row. Store `(row, char_range, text)` deltas. `coalesce_kind` tests "both steps
   touched one row". Add a property test first: N random edits, undo all, byte-identical.
 - The wrap prefix (`src/bufstate.rs:78`) was re-summed from the edited row down on every edit in
@@ -122,8 +122,8 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   (`src/editor.rs:989`). Undecided: accept with a status note, widen backwards until the first row
   parses without `ERROR`, or seed from a real parse once every mutation goes through `Buffer`.
 - LSP didChange rebuilds text from chars via `Buffer::text` (`src/buffer.rs:270`), ~24 ms at
-  30 MB: `src/lsp_ctrl.rs:24`, and the same send before a request at `src/editor.rs:1499`,
-  `:1706` and `src/picker.rs:121`. Open: what the server holds is not what the file holds, so a
+  30 MB: `src/lsp_ctrl.rs:24`, and the same send before a request at `src/editor.rs:1577`,
+  `:1796` and `src/picker.rs:121`. Open: what the server holds is not what the file holds, so a
   correct minimal diff needs the last-sent text kept as a second document-sized copy - which
   cuts against the principle above. `Buffer::pristine_bytes` answers the parse, not this.
 - `Buffer::pristine_bytes` (`src/buffer.rs:313`) refuses an edit, CRLF, a non-UTF-8 encoding and a

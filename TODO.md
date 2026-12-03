@@ -132,7 +132,7 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   leave it false while the rows differ from the file: a plugin's `on_open` transform
   (`src/editor.rs:4296`, `set_rows` with `disk` still set, and
   `opening_a_file_runs_the_open_hook` (`ed_tests.rs:1717`) rewrites text through a wat hook) and
-  the quit prompt's `n` (`src/editor.rs:4482`, `answer_save` clears the flag without reverting the
+  the quit prompt's `n` (`src/editor.rs:4545`, `answer_save` clears the flag without reverting the
   rows). Both want one `Buffer` bool - the rows are a reading of the file, not its bytes.
   `DiskStamp` is `(mtime, len)` (`src/buffer.rs:11`), so a same-length rewrite inside the mtime
   granularity is undetectable, as it is in `changed_on_disk`

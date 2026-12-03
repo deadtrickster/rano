@@ -26,7 +26,7 @@ text and bytes and nothing about editing (`src/term/mod.rs:1`).
 
 ## Module map
 
-The controllers are the private `impl Editor` blocks split by concern (`src/lib.rs:74`):
+The controllers are the private `impl Editor` blocks split by concern (`src/lib.rs:78`):
 `ask_ctrl`, `exec_ctrl`, `lsp_ctrl`, `load_ctrl`, `search_ctrl`, `todo_ctrl`, `update_ctrl`,
 `send_ctrl`. They are methods, not objects, which is why they may read `self.bs()` and nothing
 below them can.
@@ -85,7 +85,7 @@ name table (`scripts/linguist-table.py`, not hand-edited).
 ### The terminal
 
 `src/term/terminal.rs` is raw mode, the alternate screen, the size, the row-diffing painter
-(`draw_buffer` `src/term/terminal.rs:401`) and the ~100 ms input read (`src/term/terminal.rs:337`).
+(`draw_buffer` `src/term/terminal.rs:378`) and the ~100 ms input read (`Terminal::events` `src/term/terminal.rs:314`).
 `src/term/decode.rs` reads bytes as events and stops at an incomplete tail; `src/term/event.rs` is
 what was pressed, not what it is bound to; `src/term/features.rs` decides the seven optional
 switches once, with `RANO_TERM_FEATURES` overriding either way; `src/term/proto.rs` decides which
@@ -101,7 +101,7 @@ rows, this writes them.
 |---|---|
 | `src/search.rs` | literal and regex matching over char rows: `(Pos, len)` |
 | `src/search_ctrl.rs` | `SearchState`, `ReplaceState`, match navigation, the replace machine |
-| `src/exec.rs` | `ExecJob`: `sh -c` in its own process group, a reader thread per pipe, `try_finish` with a 200 ms `READER_GRACE` (`src/exec.rs:12`, `src/exec.rs:171`) |
+| `src/exec.rs` | `ExecJob`: `sh -c` in its own process group, a reader thread per pipe, `try_finish` with a 200 ms `READER_GRACE` (`src/exec.rs:171`, `src/exec.rs:12`) |
 | `src/exec_ctrl.rs` | `^T` insert and `M-|` filter as undoable edits, the 60 s `FILTER_DEADLINE` (`src/exec_ctrl.rs:16`), and the blocking `run_filter` (`src/exec_ctrl.rs:319`) |
 | `src/lsp.rs` | JSON-RPC 2.0 over the server's stdio, the reader thread, the server log, only the subset rano needs |
 | `src/lsp_ctrl.rs` | start the server, adopt the handshake, debounce `didChange`, surface diagnostics |
@@ -112,7 +112,7 @@ rows, this writes them.
 
 | Module | Owns |
 |---|---|
-| `src/diffview.rs` | the view drawn over the text: `Source` (`src/diffview.rs:16`), `DiffKind` (`src/diffview.rs:847`), the one routing decision in `rendered_kind` (`src/diffview.rs:66`) |
+| `src/diffview.rs` | the view drawn over the text: `Source` (`src/diffview.rs:16`), `DiffKind` (`src/diffview.rs:889`), the one routing decision in `rendered_kind` (`src/diffview.rs:75`) |
 | `src/diff.rs` | Myers with a cap, and `Diff::degraded` for when the cap was hit |
 | `src/sidediff.rs` | the two-panel diff, before left and after right |
 | `src/patch.rs` | a unified diff read back in: files and hunks |
@@ -124,7 +124,7 @@ rows, this writes them.
 | `src/export.rs` | a buffer as HTML, ANSI, a markdown fence or text; the only path that highlights without drawing |
 | `src/logtail.rs` | a tailed file's bookkeeping: a sparse index and no rows; reads on the calling thread (`poll` `src/logtail.rs:79`) |
 | `src/logblocks.rs` | the one block rule: a row starting with whitespace continues the block above |
-| `src/logsearch.rs` | a scan of the file's bytes, `O(block)`, interruptible through an `Arc<AtomicBool>` (`scan` `src/logsearch.rs:63`) |
+| `src/logsearch.rs` | a scan of the file's bytes, `O(block)`, interruptible through an `Arc<AtomicBool>` (`scan` `src/logsearch.rs:68`) |
 | `src/dockerlog.rs` | Docker's `json-file` records unwrapped into the container's own text |
 | `src/markdown/mod.rs` | streaming markdown, with `parse` (`IncrementalMarkdown`: frozen blocks, the growing tail only), `render` (blocks to role-tagged rows, and `tests` for them), `view` (the frozen prefix rendered once), `wrap` (by display columns) and `line` (span helpers, the two ways back to bytes) |
 
@@ -161,38 +161,38 @@ a frame, or names a colour (`src/agent/mod.rs:1`).
 
 | Module | Owns | Must not reach into |
 |---|---|---|
-| `src/main.rs` | arguments, the terminal, the loop, `layout` (`src/main.rs:996`), `draw_frame` (`src/main.rs:1076`), the panel's socket (`pump` `src/main.rs:758`), the host key map (`src/main.rs:1244`) | the conversation and the buffer: they are the editor's |
+| `src/main.rs` | arguments, the terminal, the loop, `layout` (`src/main.rs:1004`), `draw_frame` (`src/main.rs:1084`), the panel's socket (`pump` `src/main.rs:766`), the host key map (`host_map` `src/main.rs:1252`) | the conversation and the buffer: they are the editor's |
 | `src/host.rs` | `tick`, `next_wakeup`, and `key`, the routing the binary and an embedder agree on (`src/host.rs:140`) | policy; it is the door, not the decision |
-| `src/bottomterm.rs` | a tab as a pty plus a `vt100::Parser`, drained on a 256 KiB budget per tick (`src/bottomterm.rs:16`), and the FIFO a shell's `rano` writes | the plugin ABI; this is native code by design |
+| `src/bottomterm.rs` | a tab as a pty plus a `vt100::Parser`, drained on a 256 KiB `FEED_BUDGET` per tick (`src/bottomterm.rs:16`), and the FIFO a shell's `rano` writes | the plugin ABI; this is native code by design |
 | `src/server.rs` | the opt-in `--server` socket and its client; the wire is `path:line:col` | the editor; a `Request` comes back on a channel |
 | `src/update.rs`, `src/update_ctrl.rs` | the version check and the install behind a prompt; the controller is the poller pair | the network from anywhere else |
 | `src/ed_tests.rs`, `src/bench.rs`, `src/timing.rs` | keys in and screen out, the reproducible numbers, the timing rules | all three are `#[cfg(test)]` |
 
 ## The event loop, drawn
 
-One pass of `run`'s loop (`src/main.rs:488`), in order:
+One pass of `run`'s loop (`loop` at `src/main.rs:488`), in order:
 
 ```
  ┌─────────────────────────────────────────────────────────────────────────┐
  │ 1  terminal.size(); resize the frame, dirty                 main.rs:487-495
- │ 2  pump: outbox, marks, frames in, acts out                main.rs:500  (758)
+ │ 2  pump: outbox, marks, frames in, acts out                main.rs:500  (766)
  │ 3  layout(w, h, ed, panel_width) → editor/border/panel/bottom/foot
- │                                                            main.rs:501  (996)
- │ 4  sync_bottom_size: every pty gets the drawn rectangle    main.rs:502  (1063)
+ │                                                            main.rs:501  (1004)
+ │ 4  sync_bottom_size: every pty gets the drawn rectangle    main.rs:502  (1071)
  │ 5  ed.set_area(…); ed.text_h = rows - chrome - strip       main.rs:503-510
  │ 6  ed.tick(now): the pollers, the refreshes, the scroll     host.rs:20
  │ 7  the --server requests, as any other event               main.rs:517
  │ 8  the clipboard out (OSC 52) if one was queued            main.rs:570
  │ 9  if dirty: picture bytes, draw_frame, draw_buffer, ack   main.rs:573-596
- │ 10 SIGHUP/SIGTERM: recovery writes, stop jobs, restore     main.rs:597-613
+ │ 10 FATAL.swap(0): recovery writes, stop jobs, restore      main.rs:597-613
  │ 11 ed.wants_quit() → break                                 main.rs:614
  │ 12 poll_inputs: the tty fd + every pty master, ms = next_wakeup
- │            the one blocking call in the pass               main.rs:622  (677)
+ │            the one blocking call in the pass               main.rs:622  (685)
  │ 13 events → host::key · paste_text · mouse · Background    main.rs:630-651
  └─────────────────────────── back to 1 ───────────────────────────────────┘
 ```
 
-Input comes from `Terminal::events()` (`src/term/terminal.rs:337`), which reads what is available
+Input comes from `Terminal::events()` (`src/term/terminal.rs:314`), which reads what is available
 for at most about 100 ms. A pty that woke the poll dirties the frame without a key and the pass
 restarts at the top rather than paying that read (`src/main.rs:624-629`): polling only the tty left
 a shell's echo waiting for the idle timeout.
@@ -204,7 +204,7 @@ count, `line_count_poll`, `diag_flush`, `tick_status`, `panel.tick_turn`, `lsp_p
 text height, the prefix card, then `apply_startup_pos`, `adjust_scroll`, `adjust_scroll_x` and
 `ensure_highlight`. Every one is a `try_recv` or a non-blocking read.
 
-The wakeup deadline is `Editor::next_wakeup` (`src/host.rs:117`) and nothing else shortens it: zero
+The wakeup deadline is `Editor::next_wakeup` (`src/host.rs:124`) and nothing else shortens it: zero
 while the loader is saturated, 8 ms while a file arrives or is counted (`src/host.rs:15`), 200 ms
 idle (`src/host.rs:11`), clamped to a pending prefix card's due moment plus one millisecond
 (`src/host.rs:128`). `poll_inputs` applies it with `libc::poll` over the tty's raw fd plus
@@ -212,13 +212,13 @@ idle (`src/host.rs:11`), clamped to a pending prefix card's due moment plus one 
 
 Drawing happens once per pass and only when something dirtied it. The picture bytes go out first,
 because a placeholder row is only filled from a terminal that already holds the image
-(`src/main.rs:576`), then `draw_frame` fills the `render::Buffer` (`src/main.rs:581`), then
+(`src/main.rs:576`), then `draw_frame` (`src/main.rs:581`) fills the `render::Buffer`, then
 `Terminal::draw_buffer` emits it under the palette and writes only the changed rows
 (`src/main.rs:582`). The panel's read mark is acked after the rows are on the glass, never on
 receipt (`src/main.rs:590-595`).
 
 The panel's socket is serviced at step 2, before the layout, because a frame may have changed the
-session and an act may have opened or closed a socket. `pump` (`src/main.rs:758`) drains the outbox
+session and an act may have opened or closed a socket. `pump` (`src/main.rs:766`) drains the outbox
 the `on_ask` and `on_send` callbacks write, lands the mark outcomes and mark sets on the buffers
 that hold those files, reads frames with `Client::try_frame()` into `Panel::apply`
 (`src/main.rs:794-800`), and turns `Panel::take_acts()` into wire calls: connect, start a daemon,
@@ -232,31 +232,31 @@ attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:8
 2. `handle_key` refreshes the soft-wrap table, asks a plugin `on_key` when the buffer is one a
    provider drew (`src/keys.rs:110`), then the panel's map, the completion popup, a host's chord
    even over a prompt, the prompt's own line, and finally `dispatch_key` (`src/keys.rs:115-190`).
-3. `dispatch_key` (`src/commands.rs:1489`) appends the chord to `Editor::pending.keys` and looks the
-   sequence up in `active_keymaps()` (`src/commands.rs:1431`): a host's maps over the mode's map
-   over the global one. A `Command` runs (`run_command` `src/commands.rs:1706`, which calls
+3. `dispatch_key` (`src/commands.rs:1524`) appends the chord to `Editor::pending.keys` and looks the
+   sequence up in `active_keymaps()` (`src/commands.rs:1465`): a host's maps over the mode's map
+   over the global one. A `Command` runs (`run_command` `src/commands.rs:1746`, which calls
    `(c.run)(self)`), a `Prefix` waits for its next key, and an unbound printable character is
-   typed - only when the innermost editor map is `global` (`src/commands.rs:1526-1541`).
-4. Typing: `insert_char` (`src/editor.rs:2298`) refuses a read-only view, takes the marked span,
-   `begin_action(Insert, ...)` (`src/editor.rs:1162`) snapshots the pre-edit rows into
-   `BufferState::pending`, the selection goes, `Buffer::insert_char` (`src/buffer.rs:303`) writes
-   through `Rows`, the cursor moves, and `finish_step` (`src/editor.rs:1191`) records the post-edit
+   typed - only when the innermost editor map is `global` (`src/commands.rs:1568-1578`).
+4. Typing: `insert_char` (`src/editor.rs:2498`) refuses a read-only view, takes the marked span,
+   `begin_action(Insert, ...)` (`src/editor.rs:1256`) snapshots the pre-edit rows into
+   `BufferState::pending`, the selection goes, `Buffer::insert_char` (`src/buffer.rs:374`) writes
+   through `Rows`, the cursor moves, and `finish_step` (`src/editor.rs:1285`) records the post-edit
    rows, coalesces a run of typing into one step, and pushes onto `BufferState::undo`.
-5. `edit_invalidate_row` (`src/editor.rs:1070`) bumps `edit_gen`, marks the wrap table, the
+5. `edit_invalidate_row` (`src/editor.rs:1156`) bumps `edit_gen`, marks the wrap table, the
    highlight and the diagnostics dirty, flags the LSP document, and cancels a load still arriving so
    it cannot land underneath.
 6. The loop marks the frame dirty; the next pass runs `tick` (scroll, then the viewport's highlight
-   only - `ensure_highlight` `src/editor.rs:1015` over `Highlighter::refresh_window`), then
+   only - `ensure_highlight` `src/editor.rs:1102` over `Highlighter::refresh_window`), then
    `draw_frame` → `ui::draw_in` (`src/ui.rs:452`) lays the viewport out as `Line`s into the cell
    buffer, and `Terminal::draw_buffer` writes the rows that changed. The keystroke itself never
    writes to the terminal.
 
 | Type | Owns |
 |---|---|
-| `Editor` (`src/editor.rs:193`) | the buffers and which is current, the keymaps, the prompt, palette, picker and diff view, focus, the plugins, the bottom terminal, the panel, the config, the chrome, the viewport |
-| `BufferState` (`src/bufstate.rs:27`) | one document: `Buffer`, its `Highlighter`, its LSP client and diagnostics, cursor, scroll, mark, wrap tables, its load and count jobs, its `exec_job`, its undo and redo |
-| `Buffer` (`src/buffer.rs:33`) | the rows (`Rows`), the file name, `modified`, CRLF, encoding, binary, the disk stamp |
-| `UndoStep` (`src/editor.rs:70`) | one action: pre-edit rows, post-edit rows, both cursors, the row count when it began |
+| `Editor` (`src/editor.rs:194`) | the buffers and which is current, the keymaps, the prompt, palette, picker and diff view, focus, the plugins, the bottom terminal, the panel, the config, the chrome, the viewport |
+| `BufferState` (`src/bufstate.rs:28`) | one document: `Buffer`, its `Highlighter`, its LSP client and diagnostics, cursor, scroll, mark, wrap tables, its load and count jobs, its `exec_job`, its undo and redo |
+| `Buffer` (`src/buffer.rs:34`) | the rows (`Rows`), the file name, `modified`, CRLF, encoding, binary, the disk stamp |
+| `UndoStep` (`src/editor.rs:71`) | one action: pre-edit rows, post-edit rows, both cursors, the row count when it began |
 
 ## The threads
 
@@ -269,23 +269,23 @@ state is the `Arc<Mutex<…>>` a worker and the client that spawned it share.
 | main | the process | everything, including every draw | - |
 | loader reader | `LoadJob::open` (`src/loader.rs:122`) | its own `File` | rows, encoding, `Done`; `Arc<AtomicBool>` cancel; adopted at `ADOPT_BUDGET` per poll (`src/load_ctrl.rs:189`) |
 | line counter | `LineCountJob::spawn` (`src/linecount.rs:51`) | its own `File` | a count, polled by `line_count_poll` |
-| exec stdin writer | `spawn_sh` (`src/exec.rs:101`) | the child's stdin | nothing |
+| exec stdin writer | `spawn_sh` (`src/exec.rs:83`) | the child's stdin | nothing |
 | exec pipe readers, two per job | `spawn_reader` (`src/exec.rs:153`) | stdout, stderr | byte chunks, drained by `try_finish`, which waits out `READER_GRACE` |
 | exec reaper | `impl Drop for ExecJob` (`src/exec.rs:240`) | `kill_group`, `waitpid` | nothing |
-| LSP reader | `spawn_reader` (`src/lsp.rs:653`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:75`) |
-| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:366`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
-| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:838`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
-| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1101`) | `exit`, `kill`, `wait` | nothing |
-| letibot reader | `Client::on` (`src/letibot.rs:716`), named `rano-letibot` | the daemon socket | `Frame`s drained by `try_frame` (`src/letibot.rs:926`) in `pump` |
-| server accept loop | `Server::start` (`src/server.rs:98`) | the unix socket | `Request`s applied at `src/main.rs:517` |
-| update check | `UpdateCheck::start` (`src/update_ctrl.rs:27`) | one HTTPS request | one value, polled by `update_poll` |
+| LSP reader | `spawn_reader` (`src/lsp.rs:739`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
+| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:383`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
+| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:954`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
+| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1237`) | `exit`, `kill`, `wait` | nothing |
+| letibot reader | `Client::on` (`src/letibot.rs:710`), named `rano-letibot` | the daemon socket | `Frame`s drained by `try_frame` (`src/letibot.rs:926`) in `pump` |
+| server accept loop | `Server::start` (`src/server.rs:83`) | the unix socket | `Request`s applied at `src/main.rs:519` |
+| update check | `UpdateCheck::start` (`src/update_ctrl.rs:22`) | one HTTPS request | one value, polled by `update_poll` |
 | send_command writer | `command_sender` (`src/send_ctrl.rs:133`) | a child's stdin, then `wait` | nothing |
-| pty reaper | `impl Drop for Tab` (`src/bottomterm.rs:353`) | `waitpid`, after SIGHUP then SIGKILL | nothing |
+| pty reaper | `impl Drop for Tab` (`src/bottomterm.rs:332`) | `waitpid`, after SIGHUP then SIGKILL | nothing |
 
 Three things look like threads and are not. The bottom terminal has no reader thread: the masters
 are non-blocking, the host puts their fds in the poll set, and `BottomTerm::feed`
 (`src/bottomterm.rs:591`) drains them in `tick` so `yes` cannot freeze the frame. `LogTail::poll`
-(`src/logtail.rs:79`) and `logsearch::scan` (`src/logsearch.rs:63`) read on the calling thread. And
+(`src/logtail.rs:79`) and `logsearch::scan` (`src/logsearch.rs:68`) read on the calling thread. And
 `exec_ctrl::run_filter` (`src/exec_ctrl.rs:319`) blocks on purpose: it is gofmt-before-save with a
 5 s bound (`src/editor.rs:4644`), not a keystroke path.
 
@@ -294,10 +294,10 @@ are non-blocking, the host puts their fds in the poll set, and `BottomTerm::feed
 `default = ["agent"]` (`Cargo.toml:95`): the letibot surface - the agent widgets, the daemon client,
 the conversation panel. With `cargo build --no-default-features` the editor alone remains.
 
-- `panel` is `src/panel_stub.rs` instead of `src/panel.rs` (`src/lib.rs:38`). The vocabulary stays -
+- `panel` is `src/panel_stub.rs` instead of `src/panel.rs` (`src/lib.rs:44`). The vocabulary stays -
   `Act`, `Chip`, `Row`, `PanelState` come from `conversation` either way - and every method is
   inert: `open` stays false, `take_acts` is empty, no socket is opened.
-- Every `src/agent` widget is cfg'd out except `agent::keys` (`src/agent/mod.rs:23`), the key table
+- Every `src/agent` widget is cfg'd out except `agent::keys` (`src/agent/mod.rs:47`), the key table
   both programs bind from.
 - `main.rs` lays out and draws no panel column (`src/main.rs:1125`, `src/main.rs:1214`).
 - `M-i` and the panel's own commands flash "this build has no letibot panel" rather than opening an
@@ -312,29 +312,29 @@ the conversation panel. With `cargo build --no-default-features` the editor alon
 
 Add a command. (1) `src/commands.rs`: a `cmd(name, title, group, doc, run)` row in `commands()`
 (`src/commands.rs:98`), pointing at a method on the controller that owns the concern. (2) Bind it in
-`Keymaps::standard()` (`src/commands.rs:1074`): a group that is not `Group::global()`
+`Keymaps::standard()` (`src/commands.rs:1098`): a group that is not `Group::global()`
 (`src/commands.rs:60`) must be bound in some map or `every_mode_command_has_a_key_in_its_mode`
 (`src/commands.rs:1995`) fails, and no group means "reachable by `M-x` only". (3) Optional: the name
-in `BAR` (`src/commands.rs:1369`) for the foot bar, and a line in `docs/keys.md`.
+in `BAR` (`src/commands.rs:1403`) for the foot bar, and a line in `docs/keys.md`.
 
 Add a key binding: the same map in `Keymaps::standard()`, or the mode's own map (`Keymaps`
-`src/commands.rs:1015`; `by_name_mut` `src/commands.rs:1052` names the map an operator's `[keys]`
-line lands in, applied by `apply_key_config` `src/commands.rs:1636`). A chord that must mean the
+`src/commands.rs:1015`; `by_name_mut` `src/commands.rs:1075` names the map an operator's `[keys]`
+line lands in, applied by `apply_key_config` `src/commands.rs:1676`). A chord that must mean the
 same thing in letibot belongs in `src/agent/keys.rs`.
 
-Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:847`), the
-routing in `rendered_kind` (`src/diffview.rs:66`), the rows in `render` (`src/diffview.rs:151`), a
-mode map wired into `editor_keymaps` (`src/commands.rs:1439`), and `refresh_diff_view`
+Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:889`), the
+routing in `rendered_kind` (`src/diffview.rs:75`), the rows in `render` (`src/diffview.rs:167`), a
+mode map wired into `editor_keymaps` (`src/commands.rs:1473`), and `refresh_diff_view`
 (`src/diffview.rs:750`) if it must re-render on a width or a change.
 
 Add a plugin hook: a name the host recognises by prefix - `on_*` is text in and text out,
 `provider_*` also gets the viewport - a wrapper in `src/plugin.rs` beside `on_open`
-(`src/plugin.rs:216`) or `provider_open` (`src/plugin.rs:232`), the call where the editor asks
+(`src/plugin.rs:216`) or `provider_open` (`src/plugin.rs:395`), the call where the editor asks
 (`src/load_ctrl.rs:18` on open, `src/keys.rs:75` on a key), an entry in the capability list
 (`src/plugin.rs:43`) only if it needs an import, and a section in `docs/plugins.md`.
 
 One trap before you touch docs. `docs/*.md` is the in-editor manual, not just files:
-`the_manual_is_the_docs` (`src/ed_tests.rs:1609`) compares the concatenation of every `docs/*.md`
+`the_manual_is_the_docs` (`src/ed_tests.rs:2137`) compares the concatenation of every `docs/*.md`
 (`src/ed_tests.rs:1690`, non-recursive, sorted) with `examples/plugin-manual/plugin.wasm` and
 asserts it starts with `# Configuration`. A new `docs/*.md` means adding it to
 `examples/plugin-manual/src/lib.rs`'s `DOCS` list and rebuilding that wasm, or the test goes red.

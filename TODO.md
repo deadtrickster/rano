@@ -3,7 +3,7 @@
 Open work only. Done items are removed; git history keeps them. Gates: `cargo test`,
 `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check`.
 
-Conventions: editor tests use `test_ed`/`press`/`lines` (`src/ed_tests.rs:23`). In
+Conventions: editor tests use `test_ed`/`press`/`lines` (`src/ed_tests.rs:44`). In
 `handle_prompt_key`, alt and ctrl arms come before the modifier-blind `Char`/`Left` arms,
 otherwise `M-b`, `M-f` and the rest type letters.
 
@@ -15,18 +15,19 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   `Option`s whose priority is encoded in `src/keys.rs`, `src/commands.rs` and `src/ui.rs`.
 - Split `write_file` into the bytes to write (formatted and hooked on a clone) and the state after
   success; replace `quit_after_save`/`close_after_save` with one enum.
-- Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:310`).
+- Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:471`).
 
 ## Editing correctness
 
-- Replace uses the literal `Buffer::find_next`/`find_all` (`src/search_ctrl.rs:168`, `:201`,
-  `:268`) and ignores the `M-C`/`M-R` toggles that search honours through `search::Matcher`
-  (`src/search_ctrl.rs:69`). Decided earlier: replace stays literal, and the replace prompt now
-  says `Find [literal]:` when `M-R` is on. Undecided: driving replace from `Matcher`.
+- Replace uses the literal `Buffer::find_next` (`src/search_ctrl.rs:177`) and `find_all`
+  (`src/search_ctrl.rs:243`, `:311`) and ignores the `M-C`/`M-R` toggles that search honours
+  through `search::Matcher` (`src/search_ctrl.rs:79`). Decided earlier: replace stays literal, and
+  the replace prompt now says `Find [literal]:` when `M-R` is on. Undecided: driving replace from
+  `Matcher`.
 
 ## LSP
 
-- `didChange` sends the whole document (`src/lsp.rs:694`). Send ranges when the server allows.
+- `didChange` sends the whole document (`src/lsp.rs:839`). Send ranges when the server allows.
 
 ### Completion junk on the repo path
 
@@ -59,15 +60,17 @@ only work around it.
 
 - No decoder in the binary for machines with no converter on PATH (`image::CONVERTERS`).
   `Source::Picture` and `sync_image` take one unchanged.
-- No key for a larger picture. The box is capped by `image_box` (`src/term/graphics.rs:37`)
+- No key for a larger picture. The box is capped by `image_box` (`src/term/graphics.rs:22`)
   and 30 rows in `image_cells`. Undecided.
 - Animated pictures show their first frame (`{in}[0]`, `src/image.rs:100`).
 
 ## Log mode
 
-- Log search has no caller in the editor (`src/lib.rs:177`). `logsearch::scan` needs keys (`^W`
-  from a tail searches backward) and a jump that decodes only the screenful it lands on.
-- `LogTail`/`LogPane` have no caller in rano (`src/lib.rs:182`). The tail pane belongs to the host.
+- Log search has no caller in the editor (the `logsearch` module, `src/lib.rs:109`).
+  `logsearch::scan` needs keys (`^W` from a tail searches backward) and a jump that decodes only
+  the screenful it lands on.
+- `LogTail`/`LogPane` have no caller in rano (the `logtail` module, `src/lib.rs:112`). The tail
+  pane belongs to the host.
 
 ## Large files
 
@@ -78,7 +81,7 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   still eager `lines: Rows`. A 193 MB file sits at ~977 MiB resident against ~121 MiB lazy.
   Decided: the loader becomes a byte-range indexer. `LoadMsg::Rows(Vec<Vec<char>>)`
   (`src/loader.rs:197`, `:348`, `:505`) becomes `LoadMsg::Ranges(Vec<(u64, u64)>)`, fed to
-  `RowStore::begin`/`ingest` (`src/rows.rs:207`, `:233`). Rejected: `RowStore::open` from
+  `RowStore::begin`/`ingest` (`src/rows.rs:132`, `:149`). Rejected: `RowStore::open` from
   `from_file` (O(bytes) scan, dead screen on 2 GB).
 - The swap lands in one commit with the loader rewrite: ~53 `self.lines` uses in `buffer.rs`,
   ~58 `row()`/`row_opt()` reads needing `ensure`, 8 `buf.rows()` iterations, 3 `row_mut()`.
@@ -90,11 +93,11 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   kept, and the status line goes on saying the rest is not shown. `RowStore::read_row`
   (`src/rows.rs`) is the same case for stage B and has no caller yet: when the swap lands, its
   error must reach that same report rather than a blank row.
-- `indent_unit` (`src/config.rs:112`, `detect_indent`) walked every row on Enter/Tab/Backspace,
-  ~13 ms at 2.6M rows, and blocked the swap. Done in stage A: every chunk of `Rows`
-  (`src/rows.rs`) carries an `IndentSummary`, so the answer is a fold over the chunks and an edit
-  re-summarises only the chunk it landed in. The swap has to carry that summary into `RowStore`,
-  or the cost comes back with it.
+- `indent_unit`, called by `detect_indent` (`src/config.rs:112`), walked every row on
+  Enter/Tab/Backspace, ~13 ms at 2.6M rows, and blocked the swap. Done in stage A: every chunk of
+  `Rows` (`src/rows.rs`) carries an `IndentSummary`, so the answer is a fold over the chunks and an
+  edit re-summarises only the chunk it landed in. The swap has to carry that summary into
+  `RowStore`, or the cost comes back with it.
 - Wrap measuring for narrow rows. The row arrives as `&[char]`, so its character count was always
   `len()` and the arithmetic `ceil(len / view_w)` was already what an ASCII row got; what cost the
   table a cluster walk was any non-ASCII character in it. Done: `width::is_simple_prefix`
@@ -103,12 +106,12 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   segments either, and a wide row still walks its clusters. The row's "narrow/wide from lead
   bytes" is not a thing UTF-8 can settle: a 2-byte lead byte is a combining mark as readily as a
   letter (`0xCC` against `0xC3`), and `is_wide_cp` takes a codepoint.
-- Undo stores whole rows: `UndoStep.before/after: Vec<Vec<char>>` (`src/editor.rs:93`), filled by
+- Undo stores whole rows: `UndoStep.before/after: Vec<Vec<char>>` (`src/editor.rs:71-77`), filled by
   `begin_action` (`:1338`) and `current_after` (`:1418`). About 31 ms of a 33.5 ms keystroke on a
   20.9 MB single row. Store `(row, char_range, text)` deltas. `coalesce_kind` tests "both steps
   touched one row". Add a property test first: N random edits, undo all, byte-identical.
 - The wrap prefix (`src/bufstate.rs:78`) was re-summed from the edited row down on every edit in
-  `ensure_wrap_prefix` (`src/editor.rs:703`), on every keystroke. Done: `WrapPrefix`
+  `ensure_wrap_prefix` (`src/editor.rs:727`), on every keystroke. Done: `WrapPrefix`
   (`src/wrapidx.rs`) is a Fenwick tree over the per-row segment counts, so one edited row is a point
   update, and the total, the sum at a row and the row a visual row falls in are O(log rows). The
   full rebuild is still O(rows), and turning wrap off drops the table, because nothing keeps it
@@ -118,26 +121,27 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   if it opened inside it (`src/syntax.rs:1438`). Margins 200 rows / 4,000 cols
   (`src/editor.rs:989`). Undecided: accept with a status note, widen backwards until the first row
   parses without `ERROR`, or seed from a real parse once every mutation goes through `Buffer`.
-- LSP didChange rebuilds text from chars via `Buffer::text` (`src/buffer.rs:255`), ~24 ms at
+- LSP didChange rebuilds text from chars via `Buffer::text` (`src/buffer.rs:270`), ~24 ms at
   30 MB: `src/lsp_ctrl.rs:24`, and the same send before a request at `src/editor.rs:1499`,
   `:1706` and `src/picker.rs:121`. Open: what the server holds is not what the file holds, so a
   correct minimal diff needs the last-sent text kept as a second document-sized copy - which
   cuts against the principle above. `Buffer::pristine_bytes` answers the parse, not this.
-- `Buffer::pristine_bytes` (`src/buffer.rs:298`) refuses an edit, CRLF, a non-UTF-8 encoding and a
+- `Buffer::pristine_bytes` (`src/buffer.rs:313`) refuses an edit, CRLF, a non-UTF-8 encoding and a
   docker log the loader unwrapped, but `modified` is the only in-buffer edit signal and two sites
   leave it false while the rows differ from the file: a plugin's `on_open` transform
-  (`src/editor.rs:4105`, `set_rows` with `disk` still set, and `ed_tests.rs:1709` has a wat hook
-  that rewrites text) and the quit prompt's `n` (`src/editor.rs:4365`, `answer_save` clears the
-  flag without reverting the rows). Both want one `Buffer` bool - the rows are a reading of the
-  file, not its bytes. `DiskStamp` is `(mtime, len)` (`src/buffer.rs:11`), so a same-length
-  rewrite inside the mtime granularity is undetectable, as it is in `changed_on_disk`
+  (`src/editor.rs:4233`, `set_rows` with `disk` still set, and
+  `opening_a_file_runs_the_open_hook` (`ed_tests.rs:1717`) rewrites text through a wat hook) and
+  the quit prompt's `n` (`src/editor.rs:4365`, `answer_save` clears the flag without reverting the
+  rows). Both want one `Buffer` bool - the rows are a reading of the file, not its bytes.
+  `DiskStamp` is `(mtime, len)` (`src/buffer.rs:11`), so a same-length rewrite inside the mtime
+  granularity is undetectable, as it is in `changed_on_disk`
   (`src/editor.rs:3351`).
 
 After the swap:
 
-- Eviction is built (`RowStore::with_budget`, `src/rows.rs:125`). Derive the budget from
+- Eviction is built (`RowStore::set_budget`, `src/rows.rs:458`). Derive the budget from
   `text_h` plus margin and measure worst-case frame time with a tiny cache.
-- Windowed search: `Matcher::find_all` takes `&[Vec<char>]` (`src/search.rs:34`). Rewrite as a
+- Windowed search: `Matcher::find_all` takes `&[Vec<char>]` (`src/search.rs:33`). Rewrite as a
   chunked byte scan that finds matches across chunk boundaries. Differential-test against the
   current one.
 - Incremental index: first chunk on open, extend on scroll, `[N% indexed]` in the status line.
@@ -160,16 +164,16 @@ After the swap:
 
 ## Streaming parse engine (`syntax::Stream`)
 
-- `Stream::push` (`src/syntax.rs:2234`) is O(document) per push on markdown, so a stream is
+- `Stream::push` (`src/syntax.rs:1725`) is O(document) per push on markdown, so a stream is
   O(N²): tree-sitter does not reuse a token while markdown's external scanner is active. Parse
   only the growing tail via `set_included_ranges` and splice, or settle closed blocks out of the
-  input. `per_push_cost_stays_flat` (`src/syntax.rs:4009`, ignored) fails until then.
-- `Stream::spans` (`src/syntax.rs:2392`) walks the whole text per call. Use
+  input. `per_push_cost_stays_flat` (`src/syntax.rs:3491`, ignored) fails until then.
+- `Stream::spans` (`src/syntax.rs:1826`) walks the whole text per call. Use
   `QueryCursor::set_byte_range` over changed rows, widened to overlapping nodes, when an editor or
   a long fence needs it.
 - `` ` ```console ` `` in a paragraph gets a few cells in the literal colour (the inline grammar is
   looser than CommonMark). Decided: leave it.
-- `Lang::from_token("console")` returns `None` on purpose (`src/syntax.rs:4102`). It changes only
+- `Lang::from_token("console")` returns `None` on purpose (`src/syntax.rs:3578`). It changes only
   if letibot rules `console` is shell.
 
 ## Plugins

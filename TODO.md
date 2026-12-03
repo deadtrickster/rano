@@ -33,7 +33,7 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 Typing `text.` in `src/prompt.rs` inside the rano checkout makes rust-analyzer return the
 path-fallback list (`self::`, `crate::`, locals). A copy of the repo at another path returns
-`str` members. Server-side and path-dependent. The retry and junk-parking (`src/editor.rs:1634`)
+`str` members. Server-side and path-dependent. The retry and junk-parking (`src/editor.rs:1626`)
 only work around it.
 
 - Diff the initialize/didOpen streams of a failing and a working run (`RANO_LSP_RAW`): `rootUri`,
@@ -52,7 +52,7 @@ only work around it.
 - LSP go-to-symbol, rename, format file or region (gofmt-on-save is the only formatter).
 - Undo history browser, undo count in the status line.
 - Session restore (`~/.local/state/rano/session.json`, `--no-session`).
-- Folding headings in `TODO.md`. Heading motion (`src/todo_ctrl.rs:285`) was chosen instead,
+- Folding headings in `TODO.md`. Heading motion (`src/todo_ctrl.rs:215`) was chosen instead,
   because `wrap_prefix`, `visual_pos`, `adjust_scroll`, the gutter and mouse-to-row assume every
   row is visible. Middle option: collapse a section to its heading and direct children.
 
@@ -62,7 +62,7 @@ only work around it.
   `Source::Picture` and `sync_image` take one unchanged.
 - No key for a larger picture. The box is capped by `image_box` (`src/term/graphics.rs:22`)
   and 30 rows in `image_cells`. Undecided.
-- Animated pictures show their first frame (`{in}[0]`, `src/image.rs:100`).
+- Animated pictures show their first frame (`{in}[0]`, `src/image.rs:53`).
 
 ## Log mode
 
@@ -77,10 +77,10 @@ only work around it.
 Principle: size does not limit editability. No size threshold, no read-only or "too big" mode.
 Piece table dropped: the chunked store gives O(1) lookup and flat edits.
 
-- Stage B: swap `Buffer::lines` from `Rows` to the file-backed `RowStore`. `src/buffer.rs:39` is
+- Stage B: swap `Buffer::lines` from `Rows` to the file-backed `RowStore`. `src/buffer.rs:37` is
   still eager `lines: Rows`. A 193 MB file sits at ~977 MiB resident against ~121 MiB lazy.
   Decided: the loader becomes a byte-range indexer. `LoadMsg::Rows(Vec<Vec<char>>)`
-  (`src/loader.rs:197`, `:348`, `:505`) becomes `LoadMsg::Ranges(Vec<(u64, u64)>)`, fed to
+  (`src/loader.rs:173`, `:364`, `:533`) becomes `LoadMsg::Ranges(Vec<(u64, u64)>)`, fed to
   `RowStore::begin`/`ingest` (`src/rows.rs:132`, `:149`). Rejected: `RowStore::open` from
   `from_file` (O(bytes) scan, dead screen on 2 GB).
 - The swap lands in one commit with the loader rewrite: ~53 `self.lines` uses in `buffer.rs`,
@@ -118,9 +118,10 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   current while wrap is off. Reconciled the row's "1.7 ms at 2.6M rows" with `bench::wrap_table_cost`:
   15.1 ms from the middle of the file, where the loop actually ran from.
 - Windowed highlight edges are approximate: a construct opening above the window is coloured as
-  if it opened inside it (`src/syntax.rs:1438`). Margins 200 rows / 4,000 cols
-  (`src/editor.rs:989`). Undecided: accept with a status note, widen backwards until the first row
-  parses without `ERROR`, or seed from a real parse once every mutation goes through `Buffer`.
+  if it opened inside it (`src/syntax.rs:1189`). Margins 200 rows / 4,000 cols
+  (`src/editor.rs:1020-1024`). Undecided: accept with a status note, widen backwards until the
+  first row parses without `ERROR`, or seed from a real parse once every mutation goes through
+  `Buffer`.
 - LSP didChange rebuilds text from chars via `Buffer::text` (`src/buffer.rs:270`), ~24 ms at
   30 MB: `src/lsp_ctrl.rs:24`, and the same send before a request at `src/editor.rs:1577`,
   `:1796` and `src/picker.rs:121`. Open: what the server holds is not what the file holds, so a
@@ -131,11 +132,11 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   leave it false while the rows differ from the file: a plugin's `on_open` transform
   (`src/editor.rs:4233`, `set_rows` with `disk` still set, and
   `opening_a_file_runs_the_open_hook` (`ed_tests.rs:1717`) rewrites text through a wat hook) and
-  the quit prompt's `n` (`src/editor.rs:4365`, `answer_save` clears the flag without reverting the
+  the quit prompt's `n` (`src/editor.rs:4482`, `answer_save` clears the flag without reverting the
   rows). Both want one `Buffer` bool - the rows are a reading of the file, not its bytes.
   `DiskStamp` is `(mtime, len)` (`src/buffer.rs:11`), so a same-length rewrite inside the mtime
   granularity is undetectable, as it is in `changed_on_disk`
-  (`src/editor.rs:3351`).
+  (`src/editor.rs:3473`).
 
 After the swap:
 
@@ -156,7 +157,7 @@ After the swap:
   the file's own characters at 22-char lines. The wrap table is 40 of them (a `usize` prefix plus
   one 32-byte `RowWrap`, no per-row side allocation), 32 is the row's `Vec<char>` slot plus its
   malloc header, and 32 is padding - `Chars::size_hint` counts BYTES, so `from_text`
-  (`src/buffer.rs:94`) collects a 22-character ASCII line into capacity 28. `fs::read`, the editor
+  (`src/buffer.rs:90`) collects a 22-character ASCII line into capacity 28. `fs::read`, the editor
   and the windowed highlight cost about nothing per row. Method: `bench::resident_bytes_per_row`
   (`src/bench.rs`), one child per cell, slope of VmRSS against row count at constant characters.
   Undecided: rows sized by `chars().count()` (gives 32 B/row back, costs a pass over each line,

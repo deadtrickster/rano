@@ -6,13 +6,38 @@
 //! parsed like any other line of the file: a re-point pass that skipped them is how eighteen
 //! cites went stale in `ARCHITECTURE.md` while the file read as verified.
 //!
-//! Run with `-- --nocapture` for the counts: how many cites there are, how many carry an
-//! identifier, and how many are checked for file and line only because no symbol sits beside
-//! them.
+//! The identifier is sought over the cite's whole Markdown block, because these docs hard-wrap:
+//! "`Buffer` uses `Rows`" ends one line and the cite for it opens the next. The scan stops at
+//! the block's edge - a blank line, a heading, a table row, a fence, or a new list item - and
+//! never borrows across one. In Markdown a new `-` bullet is a new statement, so a number
+//! written in item B checked against a name written in item A is a false pass, which is worse
+//! than a hole: a hole is countable, a false pass is counted as a success.
+//!
+//! A cite whose symbol the scan does not reach is never bucketed by count alone. Every one is
+//! listed, by name, with the text it sits in and the reason it was not checked. A bare "N for
+//! file and line only" is how two rounds printed `0 stale` over documents that were 45% stale:
+//! the number described the scanner's reach and read as a claim about the documents. Run with
+//! `-- --nocapture` to see the report; a green run still prints it.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+/// Why a cite was not checked against an identifier. Every one of these is a rule that turns a
+/// check off, so each is counted and every cite it turned off is printed by name.
+const NO_NAME: &str = "nothing backticked sits before it in its block";
+const FOREIGN_CITE: &str = "another cite is nearer than any name, and that name is spent on it";
+const SENTENCE: &str = "a sentence ends between it and the nearest name";
+const CLAUSE: &str = "a dash clause sits between it and the nearest name";
+/// The 40 here is `MAX_GAP`, kept in step by hand so the reason reads as prose.
+const TOO_FAR: &str = "more than 40 characters of prose sit between it and the nearest name";
+const NOT_A_NAME: &str = "every span before it is a path or an expression, not a symbol";
+const NAMED_AFTER: &str = "its parenthetical names a symbol after the number, so which name the \
+    number belongs to is not written";
+const ROW_NONE: &str = "a drawn row names no symbol";
+const ROW_SIGNAL: &str = "a drawn row opens on a signal or a constant, not a call";
+const GROUP_SHORT: &str = "its group cites more lines than the prose names symbols, so which \
+    number is which is not written";
 
 /// The words a diagram row can open with that name no symbol: the row's meaning starts one
 /// word along, so a token followed by neither `:` nor `(` is not the row's symbol either.
@@ -25,6 +50,74 @@ const STOP: &[&str] = &[
 /// Wider than a space, for `CHUNK` of 1024 rows (`src/rows.rs:20`); narrow enough that an
 /// unrelated earlier symbol is not pulled in.
 const MAX_GAP: usize = 40;
+
+/// Backticked value words. They are what a line returns, not what it is, and a cite checked
+/// against one would pass almost anywhere in the file.
+const VALUES: &[&str] = &["None", "Some", "Ok", "Err", "true", "false", "self", "Self"];
+
+/// What the prose in reach of a cite names, and why it does not when it does not.
+#[derive(Clone)]
+struct Reach {
+    /// The names, nearest first. A group of cites takes them in document order, so the last of
+    /// these belongs to the first cite.
+    idents: Vec<String>,
+    /// Why nothing was found, when nothing was: reported verbatim beside the cite, because a
+    /// rule that turns a check off has to say so.
+    why: &'static str,
+}
+
+impl Reach {
+    fn none(why: &'static str) -> Reach {
+        Reach {
+            idents: Vec::new(),
+            why,
+        }
+    }
+}
+
+/// Whether a line opens a block of its own: a list item, numbered or bulleted. Markdown starts
+/// a new block there even with no blank line above it, so a cite written in one item may not
+/// borrow the name another item named. That would pass, and a pass that means nothing is the
+/// failure this file exists to prevent.
+fn starts_item(line: &str) -> bool {
+    let t = line.trim_start();
+    let rest = match t.strip_prefix(['-', '*', '+']) {
+        Some(r) => r,
+        None => {
+            let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if digits == 0 {
+                return false;
+            }
+            &t[digits..]
+        }
+    };
+    rest.starts_with(' ') || rest.starts_with('\t') || rest.is_empty()
+}
+
+/// Whether the line above closes the block: a blank, a heading, a table row, a fence, a rule. A
+/// heading is only its own text and a table states one thing per row, so neither carries a name
+/// down to the line below it.
+fn ends_block(prev: &str) -> bool {
+    let p = prev.trim_start();
+    p.is_empty()
+        || p.starts_with('#')
+        || p.starts_with('|')
+        || p.starts_with("```")
+        || p.starts_with("---")
+        || p.starts_with("***")
+        || p.starts_with("___")
+}
+
+/// The block line `n` sits in: where it starts, and its lines joined with a space, since
+/// hard-wrapped prose is one sentence. The line's own text sits at the end of the join, so an
+/// offset on the line maps onto the block by `block.len() - line.len() + offset`.
+fn block_of(lines: &[&str], n: usize) -> (usize, String) {
+    let mut s = n;
+    while s > 0 && !ends_block(lines[s - 1]) && !starts_item(lines[s]) {
+        s -= 1;
+    }
+    (s, lines[s..=n].join(" "))
+}
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -78,8 +171,13 @@ fn is_a_path(s: &str) -> bool {
 fn ident_of(span: &str) -> Option<String> {
     let s = span.trim();
     // A span that opens on punctuation is an expression - `&[Vec<char>]`, `[from, size)` - and
-    // the name the prose means is the one written before it.
-    if s.is_empty() || is_a_path(s) || !s.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+    // the name the prose means is the one written before it. A span carrying a `/` is a path or
+    // a glob (`docs/*.md` is not a symbol called `md`), and no Rust name holds one either.
+    if s.is_empty()
+        || s.contains('/')
+        || is_a_path(s)
+        || !s.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    {
         return None;
     }
     let s = match s.find('(') {
@@ -103,6 +201,12 @@ fn ident_of(span: &str) -> Option<String> {
         words.last().copied()
     };
     let picked = pick?.to_string();
+    // A value word is not a name worth checking: `None` sits on nearly every line of Rust, so a
+    // cite "verified" against it verifies nothing and the prose's real subject, written one span
+    // further back, goes unread. The scan goes on past it.
+    if VALUES.contains(&picked.as_str()) {
+        return None;
+    }
     (picked.len() >= 2).then_some(picked)
 }
 
@@ -289,9 +393,11 @@ fn groups(line: &str, raws: &[Raw]) -> Vec<Vec<usize>> {
     out
 }
 
-/// The code spans before `prefix`'s end, nearest first, each reachable from the next across
-/// prose only.
-fn spans_before(prefix: &str) -> Vec<String> {
+/// The names in reach before `prefix`'s end, nearest first, each reachable from the next across
+/// prose only - and, when nothing is, the reason. The scan stops at another cite rather than
+/// reach past it: a name written before one cite is spent on that cite, and attributing it to a
+/// later one is a pass that verifies nothing.
+fn spans_before(prefix: &str) -> Reach {
     let marks: Vec<usize> = prefix.match_indices('`').map(|(i, _)| i).collect();
     let mut spans = Vec::new();
     let mut k = 0;
@@ -302,6 +408,8 @@ fn spans_before(prefix: &str) -> Vec<String> {
     }
     spans.reverse();
     let mut out = Vec::new();
+    let mut why = NO_NAME;
+    let mut saw_a_span = false;
     let mut cursor = prefix.len();
     for (open, close, text) in spans {
         if out.len() >= 4 {
@@ -312,26 +420,42 @@ fn spans_before(prefix: &str) -> Vec<String> {
             .as_bytes()
             .windows(2)
             .any(|w| matches!(w[0], b'.' | b';' | b'!' | b'?') && w[1] == b' ');
-        let earlier_cite = gap.contains(".rs:") || gap.contains("`:");
-        if gap.len() > MAX_GAP || ends_a_sentence || gap.contains(" - ") || earlier_cite {
+        if gap.contains(".rs:") || gap.contains("`:") || is_a_cite_span(&text) {
+            why = FOREIGN_CITE;
             break;
         }
-        if !is_a_cite_span(&text)
-            && let Some(id) = ident_of(&text)
-        {
+        if gap.len() > MAX_GAP {
+            why = TOO_FAR;
+            break;
+        }
+        if ends_a_sentence {
+            why = SENTENCE;
+            break;
+        }
+        if gap.contains(" - ") {
+            why = CLAUSE;
+            break;
+        }
+        saw_a_span |= !text.trim().is_empty();
+        if let Some(id) = ident_of(&text) {
             out.push(id);
         }
         cursor = open;
     }
-    out
+    if out.is_empty() && saw_a_span && why == NO_NAME {
+        why = NOT_A_NAME;
+    }
+    Reach { idents: out, why }
 }
 
 /// The symbol a drawn row names: its first token that is followed by `:` or `(`, so
 /// `terminal.size(); resize` is `size` and `the --server requests` names nothing this row can
-/// be checked against.
-fn row_symbol(row: &str) -> Option<String> {
+/// be checked against. A row that opens on an all-caps token reports why, rather than reading
+/// as a row whose cite was checked.
+fn row_reach(row: &str) -> Reach {
     let b = row.as_bytes();
     let mut i = 0;
+    let mut signal = false;
     while i < b.len() {
         if !is_ident_start(b[i]) {
             i += 1;
@@ -353,16 +477,21 @@ fn row_symbol(row: &str) -> Option<String> {
             // about - `SIGHUP/SIGTERM` - and the file holds it as a string, not as a call.
             let code = name.chars().any(|c| c.is_lowercase());
             if name.len() >= 2 && code && !STOP.contains(&name) {
-                return Some(name.to_string());
+                return Reach {
+                    idents: vec![name.to_string()],
+                    why: ROW_NONE,
+                };
             }
+            signal |= name.len() >= 2 && !code;
         }
     }
-    None
+    Reach::none(if signal { ROW_SIGNAL } else { ROW_NONE })
 }
 
 /// A cite whose parenthetical goes on to name a symbol - (`src/config.rs:112`, `detect_indent`) -
 /// does not say which of the two the number belongs to, so it is checked for file and line only
-/// rather than be attributed to whichever name happens to sit nearest.
+/// rather than be attributed to whichever name happens to sit nearest. This is a rule that turns
+/// a check off, so every cite it turns off is printed under `NAMED_AFTER`.
 fn named_after(line: &str, raw: &Raw) -> bool {
     let rest = line[raw.to..].trim_start();
     let Some(tail) = rest.strip_prefix(',') else {
@@ -458,10 +587,33 @@ fn lines_of(path: &str) -> Vec<String> {
     text.lines().map(|l| l.to_string()).collect()
 }
 
+/// One cite the guard could not check against an identifier, with the text it sits in. Every
+/// one of these is printed, by name: a bucket that is only counted is how two rounds of stale
+/// cites were reported to a reader as `0 stale`.
+struct Unresolved {
+    /// `ARCHITECTURE.md:64`, where the cite is written.
+    at: String,
+    /// The cite as written, backticks included.
+    cite: String,
+    /// Which rule turned the check off.
+    why: &'static str,
+    /// Where the block starts, and what it says up to and including the cite's line, so the
+    /// reason can be read against the prose rather than taken on trust.
+    block_start: usize,
+    block: Vec<String>,
+}
+
 struct Checked {
     total: usize,
-    with_ident: usize,
+    unresolved: Vec<Unresolved>,
     failures: Vec<String>,
+}
+
+impl Checked {
+    /// Derived, never counted separately: the two numbers cannot then disagree.
+    fn with_ident(&self) -> usize {
+        self.total - self.unresolved.len()
+    }
 }
 
 fn check() -> Checked {
@@ -474,7 +626,7 @@ fn check() -> Checked {
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
     let mut checked = Checked {
         total: 0,
-        with_ident: 0,
+        unresolved: Vec::new(),
         failures: Vec::new(),
     };
     for md in md_files() {
@@ -484,13 +636,14 @@ fn check() -> Checked {
             .to_string_lossy()
             .to_string();
         let text = std::fs::read_to_string(&md).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let lines: Vec<&str> = text.lines().collect();
         let mut fenced = false;
-        let mut row: Option<String> = None;
+        let mut row = Reach::none(ROW_NONE);
         let mut last_path = String::new();
-        for (n, line) in text.lines().enumerate() {
+        for (n, line) in lines.iter().enumerate() {
             if line.trim_start().starts_with("```") {
                 fenced = !fenced;
-                row = None;
+                row = Reach::none(ROW_NONE);
                 continue;
             }
             let raws = scan(line, &mut last_path);
@@ -498,8 +651,9 @@ fn check() -> Checked {
                 // The row a continuation line belongs to: a row that opens with a step number
                 // names its own symbol, and one that does not keeps the step above it.
                 let body = &line[..raws.first().map_or(line.len(), |r| r.from)];
-                if row_symbol(body).is_some() || start_of_row(body) {
-                    row = row_symbol(body);
+                let rr = row_reach(body);
+                if !rr.idents.is_empty() || start_of_row(body) {
+                    row = rr;
                 }
             }
             if raws.is_empty() {
@@ -507,29 +661,52 @@ fn check() -> Checked {
             }
             let at = format!("{name}:{}", n + 1);
             let groups = groups(line, &raws);
+            // A cite may borrow a name only from its own Markdown block. Inside a fence the row
+            // is the block, and it names its symbol or names none.
+            let (block_start, block) = if fenced {
+                (n, String::new())
+            } else {
+                block_of(&lines, n)
+            };
             for g in &groups {
                 let lead = raws[g[0]].from;
-                let idents = if fenced {
-                    row.iter().cloned().collect::<Vec<_>>()
+                let reach = if fenced {
+                    row.clone()
                 } else {
-                    spans_before(&line[..lead])
+                    spans_before(&block[..block.len() - line.len() + lead])
                 };
                 for (k, &r) in g.iter().enumerate() {
-                    // A group names its identifiers in the order it cites them, and the spans come
-                    // back nearest-first, so the first cite takes the last of them named.
-                    let want = if fenced {
-                        row.clone()
+                    let (want, why) = if reach.idents.is_empty() {
+                        (None, reach.why)
                     } else if named_after(line, &raws[r]) {
-                        None
+                        (None, NAMED_AFTER)
+                    } else if reach.idents.len() == 1 {
+                        // One name for one line or several: the prose says this thing is here,
+                        // and here, and here, and every one of those is checkable.
+                        (Some(reach.idents[0].clone()), reach.why)
+                    } else if reach.idents.len() >= g.len() {
+                        // A group names its symbols in the order it cites them, and the spans
+                        // come back nearest-first, so the first cite takes the farthest of the
+                        // ones the group reaches. One cite takes the nearest name, whatever
+                        // else is written behind it.
+                        (Some(reach.idents[g.len() - 1 - k].clone()), reach.why)
                     } else {
-                        let back = g.len().saturating_sub(1 + k);
-                        idents
-                            .get(back.min(idents.len().saturating_sub(1)))
-                            .cloned()
+                        // Two names, three lines: which number is which is not written down, so
+                        // none of them is guessed at.
+                        (None, GROUP_SHORT)
                     };
                     checked.total += 1;
-                    if want.is_some() {
-                        checked.with_ident += 1;
+                    if want.is_none() {
+                        checked.unresolved.push(Unresolved {
+                            at: at.clone(),
+                            cite: line[raws[r].from..raws[r].to].to_string(),
+                            why,
+                            block_start,
+                            block: lines[block_start..=n]
+                                .iter()
+                                .map(|l| l.to_string())
+                                .collect(),
+                        });
                     }
                     if let Some(msg) =
                         check_one(&at, line, &raws[r], want.as_deref(), &all, &mut files)
@@ -604,14 +781,63 @@ fn check_one(
     ))
 }
 
+/// The hole, printed. Every cite that was not checked against an identifier, grouped by the rule
+/// that turned the check off, each with the prose it sits in. A green run with entries here is
+/// not a green run over verified documents: those cites were checked only that the file exists
+/// and the number is inside it, which a stale cite passes by standing on any line of the file.
+fn report(c: &Checked) -> String {
+    let mut out = String::new();
+    if c.unresolved.is_empty() {
+        let _ = writeln!(
+            out,
+            "every one of the {} cites was checked against an identifier the doc wrote.",
+            c.total
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "\n{} of the {} cites were NOT checked against an identifier. Each was checked only that \
+         its file exists and the line it names is inside that file - and a stale cite passes \
+         that by standing on any line of the right file. Listed here, by the rule that turned \
+         the check off:",
+        c.unresolved.len(),
+        c.total
+    );
+    let mut list: Vec<&Unresolved> = c.unresolved.iter().collect();
+    list.sort_by(|a, b| a.why.cmp(b.why).then_with(|| a.at.cmp(&b.at)));
+    let mut last = "";
+    for u in &list {
+        if u.why != last {
+            last = u.why;
+            let n = list.iter().filter(|x| x.why == u.why).count();
+            let _ = writeln!(out, "\n  {n} cite(s) - {why}", why = u.why);
+        }
+        let _ = writeln!(out, "    {at}  {cite}", at = u.at, cite = u.cite);
+        let first = u.block.len().saturating_sub(4);
+        for (i, l) in u.block.iter().enumerate().skip(first) {
+            let mark = if i + 1 == u.block.len() { ">" } else { " " };
+            let _ = writeln!(out, "      {mark} {:>4} | {l}", u.block_start + i + 1);
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n  So a failure count of 0 is a claim about the {} cites that were checked against a \
+         name, not about these {}.",
+        c.with_ident(),
+        c.unresolved.len()
+    );
+    out
+}
+
 #[test]
 fn every_cite_points_at_the_identifier_written_beside_it() {
     let c = check();
     println!(
-        "{} cites: {} checked against an identifier, {} for file and line only",
+        "{} cites in the markdown: {} checked against an identifier the doc wrote, {} not.",
         c.total,
-        c.with_ident,
-        c.total - c.with_ident
+        c.with_ident(),
+        c.unresolved.len()
     );
     // A scan that found nothing is the one result that must never read as a pass.
     assert!(
@@ -619,13 +845,16 @@ fn every_cite_points_at_the_identifier_written_beside_it() {
         "only {} cites were found in the markdown, which is too few to be the whole set",
         c.total
     );
-    let mut report = String::new();
+    // Printed before the assertion, and shown by cargo whatever the outcome: the pass below is
+    // half the result, this is the other half.
+    println!("{}", report(&c));
+    let mut failures = String::new();
     for f in &c.failures {
-        let _ = writeln!(report, "  {f}");
+        let _ = writeln!(failures, "  {f}");
     }
     assert!(
         c.failures.is_empty(),
-        "{} of {} cites point at the wrong line:\n{report}",
+        "{} of {} cites point at the wrong line:\n{failures}",
         c.failures.len(),
         c.total
     );

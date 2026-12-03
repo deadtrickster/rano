@@ -61,7 +61,7 @@ below them can.
 
 `RowStore` (`src/rows.rs:52`) is the file-backed, decode-on-read store the module doc describes, and
 `src/rows.rs:15` says nothing constructs it yet - still true at this commit. `Buffer` uses `Rows`
-(`src/rows.rs:966`), chunked but with every row resident: what makes a huge file affordable today
+(`src/rows.rs:1093`), chunked but with every row resident: what makes a huge file affordable today
 is budgeted adoption and the tail, not per-row laziness.
 
 ### Rendering, measuring, syntax
@@ -78,7 +78,7 @@ and `src/width/text.rs` walks the same tables over a `&str` that may carry escap
 `src/highlight.rs` maps tree-sitter capture names onto the six syntax roles, one table for the
 whole program. `src/syntax.rs` is the parser: `Highlighter`, `refresh_window`
 (`src/syntax.rs:1189`) for a viewport, `Stream` for a document that only grows
-(`src/syntax.rs:1677`), `Lang`; `src/syntax/columns.rs` colours the columnar system databases
+(`src/syntax.rs:1690`), `Lang`; `src/syntax/columns.rs` colours the columnar system databases
 (`fstab`, `passwd`, `hosts`) that have no grammar, and `src/syntax/linguist.rs` is the generated
 name table (`scripts/linguist-table.py`, not hand-edited).
 
@@ -150,7 +150,7 @@ a frame, or names a colour (`src/agent/mod.rs:1`).
 
 | Widget | What it draws |
 |---|---|
-| `keys` | the one table of keys rano and letibot both promise; the only agent module built without the feature (`src/agent/mod.rs:47`), because the global map binds from it (`src/commands.rs:1089`) |
+| `keys` | the one table of keys rano and letibot both promise; the only agent module built without the feature (`src/agent/mod.rs:47`), because the global map binds from it (`src/commands.rs:1113`) |
 | `panel`, `pane`, `tree_list`, `picker` | the conversation column; a list in place of it; the one tree list four panes share; sessions and a setting's values |
 | `composer`, `hint_bar`, `header`, `fit` | the box the person types in; the keys that work now; the session, model, context row; who gives way on a short screen |
 | `card`, `tool_row`, `decision`, `outcome`, `diffbody`, `blocks` | a call's card and its settled row; how a call was gated and how it ended; output that reads as a diff; the conversation's own rows |
@@ -162,7 +162,7 @@ a frame, or names a colour (`src/agent/mod.rs:1`).
 | Module | Owns | Must not reach into |
 |---|---|---|
 | `src/main.rs` | arguments, the terminal, the loop, `layout` (`src/main.rs:1004`), `draw_frame` (`src/main.rs:1084`), the panel's socket (`pump` `src/main.rs:766`), the host key map (`host_map` `src/main.rs:1252`) | the conversation and the buffer: they are the editor's |
-| `src/host.rs` | `tick`, `next_wakeup`, and `key`, the routing the binary and an embedder agree on (`src/host.rs:140`) | policy; it is the door, not the decision |
+| `src/host.rs` | `tick`, `next_wakeup`, and `key`, the routing the binary and an embedder agree on (`src/host.rs:147`) | policy; it is the door, not the decision |
 | `src/bottomterm.rs` | a tab as a pty plus a `vt100::Parser`, drained on a 256 KiB `FEED_BUDGET` per tick (`src/bottomterm.rs:16`), and the FIFO a shell's `rano` writes | the plugin ABI; this is native code by design |
 | `src/server.rs` | the opt-in `--server` socket and its client; the wire is `path:line:col` | the editor; a `Request` comes back on a channel |
 | `src/update.rs`, `src/update_ctrl.rs` | the version check and the install behind a prompt; the controller is the poller pair | the network from anywhere else |
@@ -207,7 +207,7 @@ text height, the prefix card, then `apply_startup_pos`, `adjust_scroll`, `adjust
 The wakeup deadline is `Editor::next_wakeup` (`src/host.rs:124`) and nothing else shortens it: zero
 while the loader is saturated, 8 ms while a file arrives or is counted (`src/host.rs:15`), 200 ms
 idle (`src/host.rs:11`), clamped to a pending prefix card's due moment plus one millisecond
-(`src/host.rs:128`). `poll_inputs` applies it with `libc::poll` over the tty's raw fd plus
+(`src/host.rs:135-140`). `poll_inputs` applies it with `libc::poll` over the tty's raw fd plus
 `ed.bottom.master_fds()` (`src/main.rs:683-691`).
 
 Drawing happens once per pass and only when something dirtied it. The picture bytes go out first,
@@ -221,13 +221,13 @@ The panel's socket is serviced at step 2, before the layout, because a frame may
 session and an act may have opened or closed a socket. `pump` (`src/main.rs:766`) drains the outbox
 the `on_ask` and `on_send` callbacks write, lands the mark outcomes and mark sets on the buffers
 that hold those files, reads frames with `Client::try_frame()` into `Panel::apply`
-(`src/main.rs:794-800`), and turns `Panel::take_acts()` into wire calls: connect, start a daemon,
-attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:802-855`).
+(`src/main.rs:802-807`), and turns `Panel::take_acts()` into wire calls: connect, start a daemon,
+attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:810-865`).
 
 ## One keystroke, down and back
 
 1. `Terminal::events()` yields `Event::Key` (`src/main.rs:632`) and the host calls `rano::host::key`
-   (`src/host.rs:140`), which gives the focused bottom terminal first refusal (`bottom_key`
+   (`src/host.rs:147`), which gives the focused bottom terminal first refusal (`bottom_key`
    `src/keys.rs:201`) and otherwise calls `Editor::handle_key` (`src/keys.rs:104`).
 2. `handle_key` refreshes the soft-wrap table, asks a plugin `on_key` when the buffer is one a
    provider drew (`src/keys.rs:110`), then the panel's map, the completion popup, a host's chord
@@ -287,7 +287,7 @@ are non-blocking, the host puts their fds in the poll set, and `BottomTerm::feed
 (`src/bottomterm.rs:591`) drains them in `tick` so `yes` cannot freeze the frame. `LogTail::poll`
 (`src/logtail.rs:79`) and `logsearch::scan` (`src/logsearch.rs:68`) read on the calling thread. And
 `exec_ctrl::run_filter` (`src/exec_ctrl.rs:319`) blocks on purpose: it is gofmt-before-save with a
-5 s bound (`src/editor.rs:4644`), not a keystroke path.
+5 s bound (`src/editor.rs:4904`), not a keystroke path.
 
 ## Cargo features
 
@@ -299,7 +299,7 @@ the conversation panel. With `cargo build --no-default-features` the editor alon
   inert: `open` stays false, `take_acts` is empty, no socket is opened.
 - Every `src/agent` widget is cfg'd out except `agent::keys` (`src/agent/mod.rs:47`), the key table
   both programs bind from.
-- `main.rs` lays out and draws no panel column (`src/main.rs:1125`, `src/main.rs:1214`).
+- `main.rs` lays out and draws no panel column (`src/main.rs:1021`, `src/main.rs:1132`).
 - `M-i` and the panel's own commands flash "this build has no letibot panel" rather than opening an
   empty column (`src/panel_stub.rs:121`), and `C-]` still trades the keyboard between the text and
   the terminal, which is not the panel's to take away (`src/panel_stub.rs:131`).
@@ -314,28 +314,29 @@ Add a command. (1) `src/commands.rs`: a `cmd(name, title, group, doc, run)` row 
 (`src/commands.rs:98`), pointing at a method on the controller that owns the concern. (2) Bind it in
 `Keymaps::standard()` (`src/commands.rs:1098`): a group that is not `Group::global()`
 (`src/commands.rs:60`) must be bound in some map or `every_mode_command_has_a_key_in_its_mode`
-(`src/commands.rs:1995`) fails, and no group means "reachable by `M-x` only". (3) Optional: the name
+(`src/commands.rs:2035`) fails, and no group means "reachable by `M-x` only". (3) Optional: the name
 in `BAR` (`src/commands.rs:1403`) for the foot bar, and a line in `docs/keys.md`.
 
 Add a key binding: the same map in `Keymaps::standard()`, or the mode's own map (`Keymaps`
-`src/commands.rs:1015`; `by_name_mut` `src/commands.rs:1075` names the map an operator's `[keys]`
+`src/commands.rs:1036`; `by_name_mut` `src/commands.rs:1075` names the map an operator's `[keys]`
 line lands in, applied by `apply_key_config` `src/commands.rs:1676`). A chord that must mean the
 same thing in letibot belongs in `src/agent/keys.rs`.
 
 Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:889`), the
 routing in `rendered_kind` (`src/diffview.rs:75`), the rows in `render` (`src/diffview.rs:167`), a
 mode map wired into `editor_keymaps` (`src/commands.rs:1473`), and `refresh_diff_view`
-(`src/diffview.rs:750`) if it must re-render on a width or a change.
+(`src/diffview.rs:791`) if it must re-render on a width or a change.
 
 Add a plugin hook: a name the host recognises by prefix - `on_*` is text in and text out,
 `provider_*` also gets the viewport - a wrapper in `src/plugin.rs` beside `on_open`
-(`src/plugin.rs:216`) or `provider_open` (`src/plugin.rs:395`), the call where the editor asks
+(`src/plugin.rs:300-301`) or `provider_open` (`src/plugin.rs:395`), the call where the editor asks
 (`src/load_ctrl.rs:18` on open, `src/keys.rs:75` on a key), an entry in the capability list
 (`src/plugin.rs:43`) only if it needs an import, and a section in `docs/plugins.md`.
 
 One trap before you touch docs. `docs/*.md` is the in-editor manual, not just files:
-`the_manual_is_the_docs` (`src/ed_tests.rs:2137`) compares the concatenation of every `docs/*.md`
-(`src/ed_tests.rs:1690`, non-recursive, sorted) with `examples/plugin-manual/plugin.wasm` and
-asserts it starts with `# Configuration`. A new `docs/*.md` means adding it to
-`examples/plugin-manual/src/lib.rs`'s `DOCS` list and rebuilding that wasm, or the test goes red.
+`the_manual_is_the_docs` (`src/ed_tests.rs:2137`) compares the concatenation of every `docs/*.md`,
+built by `docs_manual` (`src/ed_tests.rs:2218`, non-recursive, sorted), with
+`examples/plugin-manual/plugin.wasm` and asserts it starts with `# Configuration`. A new
+`docs/*.md` means adding it to `examples/plugin-manual/src/lib.rs`'s `DOCS` list and rebuilding
+that wasm, or the test goes red.
 `docs/review/` is a subdirectory and is not matched - which is why this file sits at the root.

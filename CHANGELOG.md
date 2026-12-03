@@ -37,6 +37,11 @@ Changes since `v0.11.0`, all of them on `master`.
   server known to be gone, and a server rano closes itself is not reported as dead.
 - Tests: the binary, spawned - the usage, a bad flag, an unreadable file, a save; and
   random edit sequences, whose first finding was a crash.
+- Tests: the mouse, end to end on a pty with the SGR reports a terminal writes - a click's
+  cell, a drag's region as the OSC 52 payload, three rows a wheel notch, a click in the
+  bottom strip taking the keyboard, and `?1002`/`?1006` given back on exit. Verified against
+  the running binary under tmux first, with `send-keys -H` writing the reports: plain `-M`
+  replays the attached client's last event and answers `no mouse target` on a detached server.
 - CI: `cargo deny` (RustSec advisories, the licence allow-list in `deny.toml`, duplicate
   versions, sources) and `cargo doc --no-deps` with `-D warnings`.
 

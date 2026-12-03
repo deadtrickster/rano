@@ -283,6 +283,27 @@ impl Plugin {
         })
     }
 
+    /// Read, compile and probe the file again - a reload's first three steps, before the host
+    /// swaps anything. A hook that traps or runs out of fuel here is a refusal, where at load it
+    /// was only a sentence, because a reload has a module that was working to keep. A
+    /// provider-only plugin has no text hook to probe, so compiling and instantiating it is the
+    /// whole gate.
+    pub fn reload(&self) -> Result<(Plugin, Vec<Probe>), String> {
+        let bytes = std::fs::read(&self.path).map_err(|e| format!("cannot read it: {e}"))?;
+        let fresh = Self::from_bytes_with(&bytes, self.path.clone(), self.caps)
+            .map_err(|e| format!("it does not compile: {e}"))?;
+        let probes = fresh.probe();
+        // A hook this session stood down is not a fault in the new module: the stand-down is
+        // keyed by path, so it would follow the reload and keep a dead hook dead.
+        if let Some(bad) = probes
+            .iter()
+            .find(|pr| pr.error.is_some() && !fresh.is_disabled(&pr.hook))
+        {
+            return Err(format!("its probe failed - {}", bad.line()));
+        }
+        Ok((fresh, probes))
+    }
+
     /// The file it was loaded from (for a message that names the plugin).
     pub fn path(&self) -> &Path {
         &self.path

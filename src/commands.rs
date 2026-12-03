@@ -728,6 +728,14 @@ pub fn commands() -> &'static [Command] {
                 |e| e.update_install(),
             ),
             cmd(
+                "plugin-reload",
+                "Reload Plugin",
+                Host,
+                "Read the loaded plugin's `.wasm` again and swap it in only if it compiles and \
+                 survives the probe; a failure keeps the one that was working.",
+                |e| e.plugin_reload(),
+            ),
+            cmd(
                 "execute-extended-command",
                 "Command",
                 Help,

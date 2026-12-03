@@ -13,6 +13,9 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Added
 
+- `M-x plugin-reload` reads the loaded plugin's `.wasm` again and swaps it in only when it
+  compiles and survives the load probe. A reload that fails keeps the module that was
+  working, and one line says which plugin and why.
 - `^Z` suspends: the terminal is handed back whole (alternate screen, mouse, paste, cursor)
   and `fg` re-enters it with a full repaint. Undo keeps `M-u`, so `C-z` is no longer its alias.
 - `-` as the file argument reads the document from stdin.

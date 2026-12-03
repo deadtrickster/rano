@@ -15,7 +15,7 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
   `Option`s whose priority is encoded in `src/keys.rs`, `src/commands.rs` and `src/ui.rs`.
 - Split `write_file` into the bytes to write (formatted and hooked on a clone) and the state after
   success; replace `quit_after_save`/`close_after_save` with one enum.
-- Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:471`).
+- Scope plugin `read_dir` to the opened file's tree (`src/plugin.rs:492`).
 
 ## Editing correctness
 
@@ -130,7 +130,7 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
 - `Buffer::pristine_bytes` (`src/buffer.rs:313`) refuses an edit, CRLF, a non-UTF-8 encoding and a
   docker log the loader unwrapped, but `modified` is the only in-buffer edit signal and two sites
   leave it false while the rows differ from the file: a plugin's `on_open` transform
-  (`src/editor.rs:4233`, `set_rows` with `disk` still set, and
+  (`src/editor.rs:4296`, `set_rows` with `disk` still set, and
   `opening_a_file_runs_the_open_hook` (`ed_tests.rs:1717`) rewrites text through a wat hook) and
   the quit prompt's `n` (`src/editor.rs:4482`, `answer_save` clears the flag without reverting the
   rows). Both want one `Buffer` bool - the rows are a reading of the file, not its bytes.
@@ -181,8 +181,6 @@ After the swap:
 
 Engine is wasmtime (decided). No file watching or mtime polling (decided).
 
-- `M-x plugin-reload` (`src/commands.rs` has no plugin command): read, compile, probe, then swap.
-  On failure keep the old module and say so once.
 - Bus service, config `bus = true`: name `dev.rano.Editor`, object `/dev/rano/Editor`, interface
   `dev.rano.Plugin1`, methods `Reload()`, `Status()`, `Open(path)`, shipped as a builtin script.
   Measure `zbus` against a Unix socket with the same three messages first.

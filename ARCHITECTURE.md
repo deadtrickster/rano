@@ -150,7 +150,7 @@ a frame, or names a colour (`src/agent/mod.rs:1`).
 
 | Widget | What it draws |
 |---|---|
-| `keys` | the one table of keys rano and letibot both promise; the only agent module built without the feature (`src/agent/mod.rs:47`), because the global map binds from it (`src/commands.rs:1113`) |
+| `keys` | the one table of keys rano and letibot both promise; the only agent module built without the feature (`src/agent/mod.rs:47`), because the global map binds from it (`src/commands.rs:1121`) |
 | `panel`, `pane`, `tree_list`, `picker` | the conversation column; a list in place of it; the one tree list four panes share; sessions and a setting's values |
 | `composer`, `hint_bar`, `header`, `fit` | the box the person types in; the keys that work now; the session, model, context row; who gives way on a short screen |
 | `card`, `tool_row`, `decision`, `outcome`, `diffbody`, `blocks` | a call's card and its settled row; how a call was gated and how it ended; output that reads as a diff; the conversation's own rows |
@@ -232,11 +232,11 @@ attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:8
 2. `handle_key` refreshes the soft-wrap table, asks a plugin `on_key` when the buffer is one a
    provider drew (`src/keys.rs:110`), then the panel's map, the completion popup, a host's chord
    even over a prompt, the prompt's own line, and finally `dispatch_key` (`src/keys.rs:115-190`).
-3. `dispatch_key` (`src/commands.rs:1524`) appends the chord to `Editor::pending.keys` and looks the
-   sequence up in `active_keymaps()` (`src/commands.rs:1465`): a host's maps over the mode's map
-   over the global one. A `Command` runs (`run_command` `src/commands.rs:1746`, which calls
+3. `dispatch_key` (`src/commands.rs:1532`) appends the chord to `Editor::pending.keys` and looks the
+   sequence up in `active_keymaps()` (`src/commands.rs:1473`): a host's maps over the mode's map
+   over the global one. A `Command` runs (`run_command` `src/commands.rs:1754`, which calls
    `(c.run)(self)`), a `Prefix` waits for its next key, and an unbound printable character is
-   typed - only when the innermost editor map is `global` (`src/commands.rs:1568-1578`).
+   typed - only when the innermost editor map is `global` (`src/commands.rs:1576-1586`).
 4. Typing: `insert_char` (`src/editor.rs:2498`) refuses a read-only view, takes the marked span,
    `begin_action(Insert, ...)` (`src/editor.rs:1256`) snapshots the pre-edit rows into
    `BufferState::pending`, the selection goes, `Buffer::insert_char` (`src/buffer.rs:374`) writes
@@ -287,7 +287,7 @@ are non-blocking, the host puts their fds in the poll set, and `BottomTerm::feed
 (`src/bottomterm.rs:591`) drains them in `tick` so `yes` cannot freeze the frame. `LogTail::poll`
 (`src/logtail.rs:79`) and `logsearch::scan` (`src/logsearch.rs:68`) read on the calling thread. And
 `exec_ctrl::run_filter` (`src/exec_ctrl.rs:319`) blocks on purpose: it is gofmt-before-save with a
-5 s bound (`src/editor.rs:4904`), not a keystroke path.
+5 s bound (`src/editor.rs:4967`), not a keystroke path.
 
 ## Cargo features
 
@@ -312,30 +312,30 @@ the conversation panel. With `cargo build --no-default-features` the editor alon
 
 Add a command. (1) `src/commands.rs`: a `cmd(name, title, group, doc, run)` row in `commands()`
 (`src/commands.rs:98`), pointing at a method on the controller that owns the concern. (2) Bind it in
-`Keymaps::standard()` (`src/commands.rs:1098`): a group that is not `Group::global()`
+`Keymaps::standard()` (`src/commands.rs:1106`): a group that is not `Group::global()`
 (`src/commands.rs:60`) must be bound in some map or `every_mode_command_has_a_key_in_its_mode`
-(`src/commands.rs:2035`) fails, and no group means "reachable by `M-x` only". (3) Optional: the name
-in `BAR` (`src/commands.rs:1403`) for the foot bar, and a line in `docs/keys.md`.
+(`src/commands.rs:2043`) fails, and no group means "reachable by `M-x` only". (3) Optional: the name
+in `BAR` (`src/commands.rs:1411`) for the foot bar, and a line in `docs/keys.md`.
 
 Add a key binding: the same map in `Keymaps::standard()`, or the mode's own map (`Keymaps`
-`src/commands.rs:1036`; `by_name_mut` `src/commands.rs:1075` names the map an operator's `[keys]`
-line lands in, applied by `apply_key_config` `src/commands.rs:1676`). A chord that must mean the
+`src/commands.rs:1044`; `by_name_mut` `src/commands.rs:1083` names the map an operator's `[keys]`
+line lands in, applied by `apply_key_config` `src/commands.rs:1684`). A chord that must mean the
 same thing in letibot belongs in `src/agent/keys.rs`.
 
 Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:889`), the
 routing in `rendered_kind` (`src/diffview.rs:75`), the rows in `render` (`src/diffview.rs:167`), a
-mode map wired into `editor_keymaps` (`src/commands.rs:1473`), and `refresh_diff_view`
+mode map wired into `editor_keymaps` (`src/commands.rs:1481`), and `refresh_diff_view`
 (`src/diffview.rs:791`) if it must re-render on a width or a change.
 
 Add a plugin hook: a name the host recognises by prefix - `on_*` is text in and text out,
 `provider_*` also gets the viewport - a wrapper in `src/plugin.rs` beside `on_open`
-(`src/plugin.rs:300-301`) or `provider_open` (`src/plugin.rs:395`), the call where the editor asks
+(`src/plugin.rs:321-322`) or `provider_open` (`src/plugin.rs:416`), the call where the editor asks
 (`src/load_ctrl.rs:18` on open, `src/keys.rs:75` on a key), an entry in the capability list
 (`src/plugin.rs:43`) only if it needs an import, and a section in `docs/plugins.md`.
 
 One trap before you touch docs. `docs/*.md` is the in-editor manual, not just files:
-`the_manual_is_the_docs` (`src/ed_tests.rs:2137`) compares the concatenation of every `docs/*.md`,
-built by `docs_manual` (`src/ed_tests.rs:2218`, non-recursive, sorted), with
+`the_manual_is_the_docs` (`src/ed_tests.rs:2278`) compares the concatenation of every `docs/*.md`,
+built by `docs_manual` (`src/ed_tests.rs:2359`, non-recursive, sorted), with
 `examples/plugin-manual/plugin.wasm` and asserts it starts with `# Configuration`. A new
 `docs/*.md` means adding it to `examples/plugin-manual/src/lib.rs`'s `DOCS` list and rebuilding
 that wasm, or the test goes red.

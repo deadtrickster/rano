@@ -4223,6 +4223,69 @@ impl Editor {
         });
     }
 
+    /// `M-x plugin-reload`: the plugin the config named, and every builtin or script, is read
+    /// and compiled from its own path again and probed before anything is swapped, so a reload
+    /// that would leave a plugin broken keeps the module that was working instead. One line
+    /// says which plugin and, on a refusal, why - a reload is not a thing to say twice.
+    pub(crate) fn plugin_reload(&mut self) {
+        let mut said: Vec<String> = Vec::new();
+        if let Some(old) = self.plugin.take() {
+            match old.reload() {
+                Ok((new, probes)) => {
+                    said.push(Self::reloaded_line(&new, &probes));
+                    self.plugin = Some(new);
+                    self.plugin_probe = probes;
+                }
+                Err(why) => {
+                    said.push(Self::refused_line(old.path(), &why));
+                    self.plugin = Some(old);
+                }
+            }
+        }
+        // A builtin or a hand-installed script reloads the same way. Nothing lists its probe the
+        // way `plugin_probe` lists the one plugin's, so those figures go into the line and no
+        // further.
+        let mut kept: Vec<crate::plugin::Plugin> = Vec::with_capacity(self.builtins.len());
+        for old in std::mem::take(&mut self.builtins) {
+            match old.reload() {
+                Ok((new, probes)) => {
+                    said.push(Self::reloaded_line(&new, &probes));
+                    kept.push(new);
+                }
+                Err(why) => {
+                    said.push(Self::refused_line(old.path(), &why));
+                    kept.push(old);
+                }
+            }
+        }
+        self.builtins = kept;
+        if said.is_empty() {
+            self.flash("No plugin to reload");
+        } else {
+            self.flash(&said.join("; "));
+        }
+    }
+
+    /// Which plugin went in and what its probe measured, in the shape `install_plugin` says it
+    /// at load.
+    fn reloaded_line(p: &crate::plugin::Plugin, probes: &[crate::plugin::Probe]) -> String {
+        let measured: Vec<String> = probes.iter().map(crate::plugin::Probe::line).collect();
+        if measured.is_empty() {
+            format!("Plugin reloaded: {}", p.summary())
+        } else {
+            format!("Plugin reloaded: {} - {}", p.summary(), measured.join("; "))
+        }
+    }
+
+    /// The line a refusal says. It has to carry that the old one is still there: the reader's
+    /// first question after a failed reload is whether the plugin they had is gone.
+    fn refused_line(path: &Path, why: &str) -> String {
+        format!(
+            "Plugin reload refused: {} - {why}; the module that was working is still loaded",
+            path.display()
+        )
+    }
+
     /// A file, read through the open hook — the one place a file's text enters
     /// rano. Skipped for a binary; a failing hook says so and leaves the text.
     pub(crate) fn read_file(&mut self, path: &Path) -> std::io::Result<Buffer> {

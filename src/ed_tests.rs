@@ -1831,6 +1831,147 @@ fn the_load_probe_says_what_each_hook_costs_and_touches_nothing() {
     );
 }
 
+/// A plugin that loads and then traps the moment a hook is called: what a reload's probe meets
+/// when the new source is worse than the one running.
+fn wat_trapping(hook: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module
+            (memory (export "memory") 4)
+            (func (export "rano_abi") (result i32) i32.const 1)
+            (func (export "rano_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "{hook}") (param i32 i32) (result i32) unreachable))"#
+    ))
+    .expect("valid wat")
+}
+
+/// The reload that works: the file on disk is read again and the module it now holds is what
+/// answers.
+#[test]
+fn a_reload_swaps_in_the_module_the_file_now_holds() {
+    let d = temp_dir("plugin_reload_swap");
+    let at = d.0.join("swap.wasm");
+    fs::write(&at, wat_hook("on_open", "OLD\n")).unwrap();
+    let mut ed = test_ed("");
+    ed.set_plugin_bytes(&wat_hook("on_open", "OLD\n"), at.clone());
+    let hook_answer = |ed: &Editor| {
+        ed.plugin
+            .as_ref()
+            .expect("a plugin is loaded")
+            .open("x")
+            .unwrap()
+    };
+    assert_eq!(hook_answer(&ed).as_deref(), Some("OLD\n"));
+    fs::write(&at, wat_hook("on_open", "NEW\n")).unwrap();
+    ed.run_command("plugin-reload");
+    let said = ed.status_text().unwrap_or_default();
+    assert!(said.contains("reloaded"), "the reload is said: {said}");
+    assert!(said.contains("swap.wasm"), "the plugin is named: {said}");
+    assert_eq!(
+        hook_answer(&ed).as_deref(),
+        Some("NEW\n"),
+        "the module from the file is the one answering: {said}"
+    );
+    assert_eq!(ed.plugin_probe.len(), 1, "the new module's probe is listed");
+}
+
+/// A reload whose source no longer compiles keeps the module that was working and says so once.
+#[test]
+fn a_reload_that_does_not_compile_keeps_the_old_module() {
+    let d = temp_dir("plugin_reload_broken");
+    let at = d.0.join("broken.wasm");
+    let f = d.0.join("notes.txt");
+    fs::write(&f, "keep me\n").unwrap();
+    fs::write(&at, wat_hook("on_open", "OLD\n")).unwrap();
+    let mut ed = test_ed("");
+    ed.set_plugin_bytes(&wat_hook("on_open", "OLD\n"), at.clone());
+    fs::write(&at, b"this is not a wasm module").unwrap();
+    ed.run_command("plugin-reload");
+    let said = ed.status_text().unwrap_or_default();
+    assert!(said.contains("refused"), "{said}");
+    assert!(
+        said.contains("still loaded"),
+        "the old module is named: {said}"
+    );
+    assert_eq!(
+        said.matches("broken.wasm").count(),
+        1,
+        "the refusal is said once: {said}"
+    );
+    assert_eq!(
+        ed.plugin
+            .as_ref()
+            .expect("a plugin is loaded")
+            .open("x")
+            .unwrap()
+            .as_deref(),
+        Some("OLD\n"),
+        "the old module is still the one answering"
+    );
+    assert!(ed.open_at(&f, 1, None).is_ok());
+    assert_eq!(lines(&ed), vec!["OLD"], "the editor still opens with it");
+}
+
+/// A reload whose module loads and then traps on the probe is refused the same way: the old
+/// module stays, and the line says the probe is what stopped it.
+#[test]
+fn a_reload_that_fails_the_probe_keeps_the_old_module() {
+    let d = temp_dir("plugin_reload_probe");
+    let at = d.0.join("trap.wasm");
+    fs::write(&at, wat_hook("on_open", "OLD\n")).unwrap();
+    let mut ed = test_ed("");
+    ed.set_plugin_bytes(&wat_hook("on_open", "OLD\n"), at.clone());
+    fs::write(&at, wat_trapping("on_open")).unwrap();
+    ed.run_command("plugin-reload");
+    let said = ed.status_text().unwrap_or_default();
+    assert!(said.contains("refused"), "{said}");
+    assert!(
+        said.contains("probe failed"),
+        "the probe is the reason: {said}"
+    );
+    assert_eq!(
+        said.matches("trap.wasm").count(),
+        1,
+        "the refusal is said once: {said}"
+    );
+    assert_eq!(
+        ed.plugin
+            .as_ref()
+            .expect("a plugin is loaded")
+            .open("x")
+            .unwrap()
+            .as_deref(),
+        Some("OLD\n"),
+        "the module that was working is the one still answering"
+    );
+}
+
+/// `plugin-reload` is reached the way a command with no chord is: typed into `M-x`.
+#[test]
+fn plugin_reload_is_reached_through_the_palette() {
+    let mut ed = test_ed("");
+    ed.open_palette();
+    for c in "plugin-reload".chars() {
+        ed.palette_type(c);
+    }
+    let items = ed
+        .palette
+        .as_ref()
+        .expect("the palette is open")
+        .items
+        .clone();
+    assert_eq!(
+        items.first().copied(),
+        Some("plugin-reload"),
+        "the best match is the command: {items:?}"
+    );
+    ed.palette_run();
+    let said = ed.status_text().unwrap_or_default();
+    assert!(
+        said.contains("No plugin to reload"),
+        "the palette ran the command: {said}"
+    );
+}
+
 /// A hook stood down for slowness costs the transform and never the save: what the reader
 /// typed is what lands on disk, and the line still says `Wrote`.
 #[test]

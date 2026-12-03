@@ -45,7 +45,9 @@ const UNCHANGED: i32 = -1;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
     /// `rano.read_dir`: a folder's listing, rendered by the host with the built-in dired's
-    /// rules.
+    /// rules. Scoped as `read_file` is: only inside the tree this call is about - the folder of
+    /// a file, or a folder itself - resolved first, and a text hook has no path at all. A scope
+    /// sitting directly in `/` makes `/` the tree, so such a plugin can list the root.
     pub read_dir: bool,
     /// `rano.read_file`: the bytes of the one file this call is about. Not a filesystem
     /// door: the host answers only for that path, resolved first, and a text hook has no file

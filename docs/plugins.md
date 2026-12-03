@@ -45,7 +45,11 @@ RANO_PLUGIN=$PWD/examples/plugin-dired/plugin.wasm RANO_CAPABILITIES=read-dir ra
 ```
 
 - `read-dir` grants `rano.read_dir(path_ptr, path_len, out_ptr, out_cap) -> i32`: a folder's
-  listing, rendered as rano's own listing renders it.
+  listing, rendered as rano's own listing renders it, and only inside the tree the call is
+  about - the folder of the file, or the folder itself when it is a folder that opened. The
+  path is resolved first, so `..`, relative spellings and symlinks out of that tree are
+  refused. Text hooks have no path, so it refuses there. A file sitting directly in `/` makes
+  `/` the tree, so a plugin opened on one can list the root.
 - `read-file` grants `rano.read_file` with the same shape: the bytes of the file the call is
   about, and no other. The path is resolved first, so `..`, relative spellings and symlinks to
   another file are refused. Text hooks have no path, so it refuses there. Files above 16 MiB are

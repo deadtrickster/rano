@@ -329,7 +329,7 @@ mode map wired into `editor_keymaps` (`src/commands.rs:1481`), and `refresh_diff
 
 Add a plugin hook: a name the host recognises by prefix - `on_*` is text in and text out,
 `provider_*` also gets the viewport - a wrapper in `src/plugin.rs` beside `on_open`
-(`src/plugin.rs:321-322`) or `provider_open` (`src/plugin.rs:416`), the call where the editor asks
+(`src/plugin.rs:323-324`) or `provider_open` (`src/plugin.rs:418`), the call where the editor asks
 (`src/load_ctrl.rs:18` on open, `src/keys.rs:75` on a key), an entry in the capability list
 (`src/plugin.rs:43`) only if it needs an import, and a section in `docs/plugins.md`.
 

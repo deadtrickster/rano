@@ -479,7 +479,7 @@ impl Plugin {
 
     /// The linker a module is instantiated with: one import per granted capability, and
     /// nothing else. `scope` is the path this call is about, resolved once here, and it is
-    /// what [`Capabilities::read_file`] is scoped to.
+    /// what [`Capabilities::read_file`] and [`Capabilities::read_dir`] are scoped to.
     fn linker(engine: &Engine, caps: Capabilities, scope: Option<PathBuf>) -> Linker<StoreLimits> {
         // The one file this call is about, resolved once, with the part before a `#` taken:
         // a provider keeps state in a fragment, so `paper.pdf#p=4` is about `paper.pdf`.
@@ -488,20 +488,42 @@ impl Plugin {
             let file = text.split('#').next().unwrap_or(&text);
             std::fs::canonicalize(file).ok()
         });
+        // The tree `read_dir` may list: the scope itself when the scope is a folder, since the
+        // folder viewer is handed the folder it lists, and the folder a file lives in otherwise.
+        let tree = scoped.as_ref().map(|p| {
+            if p.is_dir() {
+                p.clone()
+            } else {
+                p.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| p.clone())
+            }
+        });
         let mut linker = Linker::new(engine);
         if caps.read_dir {
             // `(path_ptr, path_len, out_ptr, out_cap) -> i32`: bytes written, `-needed`, or
             // `i32::MIN` for an error.
-            let f = |mut caller: wasmtime::Caller<'_, StoreLimits>,
-                     a: u32,
-                     b: u32,
-                     c: u32,
-                     d: u32|
-             -> i32 {
+            let f = move |mut caller: wasmtime::Caller<'_, StoreLimits>,
+                          a: u32,
+                          b: u32,
+                          c: u32,
+                          d: u32|
+                  -> i32 {
                 let Some(path) = guest_path(&mut caller, a, b) else {
                     return i32::MIN;
                 };
-                let Ok(rows) = crate::dirview::rows(&path) else {
+                // Scoped as `read_file` is, to the tree rather than to the one file: both sides
+                // are resolved first, so `..` and a link out of the tree land outside it.
+                let Some(tree) = tree.as_deref() else {
+                    return i32::MIN;
+                };
+                let Ok(asked) = std::fs::canonicalize(&path) else {
+                    return i32::MIN;
+                };
+                if !asked.starts_with(tree) {
+                    return i32::MIN;
+                }
+                let Ok(rows) = crate::dirview::rows(&asked) else {
                     return i32::MIN;
                 };
                 let text = format!("{}\n", rows.join("\n"));
@@ -510,8 +532,8 @@ impl Plugin {
             let _ = linker.func_wrap("rano", "read_dir", f);
         }
         if caps.read_file {
-            // The same shape as `read_dir`, but scoped: only the one file this call is about,
-            // resolved; anything else is `i32::MIN`.
+            // The same shape as `read_dir`, but to the file itself rather than to its tree: only
+            // the one path this call is about, resolved; anything else is `i32::MIN`.
             let want = scoped.clone();
             let f = move |mut caller: wasmtime::Caller<'_, StoreLimits>,
                           a: u32,
@@ -1225,6 +1247,161 @@ mod tests {
             "a file is not claimed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder for one test, named for it and for this process, emptied first.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rano_plugin_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A module that asks `rano.read_dir` for `path` - a fixed string in its data, so the ask
+    /// is not the call's own path - and answers `Y` when the host listed it, `N` when it
+    /// refused. `provider` picks the hook arity: four parameters, or a text hook's two.
+    fn read_dir_asker(hook: &str, provider: bool, path: &str) -> Plugin {
+        let ask = path.replace('\\', "\\\\").replace('"', "\\\"");
+        let params = if provider {
+            "i32 i32 i32 i32"
+        } else {
+            "i32 i32"
+        };
+        let src = format!(
+            r#"
+            (module
+              (import "rano" "read_dir" (func $read_dir (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 4)
+              (data (i32.const 4096) "{ask}")
+              (func (export "rano_abi") (result i32) i32.const 1)
+              (func (export "rano_alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "{hook}") (param {params}) (result i32)
+                (i32.store8 (i32.const 2048)
+                  (if (result i32)
+                    (i32.ge_s
+                      (call $read_dir
+                        (i32.const 4096) (i32.const {len})
+                        (i32.const 6144) (i32.const 65536))
+                      (i32.const 0))
+                    (then (i32.const 89))
+                    (else (i32.const 78))))
+                (i32.store (i32.const 3072) (i32.const 2048))
+                (i32.store (i32.const 3076) (i32.const 1))
+                i32.const 3072))"#,
+            len = ask.len()
+        );
+        Plugin::from_bytes_with(
+            &wat(&src),
+            PathBuf::from("asker.wasm"),
+            Capabilities {
+                read_dir: true,
+                ..Default::default()
+            },
+        )
+        .expect("loads with the grant")
+    }
+
+    /// The answer of one provider call about `scope`.
+    fn asked_from(p: &Plugin, scope: &Path) -> Option<String> {
+        p.provider_open(&scope.to_string_lossy(), 80, 24)
+            .expect("no failure")
+    }
+
+    #[test]
+    fn a_plugin_cannot_list_a_folder_outside_the_opened_file_tree() {
+        let root = scratch("read_dir_outside");
+        std::fs::create_dir_all(root.join("inside")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("inside").join("a.txt"), "x").unwrap();
+        std::fs::write(root.join("outside").join("secret"), "x").unwrap();
+        let scope = root.join("inside").join("a.txt");
+        // A folder beside the tree, and the tree's own parent: neither is the tree.
+        for asked in [root.join("outside"), root.clone()] {
+            let p = read_dir_asker("provider_open", true, &asked.to_string_lossy());
+            assert_eq!(
+                asked_from(&p, &scope).as_deref(),
+                Some("N"),
+                "{} was listed from a call about {}",
+                asked.display(),
+                scope.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_opened_files_folder_and_below_are_still_listed() {
+        let root = scratch("read_dir_inside");
+        let folder = root.join("inside");
+        std::fs::create_dir_all(folder.join("deep")).unwrap();
+        std::fs::write(folder.join("a.txt").clone(), "x").unwrap();
+        let scope = folder.join("a.txt");
+        for asked in [folder.clone(), folder.join("deep")] {
+            let p = read_dir_asker("provider_open", true, &asked.to_string_lossy());
+            assert_eq!(
+                asked_from(&p, &scope).as_deref(),
+                Some("Y"),
+                "{} was refused although it is the opened file's tree",
+                asked.display()
+            );
+        }
+        // The folder viewer is handed the folder itself, so a folder is its own tree.
+        let p = read_dir_asker("provider_open", true, &folder.to_string_lossy());
+        assert_eq!(asked_from(&p, &folder).as_deref(), Some("Y"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dot_dot_escape_from_the_opened_file_tree_is_refused() {
+        let root = scratch("read_dir_dotdot");
+        std::fs::create_dir_all(root.join("inside")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("inside").join("a.txt"), "x").unwrap();
+        std::fs::write(root.join("outside").join("secret"), "x").unwrap();
+        let scope = root.join("inside").join("a.txt");
+        let asked = root.join("inside").join("..").join("outside");
+        let p = read_dir_asker("provider_open", true, &asked.to_string_lossy());
+        assert_eq!(
+            asked_from(&p, &scope).as_deref(),
+            Some("N"),
+            "{asked:?} walked out of the tree"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_out_of_the_opened_file_tree_is_refused() {
+        let root = scratch("read_dir_link");
+        let inside = root.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(inside.join("a.txt"), "x").unwrap();
+        std::fs::write(root.join("outside").join("secret"), "x").unwrap();
+        // The link's own name is inside the tree; where it points is not.
+        std::os::unix::fs::symlink(root.join("outside"), inside.join("link")).unwrap();
+        let scope = inside.join("a.txt");
+        let asked = inside.join("link");
+        let p = read_dir_asker("provider_open", true, &asked.to_string_lossy());
+        assert_eq!(
+            asked_from(&p, &scope).as_deref(),
+            Some("N"),
+            "{asked:?} followed a link out of the tree"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_call_about_no_file_lists_nothing() {
+        let folder = scratch("read_dir_noscope");
+        std::fs::write(folder.join("a.txt"), "x").unwrap();
+        // A text hook has no path in scope, and `read_dir` is still an import it may hold.
+        let p = read_dir_asker("on_save", false, &folder.to_string_lossy());
+        assert_eq!(
+            p.save("hello").unwrap().as_deref(),
+            Some("N"),
+            "a hook with no file in scope listed a folder"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

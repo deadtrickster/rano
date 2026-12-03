@@ -18,10 +18,15 @@
 //! file and line only" is how two rounds printed `0 stale` over documents that were 45% stale:
 //! the number described the scanner's reach and read as a claim about the documents. Run with
 //! `-- --nocapture` to see the report; a green run still prints it.
+//!
+//! A walk that finds no `.rs` file, no markdown, or no cite must fail rather than pass quietly: a
+//! green over zero files is indistinguishable from a green over correct documents. `RANO_CITE_ROOT`
+//! names the tree and every run prints it, so a wrong root is a line of output, not a silence.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Why a cite was not checked against an identifier. Every one of these is a rule that turns a
 /// check off, so each is counted and every cite it turned off is printed by name.
@@ -119,18 +124,46 @@ fn block_of(lines: &[&str], n: usize) -> (usize, String) {
     (s, lines[s..=n].join(" "))
 }
 
+/// Names the tree the guard reads: `CARGO_MANIFEST_DIR` is baked in at compile time, so a binary
+/// left in a shared target dir can outlive the worktree it names. Unset means that dir, as before.
+const ROOT_ENV: &str = "RANO_CITE_ROOT";
+
+/// The env var if it is set, else the build's manifest dir - cached by `root()` for the whole
+/// process, so a test cannot set the var without deciding it for a sibling on another thread.
+fn root_from(env: Option<std::ffi::OsString>) -> PathBuf {
+    match env {
+        Some(at) => PathBuf::from(at),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+    }
+}
+
 fn root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| root_from(std::env::var_os(ROOT_ENV)))
 }
 
 /// The markdown a reader takes as a claim about this tree. `docs/review/` is deliberately not
 /// here: a review is a dated record of what was in the tree when it ran, so a stale cite in one
 /// is evidence rather than a promise.
-fn md_files() -> Vec<PathBuf> {
-    let mut out = vec![root().join("ARCHITECTURE.md"), root().join("TODO.md")];
-    let docs = root().join("docs");
+///
+/// Both named documents must be there. A root with a `docs/` and no `ARCHITECTURE.md` is the
+/// wrong root, and checking the documents that happen to be under it would say `0 stale` about
+/// the ones that are not.
+fn md_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for name in ["ARCHITECTURE.md", "TODO.md"] {
+        let p = root.join(name);
+        assert!(
+            p.is_file(),
+            "{} is not there, so {} is not the tree this guard reads",
+            p.display(),
+            root.display()
+        );
+        out.push(p);
+    }
+    let docs = root.join("docs");
     let mut found: Vec<PathBuf> = std::fs::read_dir(&docs)
-        .expect("docs/ is the manual's source")
+        .unwrap_or_else(|e| panic!("{}: {e}", docs.display()))
         .map(|e| e.expect("a readable directory entry").path())
         .filter(|p| p.extension().is_some_and(|e| e == "md"))
         .collect();
@@ -523,7 +556,7 @@ fn start_of_row(body: &str) -> bool {
 }
 
 /// Every `.rs` file in the tree, relative to the root, for resolving a bare `main.rs`.
-fn source_files() -> HashMap<String, ()> {
+fn source_files(root: &Path) -> HashMap<String, ()> {
     fn walk(dir: &Path, base: &Path, out: &mut HashMap<String, ()>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -543,21 +576,21 @@ fn source_files() -> HashMap<String, ()> {
         }
     }
     let mut out = HashMap::new();
-    walk(root(), root(), &mut out);
+    walk(root, root, &mut out);
     out
 }
 
 /// The file a cite names: a path as written, or a bare `main.rs` resolved against `src/` and
 /// then the whole tree, which must be unique.
-fn resolve(path: &str, all: &HashMap<String, ()>) -> Result<String, String> {
+fn resolve(path: &str, all: &HashMap<String, ()>, root: &Path) -> Result<String, String> {
     if path.contains('/') {
-        if root().join(path).is_file() {
+        if root.join(path).is_file() {
             return Ok(path.to_string());
         }
         return Err(format!("there is no `{path}` in the tree"));
     }
     let in_src = format!("src/{path}");
-    if root().join(&in_src).is_file() {
+    if root.join(&in_src).is_file() {
         return Ok(in_src);
     }
     let mut cands: Vec<&String> = all
@@ -581,8 +614,8 @@ fn resolve(path: &str, all: &HashMap<String, ()>) -> Result<String, String> {
     }
 }
 
-fn lines_of(path: &str) -> Vec<String> {
-    let text = std::fs::read_to_string(root().join(path))
+fn lines_of(root: &Path, path: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(root.join(path))
         .unwrap_or_else(|e| panic!("{path} is cited but unreadable: {e}"));
     text.lines().map(|l| l.to_string()).collect()
 }
@@ -590,6 +623,7 @@ fn lines_of(path: &str) -> Vec<String> {
 /// One cite the guard could not check against an identifier, with the text it sits in. Every
 /// one of these is printed, by name: a bucket that is only counted is how two rounds of stale
 /// cites were reported to a reader as `0 stale`.
+#[derive(Debug)]
 struct Unresolved {
     /// `ARCHITECTURE.md:64`, where the cite is written.
     at: String,
@@ -616,12 +650,21 @@ impl Checked {
     }
 }
 
-fn check() -> Checked {
-    let all = source_files();
+/// `root` is the tree to check: the checkout this test was built in, unless `RANO_CITE_ROOT`
+/// names another. A probe passes a scratch tree, so a planted cite never lands in these docs.
+fn check(root: &Path) -> Checked {
+    let all = source_files(root);
+    // Three walks can each come back empty, and every one of them would read as a pass.
     assert!(
-        all.len() > 20,
-        "the source walk found only {} .rs files, so this check would be vacuous",
-        all.len()
+        !all.is_empty(),
+        "the source walk under {} found no .rs files, so this check would be vacuous",
+        root.display()
+    );
+    let mds = md_files(root);
+    assert!(
+        !mds.is_empty(),
+        "there is no markdown under {} to check, so this check would be vacuous",
+        root.display()
     );
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
     let mut checked = Checked {
@@ -629,13 +672,13 @@ fn check() -> Checked {
         unresolved: Vec::new(),
         failures: Vec::new(),
     };
-    for md in md_files() {
+    for md in &mds {
         let name = md
-            .strip_prefix(root())
-            .unwrap_or(&md)
+            .strip_prefix(root)
+            .unwrap_or(md)
             .to_string_lossy()
             .to_string();
-        let text = std::fs::read_to_string(&md).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let text = std::fs::read_to_string(md).unwrap_or_else(|e| panic!("{name}: {e}"));
         let lines: Vec<&str> = text.lines().collect();
         let mut fenced = false;
         let mut row = Reach::none(ROW_NONE);
@@ -709,7 +752,7 @@ fn check() -> Checked {
                         });
                     }
                     if let Some(msg) =
-                        check_one(&at, line, &raws[r], want.as_deref(), &all, &mut files)
+                        check_one(root, &at, line, &raws[r], want.as_deref(), &all, &mut files)
                     {
                         checked.failures.push(msg);
                     }
@@ -717,10 +760,18 @@ fn check() -> Checked {
             }
         }
     }
+    // A run over markdown that cites nothing is a pass over nothing, and would print `0 stale`.
+    assert!(
+        checked.total > 0,
+        "the {} markdown files under {} hold no cite, so this check would be vacuous",
+        mds.len(),
+        root.display()
+    );
     checked
 }
 
 fn check_one(
+    root: &Path,
     at: &str,
     line: &str,
     raw: &Raw,
@@ -730,7 +781,7 @@ fn check_one(
 ) -> Option<String> {
     let written = &line[raw.from..raw.to];
     let shown = format!("`{at}` names {written}");
-    let file = match resolve(&raw.path, all) {
+    let file = match resolve(&raw.path, all, root) {
         Ok(f) => f,
         Err(e) => return Some(format!("{shown}: {e}")),
     };
@@ -738,7 +789,7 @@ fn check_one(
         return Some(format!("{shown}: the range ends before it starts"));
     }
     if !files.contains_key(&file) {
-        files.insert(file.clone(), lines_of(&file));
+        files.insert(file.clone(), lines_of(root, &file));
     }
     let src = &files[&file];
     if raw.first < 1 || raw.last > src.len() {
@@ -832,10 +883,14 @@ fn report(c: &Checked) -> String {
 
 #[test]
 fn every_cite_points_at_the_identifier_written_beside_it() {
-    let c = check();
+    let tree = root();
+    let c = check(tree);
+    // The tree on the same line as the counts: a run against the wrong root has to say so.
     println!(
-        "{} cites in the markdown: {} checked against an identifier the doc wrote, {} not.",
+        "{} cites in the markdown under {}: {} checked against an identifier the doc wrote, {} \
+         not.",
         c.total,
+        tree.display(),
         c.with_ident(),
         c.unresolved.len()
     );
@@ -857,5 +912,255 @@ fn every_cite_points_at_the_identifier_written_beside_it() {
         "{} of {} cites point at the wrong line:\n{failures}",
         c.failures.len(),
         c.total
+    );
+}
+
+// The probes below check the guard itself. Each plants a cite in a scratch tree rather than in
+// this repo's markdown: a false cite in `TODO.md` would be a defect shipped to fix a test, and
+// would be planted again by every run.
+
+/// The scratch source file the probes cite. Line 1 defines `Rows`, line 2 holds the same word in
+/// a comment - so a cite for `Rows` at :2 passes if a name is borrowed from somewhere it should
+/// not be - and line 4 does not name it, so a stale cite has a line to land on.
+const THING_RS: &str = "\
+pub struct Rows {
+    count: usize, // Rows keeps one count per row
+}
+pub fn other() -> usize {
+    0
+}
+";
+
+/// A scratch tree the guard can be pointed at: the two named documents, empty, one probe doc
+/// under `docs/`, and one `.rs` file for the cites to resolve against. Removed on drop.
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(tag: &str, doc: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("rano_cites_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["docs", "src"] {
+            std::fs::create_dir_all(dir.join(sub)).expect("a scratch directory");
+        }
+        for named in ["ARCHITECTURE.md", "TODO.md"] {
+            std::fs::write(dir.join(named), "").expect("a scratch named doc");
+        }
+        std::fs::write(dir.join("docs/probe.md"), doc).expect("a scratch probe doc");
+        std::fs::write(dir.join("src/thing.rs"), THING_RS).expect("a scratch source file");
+        Scratch { dir }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The reasons the guard gave for the cites it could not check, in document order.
+fn reasons(c: &Checked) -> Vec<&'static str> {
+    c.unresolved.iter().map(|u| u.why).collect()
+}
+
+/// A fenced block is parsed, not skipped: rows inside one are checked like any other cite. The
+/// prose line above the fence is here so a scanner that skipped fences would find one cite
+/// instead of none, and be caught by a count rather than by an empty run.
+const FENCE_DOC: &str = r#"# a probe
+
+The store is `Rows` (`src/thing.rs:1`).
+
+```text
+
+ Rows: the row store         (`src/thing.rs:1`)
+ Rows: the counter it keeps  (`src/thing.rs:4`)
+
+```
+"#;
+
+#[test]
+fn a_stale_cite_inside_a_fence_is_checked() {
+    let s = Scratch::new("fence", FENCE_DOC);
+    let c = check(&s.dir);
+    assert_eq!(c.total, 3, "three cites are written: {:?}", c.unresolved);
+    assert_eq!(
+        c.failures.len(),
+        1,
+        "the stale fenced row should be the only failure: {:?}",
+        c.failures
+    );
+    let f = &c.failures[0];
+    assert!(f.contains("probe.md:8"), "the stale row is line 8: {f}");
+    assert!(f.contains("should be `Rows`"), "and it names `Rows`: {f}");
+}
+
+/// A backticked `:NNN` continues the file the last cite named, across lines as well as within
+/// one: the path is the file's, not the line's. Its symbol is written nearer than the cite that
+/// set the path, so the cite is resolved and checked rather than reported as unreadable prose.
+const SHORTHAND_DOC: &str = r#"# a probe
+
+The store is `Rows` (`src/thing.rs:1`), and `Rows` again
+at the counter it keeps (`:4`).
+"#;
+
+#[test]
+fn a_shorthand_cite_on_a_continuation_line_is_resolved_and_checked() {
+    let s = Scratch::new("shorthand", SHORTHAND_DOC);
+    let c = check(&s.dir);
+    assert_eq!(c.total, 2, "the shorthand is a cite of its own");
+    assert!(c.unresolved.is_empty(), "{:?}", reasons(&c));
+    assert_eq!(c.failures.len(), 1, "{:?}", c.failures);
+    let f = &c.failures[0];
+    assert!(f.contains("names `:4`"), "the shorthand as written: {f}");
+    assert!(
+        f.contains("src/thing.rs:4 is:"),
+        "the path carried from the line above, or it could not be resolved at all: {f}"
+    );
+}
+
+/// The shape that hid nineteen cites in `ARCHITECTURE.md`: the prose names the symbol on one
+/// line and the cite opens the next. Both directions, so the check is not simply "always fail".
+const PREV_LINE_DOC: &str = r#"# a probe
+
+The row store `Rows` holds one count per row,
+and `src/thing.rs:1` is where it starts.
+
+The row store `Rows` keeps one count per row,
+and `src/thing.rs:4` is not where it starts.
+"#;
+
+#[test]
+fn a_cite_whose_symbol_is_on_the_line_above_is_checked() {
+    let s = Scratch::new("prevline", PREV_LINE_DOC);
+    let c = check(&s.dir);
+    assert_eq!(c.total, 2, "{:?}", c.unresolved);
+    assert!(c.unresolved.is_empty(), "{:?}", reasons(&c));
+    assert_eq!(c.failures.len(), 1, "{:?}", c.failures);
+    let f = &c.failures[0];
+    assert!(f.contains("probe.md:7"), "the second block's cite: {f}");
+    assert!(f.contains("should be `Rows`"), "{f}");
+}
+
+/// Two statements, one cite each. Item B names nothing, and the line it cites holds the word
+/// item A named - so a borrow across the boundary would pass while verifying nothing. The dash
+/// and the star are both list markers, and only the block edge keeps them apart.
+const BORROW_DOC: &str = r#"# a probe
+
+- `Rows` keeps one count
+- counter is at `src/thing.rs:2`
+"#;
+
+const BORROW_STAR_DOC: &str = r#"# a probe
+
+* `Rows` keeps one count
+* counter is at `src/thing.rs:2`
+"#;
+
+/// Item A cites a correct line here, so its own cite is checked and not reported - the boundary
+/// is not "nothing in a list is ever read".
+const BORROW_CITED_DOC: &str = r#"# a probe
+
+- `Rows` is `src/thing.rs:1`
+- counter is at `src/thing.rs:2`
+"#;
+
+#[test]
+fn a_cite_in_one_list_item_does_not_borrow_the_name_in_the_item_above() {
+    // A borrow would not fail: :2 holds the word, which is what makes it a false pass.
+    let line_two = THING_RS.lines().nth(1).expect("a second line");
+    assert!(names(line_two, "Rows"), "{line_two}");
+
+    let dash = Scratch::new("borrow", BORROW_DOC);
+    let c = check(&dash.dir);
+    assert_eq!(c.total, 1, "{:?}", c.unresolved);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    assert_eq!(
+        reasons(&c),
+        vec![NO_NAME],
+        "item B must be reported unresolved, not checked against item A's name"
+    );
+
+    // An item that does cite spends its name on that cite, and that cite is checked rather than
+    // reported - so the boundary is not "nothing in a list is ever read". A later item is
+    // unresolved all the same: the doc does not say, and a guess would be a false pass.
+    let cited = Scratch::new("borrowcited", BORROW_CITED_DOC);
+    let c = check(&cited.dir);
+    assert_eq!(c.total, 2, "{:?}", c.unresolved);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    assert_eq!(reasons(&c), vec![NO_NAME], "{:?}", c.unresolved);
+}
+
+/// The same two statements under a marker that is not a dash: a `-` bullet writes " - " between
+/// item A's name and item B's cite and `CLAUSE` stops there, so only this shape shows which rule
+/// keeps them apart. Nothing but the block edge stands between this doc and a false pass.
+#[test]
+fn only_the_block_edge_stops_the_borrow_when_the_marker_is_not_a_dash() {
+    let star = Scratch::new("borrowstar", BORROW_STAR_DOC);
+    let c = check(&star.dir);
+    assert_eq!(c.total, 1, "{:?}", c.unresolved);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    assert_eq!(reasons(&c), vec![NO_NAME], "the block edge, not the marker");
+}
+
+/// The other direction of the same rule: a cite on an item's second line does read the name on
+/// its first, and is checked. Without this, "ends at the item" could be narrowed until every
+/// cite in a list was reported unresolved and both probes still looked correct.
+const IN_ITEM_DOC: &str = r#"# a probe
+
+- the row store `Rows` holds one count per row,
+  and `src/thing.rs:1` is where it starts.
+
+- the row store `Rows` keeps one count per row,
+  and `src/thing.rs:4` is not where it starts.
+"#;
+
+#[test]
+fn a_cite_on_an_item_s_second_line_reads_its_own_item() {
+    let s = Scratch::new("initem", IN_ITEM_DOC);
+    let c = check(&s.dir);
+    assert_eq!(c.total, 2, "{:?}", c.unresolved);
+    assert!(
+        c.unresolved.is_empty(),
+        "both cites name a symbol in their own item: {:?}",
+        reasons(&c)
+    );
+    assert_eq!(c.failures.len(), 1, "{:?}", c.failures);
+    assert!(c.failures[0].contains("probe.md:7"), "{}", c.failures[0]);
+}
+
+/// `CARGO_MANIFEST_DIR` is baked in at compile time, so a binary in a shared target dir can point
+/// at a worktree that is gone and walk nothing. The env var is what moves the root; the vacuity
+/// assert is what makes the wrong one loud, and both are checked here in a copy of this binary.
+#[test]
+fn a_root_that_is_not_a_tree_fails_rather_than_passing_over_nothing() {
+    let gone = std::env::temp_dir().join(format!("rano_cites_gone_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&gone);
+    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "every_cite_points_at_the_identifier_written_beside_it",
+            "--exact",
+            "--test-threads=1",
+        ])
+        .env(ROOT_ENV, &gone)
+        .output()
+        .expect("the guard runs in a copy of itself");
+    // libtest prints a failed test's panic on the child's STDOUT, under its own heading.
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.contains("test result: ok"),
+        "a root with no tree under it passed:\n{out}"
+    );
+    assert!(
+        out.contains("found no .rs files"),
+        "the vacuity assert did not fire:\n{out}"
+    );
+    assert!(
+        out.contains(&gone.display().to_string()),
+        "the message does not name the root it read, so a wrong root is still a coincidence:\n{out}"
     );
 }

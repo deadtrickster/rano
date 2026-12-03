@@ -42,10 +42,6 @@ only work around it.
 - Suspects: flycheck contention on `target/`, inotify exhaustion, VFS root discovery above home.
 - After the root cause, retune or drop the retry.
 
-## UX
-
-- Mouse support is not verified live (`tmux send-keys -M`).
-
 ## Features
 
 - LSP go-to-symbol, rename, format file or region (gofmt-on-save is the only formatter).

@@ -311,6 +311,10 @@ impl Editor {
 /// the range's end leaves behind - every range but one ending at the start of a line, and
 /// the last ending at the end of the document, which has a newline only if its last row
 /// is not empty.
+///
+/// Rows `[lo, hi)` can be empty, and then the replacement is the empty text: that is a row
+/// of the document dropped at its end, whose range has nothing after `lo` on this side and
+/// rows to delete on the server's. A newline there is a blank line nothing ever removes.
 pub(crate) fn span_text(buf: &crate::buffer::Buffer, lo: usize, hi: usize) -> String {
     let rows = buf.row_count();
     let mut text = String::new();
@@ -323,7 +327,9 @@ pub(crate) fn span_text(buf: &crate::buffer::Buffer, lo: usize, hi: usize) -> St
     let last_nonempty = buf
         .row_opt(rows.saturating_sub(1))
         .is_some_and(|r| !r.is_empty());
-    if hi < rows || last_nonempty {
+    // A document that ends without a newline keeps it that way, and the newline that
+    // separates the rows sent from the ones after them is part of the range either way.
+    if hi < rows || (hi > lo && last_nonempty) {
         text.push('\n');
     }
     text

@@ -1188,9 +1188,11 @@ impl Editor {
             let rows = bs.buf.row_count();
             match edit {
                 Some(e) => {
-                    if let Some(span) = bs.lsp_span.as_mut() {
-                        span.edit(e.at, e.old, e.new, rows);
-                    }
+                    // A claim the wrap table itself would not trust rebuilds the whole
+                    // document here too, rather than a range built on a row that is gone.
+                    bs.lsp_span = bs
+                        .lsp_span
+                        .and_then(|mut span| span.edit(e.at, e.old, e.new, rows).then_some(span));
                 }
                 None => bs.lsp_span = None,
             }

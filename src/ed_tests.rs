@@ -3709,6 +3709,309 @@ fn lsp_flush_debounce() {
     assert_eq!(ed.bs().lsp_last_send, now + Duration::from_millis(400));
 }
 
+// ---- the didChange stream, applied to a copy, against the buffer ----
+
+/// A server's copy of the document, kept by applying the didChange params the editor
+/// actually wrote. Nothing else answers the question a lost edit asks, because a server
+/// with the wrong document says nothing and the screen shows the right one.
+struct Held {
+    doc: String,
+    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Bytes of `written` already turned into messages.
+    seen: usize,
+    /// The last version a change carried.
+    version: i64,
+    /// The text and the range the last change carried, for the assertion that a keystroke
+    /// is not a document.
+    last_text: String,
+    last_lines: (u64, u64),
+}
+
+impl Held {
+    /// A server that has just been opened with `doc`.
+    fn opened(ed: &mut Editor, doc: &str) -> Self {
+        let (mut client, written, _def, _tx) = lsp::test_client("file:///t.rs");
+        client.opened_with(doc);
+        let bs = ed.bs_mut();
+        bs.lsp = Some(client);
+        bs.lsp_dirty = false;
+        bs.lsp_span = Some(lsp::DocSpan::synced(bs.buf.row_count()));
+        Self {
+            doc: doc.to_string(),
+            written,
+            seen: 0,
+            version: 1,
+            last_text: String::new(),
+            last_lines: (0, 0),
+        }
+    }
+
+    /// Apply every message written since the last call, and answer how many of them were
+    /// changes: a request for a completion or a definition changes nothing.
+    fn catch_up(&mut self) -> usize {
+        let bytes = self.written.lock().unwrap().clone();
+        let mut at = self.seen;
+        let mut changes = 0;
+        while let Some(head) = framed(&bytes[at..]) {
+            let (len, skip) = head;
+            if bytes.len() < at + skip + len {
+                break;
+            }
+            let body = &bytes[at + skip..at + skip + len];
+            at += skip + len;
+            let v: serde_json::Value = serde_json::from_slice(body).expect("a framed message");
+            if v["method"] != "textDocument/didChange" {
+                continue;
+            }
+            changes += 1;
+            let version = v["params"]["textDocument"]["version"].as_i64().unwrap();
+            assert_eq!(
+                version,
+                self.version + 1,
+                "the version must move by one a change"
+            );
+            self.version = version;
+            let change = &v["params"]["contentChanges"][0];
+            let start = change["range"]["start"].clone();
+            let end = change["range"]["end"].clone();
+            let text = change["text"].as_str().unwrap_or_default();
+            self.last_text = text.to_string();
+            self.last_lines = (
+                start["line"].as_u64().unwrap_or(0),
+                end["line"].as_u64().unwrap_or(0),
+            );
+            let (a, b) = (offset_of(&self.doc, &start), offset_of(&self.doc, &end));
+            assert!(a <= b, "a range that runs backwards: {a}..{b} in {change}");
+            self.doc.replace_range(a..b, text);
+        }
+        self.seen = at;
+        changes
+    }
+
+    /// The invariant, checked after anything that may have sent: with nothing pending the
+    /// server's copy IS the buffer, and with something pending it may differ.
+    fn check(&mut self, ed: &Editor) {
+        self.catch_up();
+        if !ed.bs().lsp_dirty {
+            assert_eq!(
+                self.doc,
+                ed.bs().buf.text(),
+                "the server holds another document"
+            );
+        }
+    }
+}
+
+/// `Content-Length` of the message at the start of `bytes`, and how many bytes of header
+/// precede its body.
+fn framed(bytes: &[u8]) -> Option<(usize, usize)> {
+    let at = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&bytes[..at]).to_string();
+    let len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .and_then(|n| n.trim().parse().ok())?;
+    Some((len, at + 4))
+}
+
+/// An LSP position as a byte offset in `doc`: `character` counts UTF-16 code units of the
+/// line, which is what a server reads and where an emoji costs two.
+fn offset_of(doc: &str, pos: &serde_json::Value) -> usize {
+    let line = pos["line"].as_u64().unwrap_or(0) as usize;
+    let character = pos["character"].as_u64().unwrap_or(0);
+    let mut at = 0usize;
+    for _ in 0..line {
+        match doc[at..].find('\n') {
+            Some(i) => at += i + 1,
+            None => return doc.len(),
+        }
+    }
+    let mut units = 0u64;
+    for (i, ch) in doc[at..].char_indices() {
+        if units >= character || ch == '\n' {
+            return at + i;
+        }
+        units += ch.len_utf16() as u64;
+    }
+    doc.len()
+}
+
+#[test]
+fn the_changes_sent_are_the_document() {
+    let text: String = (0..40)
+        .map(|i| format!("row {i} of a document nobody read\n"))
+        .collect();
+    let mut ed = test_ed(&text);
+    let mut held = Held::opened(&mut ed, &text);
+    let now = Instant::now();
+
+    // One character, one row: the send is a range over that row and not the document.
+    // Typing asks for a completion, and the request pushes the change ahead of itself.
+    ed.bs_mut().cursor = Pos { row: 0, col: 0 };
+    ed.insert_char('Q');
+    assert_eq!(held.catch_up(), 1, "one keystroke is one change");
+    assert_eq!(
+        held.last_lines,
+        (0, 1),
+        "the change was not one row: {} .. {}",
+        held.last_lines.0,
+        held.last_lines.1
+    );
+    assert!(
+        held.last_text.len() < 100,
+        "a keystroke sent {} bytes of a {} byte document",
+        held.last_text.len(),
+        text.len()
+    );
+    held.check(&ed);
+
+    // Two disjoint edits, one send: the union of both, and not one at a time. This is the
+    // shape a single "which row changed" field gets wrong, and neither op asks for a
+    // completion, so nothing is sent between them.
+    ed.bs_mut().cursor = Pos { row: 4, col: 0 };
+    ed.newline();
+    ed.bs_mut().cursor = Pos { row: 30, col: 0 };
+    ed.delete_at();
+    assert!(ed.bs().lsp_dirty, "an edit with no send is still owed");
+    assert!(ed.lsp_push(now + Duration::from_millis(1)));
+    assert_eq!(
+        held.catch_up(),
+        1,
+        "two edits between two sends are one change"
+    );
+    assert_eq!(
+        held.last_lines,
+        (4, 30),
+        "the union was not the span from the first edit to past the second"
+    );
+    held.check(&ed);
+
+    // An edit that cannot name its rows: the whole document, and the version with it.
+    ed.bs_mut().buf.insert_row(2, "inserted".chars().collect());
+    ed.edit_invalidate();
+    assert!(ed.lsp_push(now + Duration::from_millis(2)));
+    assert_eq!(held.catch_up(), 1);
+    assert_eq!(held.doc, ed.bs().buf.text());
+    assert_eq!(
+        held.last_lines.0, 0,
+        "a whole-document send starts at the top"
+    );
+    ed.undo();
+    assert!(ed.lsp_push(now + Duration::from_millis(3)));
+    held.check(&ed);
+
+    // A send the server cannot take: nothing goes out and nothing is forgotten.
+    let before = held.doc.clone();
+    ed.bs().lsp.as_ref().unwrap().died_for_test("gone");
+    ed.bs_mut().cursor = Pos { row: 6, col: 0 };
+    ed.insert_char('X');
+    assert!(
+        !ed.lsp_push(now + Duration::from_millis(4)),
+        "a dead server took it"
+    );
+    assert!(
+        ed.bs().lsp_dirty,
+        "a send that did not go out must stay pending"
+    );
+    assert_eq!(held.catch_up(), 0);
+    assert_eq!(held.doc, before, "a change nobody got changed the copy");
+
+    // A server that is back: it opens with the document as it is, so the difference the
+    // dead one never got is not owed to it.
+    let live = ed.bs().buf.text();
+    held = Held::opened(&mut ed, &live);
+    held.check(&ed);
+    ed.bs_mut().cursor = Pos { row: 8, col: 3 };
+    ed.insert_char('Y');
+    ed.lsp_push(now + Duration::from_millis(5));
+    assert!(held.catch_up() >= 1);
+    held.check(&ed);
+}
+
+#[test]
+fn the_changes_sent_hold_up_on_a_file_that_is_not_ascii() {
+    // A row of Cyrillic and an emoji at the END, where the position a change records as the
+    // document's end is a column and not a line start.
+    let text = "fn main() {\n    let s = \"привет, мир\";\n    println!(\"{s} 😀\");\n}\n";
+    let mut ed = test_ed(text);
+    let mut held = Held::opened(&mut ed, text);
+    let now = Instant::now();
+
+    // The last row, then a row that is only an emoji: two UTF-16 units per character, so a
+    // length counted in chars is wrong by exactly the amount a server would trip over.
+    let last = ed.bs().buf.row_count() - 1;
+    ed.bs_mut().cursor = Pos { row: last, col: 0 };
+    ed.insert_char('😀');
+    assert!(ed.lsp_push(now));
+    held.check(&ed);
+
+    // A change with no rows after it: the range ends where the document does, which here
+    // is inside a line of two-unit characters.
+    ed.bs_mut().cursor = Pos {
+        row: last,
+        col: ed.bs().buf.line_len(last),
+    };
+    ed.insert_char('!');
+    assert!(ed.lsp_push(now + Duration::from_millis(1)));
+    held.check(&ed);
+
+    // And the whole document after it, which is where a wrong end position bites: the
+    // range starts at the document's start and runs to an end that has to be right.
+    ed.bs_mut().buf.insert_row(1, "вставлено".chars().collect());
+    ed.edit_invalidate();
+    assert!(ed.lsp_push(now + Duration::from_millis(2)));
+    held.check(&ed);
+
+    // Typing again sends a range whose end is again the old document's end.
+    ed.bs_mut().cursor = Pos { row: 0, col: 0 };
+    ed.insert_char('Z');
+    ed.lsp_push(now + Duration::from_millis(3));
+    held.check(&ed);
+}
+
+#[test]
+fn a_server_that_wants_the_whole_document_gets_it() {
+    let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut ed = test_ed(&text);
+    let mut held = Held::opened(&mut ed, &text);
+    // Full sync: the client says so, and one keystroke still carries the document.
+    ed.bs_mut().lsp.as_mut().unwrap().full_sync_for_test();
+    ed.bs_mut().cursor = Pos { row: 3, col: 0 };
+    ed.insert_char('W');
+    ed.lsp_push(Instant::now());
+    assert_eq!(held.catch_up(), 1);
+    let written = held.written.lock().unwrap().clone();
+    let (len, skip) = framed(&written).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&written[skip..skip + len]).unwrap();
+    assert_eq!(
+        v["params"]["contentChanges"][0]["text"].as_str().unwrap(),
+        ed.bs().buf.text(),
+        "a full-sync server was sent a range"
+    );
+    held.check(&ed);
+}
+
+#[test]
+fn a_load_landing_drops_the_pending_span() {
+    // A load rewrites rows no edit named: the span must not survive it, or the next change
+    // describes rows that are not there any more.
+    let text: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    let mut ed = test_ed(&text);
+    let _held = Held::opened(&mut ed, &text);
+    ed.bs_mut().cursor = Pos { row: 2, col: 0 };
+    ed.insert_char('k');
+    assert!(ed.bs().lsp_span.is_some(), "a keystroke names its row");
+    ed.bs_mut().load = Some(
+        crate::loader::LoadJob::spawn_from(std::path::PathBuf::from("/dev/null"), 0)
+            .expect("a job on /dev/null"),
+    );
+    ed.load_poll();
+    assert!(
+        ed.bs().lsp_span.is_none(),
+        "a file arriving left a span standing"
+    );
+}
+
 #[test]
 fn lsp_adopt_err_flashes() {
     let mut ed = test_ed("");

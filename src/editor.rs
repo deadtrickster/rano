@@ -1183,6 +1183,17 @@ impl Editor {
             bs.edit_gen = bs.edit_gen.wrapping_add(1);
             bs.lsp_dirty = true;
             bs.wrap_edit = edit;
+            // The didChange is throttled, so several edits share one send: the span is the
+            // union of them, and an edit that cannot name its rows sends the document.
+            let rows = bs.buf.row_count();
+            match edit {
+                Some(e) => {
+                    if let Some(span) = bs.lsp_span.as_mut() {
+                        span.edit(e.at, e.old, e.new, rows);
+                    }
+                }
+                None => bs.lsp_span = None,
+            }
         }
         // A citation about lines that no longer say what they said is gone; a hunk
         // stays and turns stale, because it is work not yet done.
@@ -1569,15 +1580,11 @@ impl Editor {
         };
         // Push the exact text first: the didChange debounce would complete
         // against a stale document.
+        self.lsp_push(Instant::now());
         let bs = self.bs_mut();
         let Some(l) = bs.lsp.as_mut() else {
             return;
         };
-        if bs.lsp_dirty {
-            l.change(&bs.buf.text());
-            bs.lsp_dirty = false;
-            bs.lsp_last_send = Instant::now();
-        }
         let uri = l.doc_uri.clone().unwrap_or_default();
         let line = bs.buf.row_opt(cur.row).cloned().unwrap_or_default();
         let sent =
@@ -1785,18 +1792,14 @@ impl Editor {
             self.flash(&why);
             return;
         }
+        // The position must match the server's view of the document.
+        self.lsp_push(Instant::now());
         let bs = self.bs_mut();
         let Some(l) = bs.lsp.as_mut() else {
             self.completion_close();
             self.flash("No LSP server");
             return;
         };
-        // The position must match the server's view of the document.
-        if bs.lsp_dirty {
-            l.change(&bs.buf.text());
-            bs.lsp_dirty = false;
-            bs.lsp_last_send = Instant::now();
-        }
         let uri = l.doc_uri.clone().unwrap_or_default();
         let line = bs.buf.row_opt(cur.row).cloned().unwrap_or_default();
         let sent =

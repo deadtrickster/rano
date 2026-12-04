@@ -245,10 +245,10 @@ attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:8
    over the global one. A `Command` runs (`run_command` `src/commands.rs:1754`, which calls
    `(c.run)(self)`), a `Prefix` waits for its next key, and an unbound printable character is
    typed - only when the innermost editor map is `global` (`src/commands.rs:1576-1586`).
-4. Typing: `insert_char` (`src/editor.rs:2498`) refuses a read-only view, takes the marked span,
-   `begin_action(Insert, ...)` (`src/editor.rs:1256`) snapshots the pre-edit rows into
+4. Typing: `insert_char` (`src/editor.rs:2501`) refuses a read-only view, takes the marked span,
+   `begin_action(Insert, ...)` (`src/editor.rs:1267`) snapshots the pre-edit rows into
    `BufferState::pending`, the selection goes, `Buffer::insert_char` (`src/buffer.rs:374`) writes
-   through `Rows`, the cursor moves, and `finish_step` (`src/editor.rs:1285`) records the post-edit
+   through `Rows`, the cursor moves, and `finish_step` (`src/editor.rs:1296`) records the post-edit
    rows, coalesces a run of typing into one step, and pushes onto `BufferState::undo`.
 5. `edit_invalidate_row` (`src/editor.rs:1156`) bumps `edit_gen`, marks the wrap table, the
    highlight and the diagnostics dirty, flags the LSP document, and cancels a load still arriving so
@@ -275,15 +275,15 @@ state is the `Arc<Mutex<…>>` a worker and the client that spawned it share.
 | Thread | Spawned by | Touches | Hands back |
 |---|---|---|---|
 | main | the process | everything, including every draw | - |
-| loader reader | `LoadJob::open` (`src/loader.rs:122`) | its own `File` | rows, encoding, `Done`; `Arc<AtomicBool>` cancel; adopted at `ADOPT_BUDGET` per poll (`src/load_ctrl.rs:189`) |
+| loader reader | `LoadJob::open` (`src/loader.rs:122`) | its own `File` | rows, encoding, `Done`; `Arc<AtomicBool>` cancel; adopted at `ADOPT_BUDGET` per poll (`src/load_ctrl.rs:193`) |
 | line counter | `LineCountJob::spawn` (`src/linecount.rs:51`) | its own `File` | a count, polled by `line_count_poll` |
 | exec stdin writer | `spawn_sh` (`src/exec.rs:83`) | the child's stdin | nothing |
 | exec pipe readers, two per job | `spawn_reader` (`src/exec.rs:153`) | stdout, stderr | byte chunks, drained by `try_finish`, which waits out `READER_GRACE` |
 | exec reaper | `impl Drop for ExecJob` (`src/exec.rs:240`) | `kill_group`, `waitpid` | nothing |
-| LSP reader | `spawn_reader` (`src/lsp.rs:739`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
-| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:383`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
-| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:954`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
-| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1237`) | `exit`, `kill`, `wait` | nothing |
+| LSP reader | `spawn_reader` (`src/lsp.rs:813`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
+| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:457`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
+| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:1054`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
+| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1390`) | `exit`, `kill`, `wait` | nothing |
 | letibot reader | `Client::on` (`src/letibot.rs:710`), named `rano-letibot` | the daemon socket | `Frame`s drained by `try_frame` (`src/letibot.rs:926`) in `pump` |
 | server accept loop | `Server::start` (`src/server.rs:83`) | the unix socket | `Request`s applied at `src/main.rs:519` |
 | update check | `UpdateCheck::start` (`src/update_ctrl.rs:22`) | one HTTPS request | one value, polled by `update_poll` |

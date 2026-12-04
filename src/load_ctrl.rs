@@ -55,6 +55,8 @@ impl Editor {
         bs.read_only = false;
         bs.lines_before = Some(0);
         bs.line_count = None;
+        // A whole document, not rows this editor edited: no span describes it.
+        bs.lsp_span = None;
         bs.edit_gen = bs.edit_gen.wrapping_add(1);
         bs.wrap_extend_from = None;
         self.highlight_dirty = true;
@@ -96,6 +98,8 @@ impl Editor {
             bs.read_only = false;
             bs.lines_before = Some(0);
             bs.line_count = None;
+            // Nothing pending survives a buffer that is now a new file.
+            bs.lsp_span = None;
         }
         // A new file is a new language, a new LSP session and a new highlight.
         self.lsp_sync();
@@ -194,6 +198,9 @@ impl Editor {
         };
         let mut rows = Vec::new();
         let outcome = job.poll(&mut rows);
+        // A file arriving is not an edit: it rewrites rows no edit can name, so a span
+        // pending from before it cannot describe the document any more.
+        self.bs_mut().lsp_span = None;
         self.load_saturated = matches!(outcome, Adopted::Rows(_)) && rows.len() >= budget;
         let mut dirty = !rows.is_empty();
         if !rows.is_empty() {
@@ -444,6 +451,9 @@ impl Editor {
                 bs.buf = buf;
                 bs.edit_gen = bs.edit_gen.wrapping_add(1);
                 bs.wrap_extend_from = None;
+                // Rows replaced wholesale: the server has to be told the document, not a
+                // range, and `lsp_sync` below spawns nothing for a name it already serves.
+                bs.lsp_span = None;
                 // No longer a tail: `size_at_open` would describe a view this read replaced.
                 bs.tail = None;
                 bs.lines_before = Some(0);

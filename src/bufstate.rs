@@ -41,6 +41,10 @@ pub struct BufferState {
     pub marks: Vec<crate::marks::Mark>,
     pub lsp_dirty: bool,
     pub lsp_last_send: Instant,
+    /// What the next didChange owes the server: the rows that differ, or None for the whole
+    /// document. Cleared by a send that went out, and by anything that rewrites rows no
+    /// edit named - a load landing, a file re-read - since then nothing can describe them.
+    pub lsp_span: Option<lsp::DocSpan>,
     /// Handshake in flight: the `buf.name` it was started for, so a mismatch on
     /// adoption means it went stale.
     pub lsp_starting: Option<(String, mpsc::Receiver<Result<lsp::LspClient, String>>)>,
@@ -164,6 +168,7 @@ impl BufferState {
             marks: Vec::new(),
             lsp_dirty: false,
             lsp_last_send: Instant::now(),
+            lsp_span: None,
             lsp_starting: None,
             def_ask: None,
             cursor: Pos { row: 0, col: 0 },

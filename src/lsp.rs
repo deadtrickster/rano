@@ -166,9 +166,17 @@ impl DocSpan {
     }
 
     /// Widen over an edit that rewrote `old` rows at `at` into `new` rows, the document
-    /// holding `rows` now. This is a `WrapEdit`'s claim, which the wrap table already takes
-    /// as given: a wrong one there is a wrong table, so it is no worse here.
-    pub fn edit(&mut self, at: usize, old: usize, new: usize, rows: usize) {
+    /// holding `rows` now. This is a `WrapEdit`'s claim, which the wrap table takes as given
+    /// while it can: one naming a row the document does not have is refused here, and the
+    /// caller sends the whole document rather than a range built on it.
+    ///
+    /// The rows come out empty when an edit consumed every row from `at` on - a last row
+    /// dropped does exactly that: `lo` lands on the row count, and the send is rows of the
+    /// server's copy deleted rather than rows of the document sent.
+    pub fn edit(&mut self, at: usize, old: usize, new: usize, rows: usize) -> bool {
+        if at > rows {
+            return false;
+        }
         let before = (rows + old).saturating_sub(new);
         // Rows above the edit stay where they were; rows below it move but say what they
         // said, and only those that were already past the edit can stay at the end.
@@ -180,6 +188,7 @@ impl DocSpan {
             self.lo <= rows && self.tail <= rows,
             "{self:?} of {rows} rows"
         );
+        true
     }
 }
 
@@ -1180,6 +1189,12 @@ impl LspClient {
         } else {
             (sent_rows.saturating_sub(tail) as u64, 0)
         };
+        // A range that runs backwards would move a server's copy instead of replacing a
+        // part of it, and only a caller that lost track of the rows can produce one.
+        debug_assert!(
+            (stop.0, stop.1) >= (lo as u64, 0),
+            "range {lo}..{stop:?} of {sent_rows} sent rows"
+        );
         self.change_range((lo as u64, 0), stop, end, text)
     }
 
@@ -1857,23 +1872,23 @@ mod tests {
     fn a_span_is_the_union_of_the_edits_it_widened_over() {
         // Three rows, then row 1 changes: rows 0 and 2 still agree.
         let mut s = DocSpan::synced(3);
-        s.edit(1, 1, 1, 3);
+        assert!(s.edit(1, 1, 1, 3));
         assert_eq!((s.lo(), s.tail(), s.mid(3)), (1, 1, (1, 2)));
         // Then row 2: the second edit does not replace the first, and the union is both.
-        s.edit(2, 1, 1, 3);
+        assert!(s.edit(2, 1, 1, 3));
         assert_eq!((s.lo(), s.tail(), s.mid(3)), (1, 0, (1, 3)));
     }
 
     #[test]
     fn a_span_widens_for_an_edit_above_and_below_it() {
         let mut s = DocSpan::synced(10);
-        s.edit(5, 1, 1, 10);
+        assert!(s.edit(5, 1, 1, 10));
         assert_eq!(s.mid(10), (5, 6));
         // Above the span: the start moves up, the end does not.
-        s.edit(2, 1, 1, 10);
+        assert!(s.edit(2, 1, 1, 10));
         assert_eq!(s.mid(10), (2, 6));
         // Below it: the end moves down, the start does not.
-        s.edit(8, 1, 1, 10);
+        assert!(s.edit(8, 1, 1, 10));
         assert_eq!(s.mid(10), (2, 9));
     }
 
@@ -1881,7 +1896,7 @@ mod tests {
     fn a_split_row_grows_the_span_and_keeps_the_rows_below_it() {
         let mut s = DocSpan::synced(4);
         // Row 1 became two rows: 4 rows are 5, and rows 2 and 3 are still the last two.
-        s.edit(1, 1, 2, 5);
+        assert!(s.edit(1, 1, 2, 5));
         assert_eq!(s.mid(5), (1, 3));
     }
 
@@ -1889,15 +1904,53 @@ mod tests {
     fn a_join_takes_the_row_it_swallowed_into_the_span() {
         let mut s = DocSpan::synced(4);
         // Rows 1 and 2 became one: 4 rows are 3, and only row 3 is left unchanged.
-        s.edit(1, 2, 1, 3);
+        assert!(s.edit(1, 2, 1, 3));
         assert_eq!(s.mid(3), (1, 2));
+    }
+
+    #[test]
+    fn a_row_dropped_at_the_end_leaves_an_empty_span() {
+        // Two rows, and the last goes: `WrapEdit::removed(1, 1)` names one row past the
+        // document it left, because the row it wanted to measure again is the one that
+        // went. The span is still honest - row 0 agrees, and rows 1.. of the server's
+        // copy are what has to go - so `lo` lands on the row count and the mid is empty.
+        let mut s = DocSpan::synced(2);
+        assert!(s.edit(1, 2, 1, 1));
+        assert_eq!((s.lo(), s.tail(), s.mid(1)), (1, 0, (1, 1)));
+    }
+
+    #[test]
+    fn an_edit_naming_a_row_the_document_lost_is_refused() {
+        // The one claim the span cannot place: a row past the last one. The wrap table
+        // rebuilds for shapes like it, and the caller sends the whole document instead.
+        let mut s = DocSpan::synced(2);
+        assert!(!s.edit(7, 1, 1, 2));
+        assert_eq!((s.lo(), s.tail()), (2, 2), "a refused edit moved the span");
     }
 
     #[test]
     fn an_edit_at_the_last_row_leaves_no_tail() {
         let mut s = DocSpan::synced(4);
-        s.edit(3, 1, 1, 4);
+        assert!(s.edit(3, 1, 1, 4));
         assert_eq!((s.lo(), s.tail(), s.mid(4)), (3, 0, (3, 4)));
+    }
+
+    #[test]
+    fn an_empty_span_sends_no_text_and_deletes_the_rows_it_covers() {
+        // Rows `[lo, lo)` are the replacement for a last row the document dropped: the
+        // range runs from that row to the end of the server's copy and puts NOTHING there.
+        // A newline in this replacement is a blank line the server keeps for ever.
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("ab\ncd\n");
+        assert!(client.change_span(1, 0, (1, 0), ""));
+        let v = sent_json(&written);
+        let change = &v[0]["params"]["contentChanges"][0];
+        assert_eq!(
+            change["range"]["start"],
+            json!({ "line": 1, "character": 0 })
+        );
+        assert_eq!(change["range"]["end"], json!({ "line": 2, "character": 0 }));
+        assert_eq!(change["text"], "", "an empty span sent text");
     }
 
     #[test]

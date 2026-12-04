@@ -3929,6 +3929,63 @@ fn the_changes_sent_are_the_document() {
 }
 
 #[test]
+fn the_text_one_range_carries_is_the_rows_and_the_newlines_around_them() {
+    // `span_text` is the whole of what a ranged didChange sends, and the newline rule is
+    // the one thing in it that is not a copy: a range has to replace the newline that ended
+    // its last row, except where it reaches the document's end, and except when it is empty.
+    let utf8 = crate::encoding::Encoding::Utf8;
+    let buf = Buffer::from_text("ab\ncd\nef", None, utf8);
+    assert_eq!(buf.row_count(), 3, "the fixture");
+    assert_eq!(buf.text(), "ab\ncd\nef\n");
+    // A row with more after it: the newline that ended it is inside the range.
+    assert_eq!(crate::lsp_ctrl::span_text(&buf, 1, 2), "cd\n");
+    // Up to the document's end, whose own trailing newline comes with the last row.
+    assert_eq!(crate::lsp_ctrl::span_text(&buf, 1, 3), "cd\nef\n");
+    assert_eq!(crate::lsp_ctrl::span_text(&buf, 0, 3), buf.text());
+    // No rows at all: the replacement is nothing, so the range deletes what it covers.
+    assert_eq!(crate::lsp_ctrl::span_text(&buf, 3, 3), "");
+    // A document whose last row is empty ends without a newline of its own.
+    let mut ends_empty = Buffer::from_text("ab", None, utf8);
+    ends_empty.set_rows(vec!["ab".chars().collect(), Vec::new()]);
+    assert_eq!(ends_empty.text(), "ab\n");
+    assert_eq!(crate::lsp_ctrl::span_text(&ends_empty, 0, 2), "ab\n");
+    assert_eq!(crate::lsp_ctrl::span_text(&ends_empty, 1, 2), "");
+    assert_eq!(crate::lsp_ctrl::span_text(&ends_empty, 2, 2), "");
+}
+
+#[test]
+fn a_row_backspace_drops_at_the_end_leaves_the_server_the_document() {
+    // The edit whose `WrapEdit` names a row the document no longer has: Backspace on a
+    // last row of one character empties it, `Buffer` drops the row, and `removed(at, gone)`
+    // still claims a row after `at`. The span then starts at the row count - an empty
+    // replacement - and a newline there is a blank line the server keeps for ever.
+    let text = "ab\ncd\n";
+    let mut ed = test_ed(text);
+    let mut held = Held::opened(&mut ed, text);
+    let last = ed.bs().buf.row_count() - 1;
+    ed.bs_mut().cursor = Pos {
+        row: last,
+        col: ed.bs().buf.line_len(last),
+    };
+    ed.backspace(); // "cd" -> "c"
+    ed.backspace(); // "c" -> "", and the row goes
+    assert_eq!(ed.bs().buf.row_count(), 1, "the fixture drops a row");
+    assert!(ed.lsp_push(Instant::now()));
+    held.catch_up();
+    assert_eq!(
+        held.doc,
+        ed.bs().buf.text(),
+        "the server kept a line the buffer dropped"
+    );
+    held.check(&ed);
+    // And the end it recorded is the document's, so the next send is ranged right.
+    ed.bs_mut().cursor = Pos { row: 0, col: 0 };
+    ed.insert_char('Z');
+    ed.lsp_push(Instant::now());
+    held.check(&ed);
+}
+
+#[test]
 fn the_changes_sent_hold_up_on_a_file_that_is_not_ascii() {
     // A row of Cyrillic and an emoji at the END, where the position a change records as the
     // document's end is a column and not a line start.

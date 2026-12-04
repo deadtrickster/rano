@@ -78,7 +78,7 @@ fn bench_lsp_change_cost() {
     let row = rows / 2;
     fn span_send(e: &mut Editor, rows: usize, row: usize) -> bool {
         let mut s = DocSpan::synced(rows);
-        s.edit(row, 1, 1, rows);
+        assert!(s.edit(row, 1, 1, rows), "the fixture's one-row edit");
         {
             let bs = e.bs_mut();
             bs.lsp_span = Some(s);

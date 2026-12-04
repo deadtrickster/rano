@@ -121,6 +121,24 @@ fn bench_lsp_change_cost() {
         (span, whole)
     });
 
+    // A server that has stopped, with no span: what an undo or an unnamed edit leaves
+    // behind, which is the ordinary state after rust-analyzer dies on a file this size.
+    // Each flush must cost nothing, because the text it would send is never built.
+    e.bs().lsp.as_ref().unwrap().died_for_test("gone");
+    let dead_flush_ns = (0..20)
+        .map(|i| {
+            {
+                let bs = e.bs_mut();
+                bs.lsp_span = None;
+                bs.lsp_dirty = true;
+            }
+            let t = Instant::now();
+            e.lsp_flush(Instant::now() + std::time::Duration::from_millis(400 + i * 400));
+            t.elapsed().as_nanos()
+        })
+        .min()
+        .unwrap_or(0);
+
     let ratio = |a: u128, b: u128| a as f64 / (b as f64).max(f64::MIN_POSITIVE);
     println!(
         "\ndidChange, one row of {ROWS} changed: {} document, least of 5\n",
@@ -144,6 +162,10 @@ fn bench_lsp_change_cost() {
         ms(span_text_ns as f64 / 1000.0),
         ms(whole_text_ns as f64 / 1000.0),
         ratio(whole_text_ns, span_text_ns)
+    );
+    println!(
+        "\nflush on a stopped server with no span, least of 20: {}",
+        ms(dead_flush_ns as f64 / 1000.0)
     );
     println!();
 }

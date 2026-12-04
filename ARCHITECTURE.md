@@ -108,6 +108,15 @@ rows, this writes them.
 | `src/plugin.rs` | the wasm ABI: hooks found by export name, fuel and memory per call, granted imports only |
 | `src/builtin.rs` | the `.wasm` scripts inside the binary, unpacked into `scripts/built-in/` |
 
+A `didChange` carries the rows an edit named, not the document. `BufferState::lsp_span`
+(`src/bufstate.rs:47`) is the union of every edit since the last send that went out - widened,
+never overwritten, because the send is debounced and several edits share one - and an edit that
+cannot name its rows drops it, which is the whole-document send. The server's copy is never
+stored: the span says which rows agree on both sides, so no second document-sized copy is kept.
+`textDocumentSync` is read once at initialize, and a server that does not ask for ranges gets
+the document, as it always did. A client that cannot write is asked before any text is built,
+so a server that has stopped costs no rebuild.
+
 ### Previews, diffs, logs, export
 
 | Module | Owns |

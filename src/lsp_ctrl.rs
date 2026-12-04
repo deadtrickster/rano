@@ -42,6 +42,14 @@ impl Editor {
         let Some(l) = bs.lsp.as_mut() else {
             return false;
         };
+        // A client that cannot write gets no text built for it. `Buffer::text` is the
+        // document-sized cost this path exists to remove, and a server that has stopped
+        // but is not yet dropped would make it every tick. The flag and the span stay
+        // standing, so a live client still gets everything it missed.
+        if !l.can_send() {
+            bs.lsp_last_send = now;
+            return false;
+        }
         let rows = bs.buf.row_count();
         // A document ends with a newline unless its last row is the empty one that leaves:
         // its end is a line start, which is what every position in a didChange is.

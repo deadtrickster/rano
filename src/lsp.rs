@@ -1367,7 +1367,7 @@ impl LspClient {
 
     /// Whether a message to this server is worth writing: not before the handshake, and
     /// not after the reader has seen the process stop.
-    fn can_send(&self) -> bool {
+    pub(crate) fn can_send(&self) -> bool {
         self.initialized && self.server_gone().is_none()
     }
 

@@ -3709,6 +3709,36 @@ fn lsp_flush_debounce() {
     assert_eq!(ed.bs().lsp_last_send, now + Duration::from_millis(400));
 }
 
+/// A dead server with no span: the ordinary state after rust-analyzer stops on a large
+/// file. The whole-document path must not be rebuilt on every tick - that rebuild is the
+/// cost this branch exists to remove - while the flag and the span still survive so a
+/// server that comes back is owed the change.
+#[test]
+fn a_dead_server_with_no_span_backs_off_rather_than_rebuilding_every_tick() {
+    let p = "/tmp/rano_lsp_dead_nospan.rs";
+    let (mut ed, _asked, _answers) = lsp_ed("one\ntwo\nthree\n", p);
+    ed.bs().lsp.as_ref().unwrap().died_for_test("gone");
+    // An edit that cannot name its rows leaves no span, so only the whole document could
+    // go: the expensive path, and the one a server that cannot write must not be handed.
+    ed.edit_invalidate();
+    assert!(ed.bs().lsp_span.is_none(), "an unnamed edit leaves no span");
+    assert!(ed.bs().lsp_dirty, "and the buffer owes a change");
+
+    let t = Instant::now() + Duration::from_millis(400);
+    assert!(!ed.lsp_flush(t), "a server that cannot write takes nothing");
+    assert!(ed.bs().lsp_dirty, "the change is still owed");
+    assert_eq!(
+        ed.bs().lsp_last_send,
+        t,
+        "the retry clock moved, so the next tick is not a document rebuild"
+    );
+    assert!(
+        !ed.lsp_flush(t + Duration::from_millis(1)),
+        "the tick right after is held by the debounce, not by a rebuild"
+    );
+    assert!(ed.bs().lsp_dirty, "still owed through the backoff");
+}
+
 // ---- the didChange stream, applied to a copy, against the buffer ----
 
 /// A server's copy of the document, kept by applying the didChange params the editor

@@ -85,7 +85,7 @@ name table (`scripts/linguist-table.py`, not hand-edited).
 ### The terminal
 
 `src/term/terminal.rs` is raw mode, the alternate screen, the size, the row-diffing painter
-(`draw_buffer` `src/term/terminal.rs:378`) and the ~100 ms input read (`Terminal::events` `src/term/terminal.rs:314`).
+(`draw_buffer` `src/term/terminal.rs:405`) and the ~100 ms input read (`Terminal::events` `src/term/terminal.rs:356`).
 `src/term/decode.rs` reads bytes as events and stops at an incomplete tail; `src/term/event.rs` is
 what was pressed, not what it is bound to; `src/term/features.rs` decides the seven optional
 switches once, with `RANO_TERM_FEATURES` overriding either way; `src/term/proto.rs` decides which
@@ -192,10 +192,13 @@ One pass of `run`'s loop (`loop` at `src/main.rs:488`), in order:
  └─────────────────────────── back to 1 ───────────────────────────────────┘
 ```
 
-Input comes from `Terminal::events()` (`src/term/terminal.rs:314`), which reads what is available
-for at most about 100 ms. A pty that woke the poll dirties the frame without a key and the pass
-restarts at the top rather than paying that read (`src/main.rs:629-634`): polling only the tty left
-a shell's echo waiting for the idle timeout.
+Input comes from `Terminal::events()` (`src/term/terminal.rs:356`), which reads what is available
+for at most about 100 ms, and waits `ESC_WAIT` (`src/term/terminal.rs:120-123`) once when a read
+ends on the ESC of an escape sequence - a pty handing a frozen backlog over in small reads
+otherwise delivers that ESC as the Esc key and the report behind it as typed text. A pty that
+woke the poll dirties the frame without a key and the pass restarts at the top rather than paying
+that read (`src/main.rs:629-634`): polling only the tty left a shell's echo waiting for the idle
+timeout.
 
 What is polled is `Editor::tick` (`src/host.rs:20`), in this order: `load_poll`, the gutter's column
 count, `line_count_poll`, `diag_flush`, `tick_status`, `panel.tick_turn`, `lsp_poll`, `lsp_flush`,

@@ -144,8 +144,9 @@ enum Step {
 fn escape(b: &[u8], force: bool) -> Step {
     let esc = Step::Emit(Some(key(KeyCode::Esc, Mods::NONE)), 1);
     if b.len() == 1 {
-        // A lone ESC is Esc: every arrow key starts this way, and an Esc that waits for a
-        // disambiguating read arrives a frame late.
+        // A lone ESC is Esc: every arrow key starts this way. `Terminal::events` waits
+        // `ESC_WAIT` for the rest of a sequence before it decodes, so what arrives here alone
+        // is a key a person pressed rather than half a report.
         return esc;
     }
     match b[1] {

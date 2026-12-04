@@ -117,6 +117,11 @@ const READ_CHUNK: usize = 8192;
 /// A hard ceiling on the carry, so a paste that never closes cannot grow it without bound.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
 
+/// How long [`Terminal::events`] waits for the rest of a sequence whose ESC ended a read: long
+/// enough for a backlog a frozen pty hands over in pieces, short enough that a person's Esc
+/// costs nothing felt.
+const ESC_WAIT: std::time::Duration = std::time::Duration::from_millis(15);
+
 /// What one run wrote to the terminal. `rows` counts the `ESC[K` that begins each row rewrite
 /// — the quantity that destroys a selection, which is over drawn cells.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +161,42 @@ impl WriteStats {
             self.clears,
         )
     }
+}
+
+/// One [`Terminal::events`] round over any source: read until a read comes back short, then
+/// decode what `pending` holds and say how much of it was consumed. `wait` is asked at most
+/// once, for [`ESC_WAIT`], when the round ended on an ESC a sequence may be arriving behind.
+fn one_round(
+    src: &mut impl Read,
+    pending: &mut Vec<u8>,
+    wait: &mut dyn FnMut(std::time::Duration) -> bool,
+) -> (Vec<Event>, usize) {
+    let mut buf = [0u8; READ_CHUNK];
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                let more = n == buf.len() || (paste_open(pending) && pending.len() < MAX_PENDING);
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+    // A read boundary can fall right after the ESC of a sequence - a frozen pty hands its
+    // backlog over in small reads - and `decode_prefix` reads that lone ESC as the Esc key,
+    // typing the report behind it into the pane. One bounded wait decides which it was.
+    if pending.last() == Some(&0x1b)
+        && wait(ESC_WAIT)
+        && let Ok(n) = src.read(&mut buf)
+    {
+        pending.extend_from_slice(&buf[..n]);
+    }
+    if pending.is_empty() {
+        return (Vec::new(), 0);
+    }
+    decode_prefix(pending, pending.len() >= MAX_PENDING)
 }
 
 impl Terminal {
@@ -310,27 +351,13 @@ impl Terminal {
     /// Read whatever input is available, as events. Returns after at most ~100 ms of quiet.
     ///
     /// The loop continues while the last read filled the buffer or a paste is open; whatever
-    /// is left undecodable is carried, not dropped.
+    /// is left undecodable is carried, not dropped. A read that ends on the ESC of an escape
+    /// sequence waits [`ESC_WAIT`] once for the rest of it before anything is decoded.
     pub fn events(&self) -> Vec<Event> {
-        let mut buf = [0u8; READ_CHUNK];
         let mut pending = self.pending.borrow_mut();
         // Cleared first: a stale carry would be re-forwarded to the pane on the next read.
         self.last_raw.borrow_mut().clear();
-        while let Ok(n) = std::io::stdin().read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            pending.extend_from_slice(&buf[..n]);
-            let more = n == buf.len() || (paste_open(&pending) && pending.len() < MAX_PENDING);
-            if !more {
-                break;
-            }
-        }
-        if pending.is_empty() {
-            return Vec::new();
-        }
-        let force = pending.len() >= MAX_PENDING;
-        let (keys, used) = decode_prefix(&pending, force);
+        let (keys, used) = one_round(&mut std::io::stdin(), &mut pending, &mut |d| self.poll(d));
         // What the decoding consumed, before it is dropped. See [`Terminal::raw_input`].
         self.last_raw
             .borrow_mut()
@@ -758,6 +785,7 @@ pub fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::event::{KeyCode, KeyEvent, Mods, MouseEvent, MouseKind};
     use super::*;
 
     #[test]
@@ -1151,5 +1179,115 @@ mod tests {
         t.resume_into(&mut Vec::new());
         assert_eq!(t.progress.get(), Progress::Idle);
         assert!(t.title.borrow().is_empty());
+    }
+
+    /// The reads a pty hands over in pieces, scripted: one chunk per `read`, then EOF. A pty
+    /// cannot be made to split on cue, and the split is the whole subject here.
+    struct Reads {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl Reads {
+        fn new(chunks: &[&str]) -> Reads {
+            Reads {
+                chunks: chunks.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            }
+        }
+    }
+
+    impl Read for Reads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.pop_front() else {
+                return Ok(0);
+            };
+            assert!(
+                chunk.len() <= buf.len(),
+                "a chunk longer than a read is not a split"
+            );
+            buf[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    /// The operator's report: a frozen pty hands the backlog over in small reads, one of them
+    /// ending on the ESC of a mouse report, and the tail of the report landed in the composer.
+    #[test]
+    fn a_mouse_report_split_after_its_esc_is_one_mouse_event_and_no_esc() {
+        let mut src = Reads::new(&["\x1b", "[<65;40;12M"]);
+        let mut pending = Vec::new();
+        let mut waits = 0;
+        let mut seen = Vec::new();
+        // Two rounds, as `events` gets them: the split is a boundary between them, and what the
+        // first round did not decode the second must not type.
+        for _ in 0..2 {
+            let (keys, used) = one_round(&mut src, &mut pending, &mut |d| {
+                waits += 1;
+                d == ESC_WAIT
+            });
+            seen.extend(keys);
+            pending.drain(..used);
+        }
+        assert_eq!(
+            seen,
+            vec![Event::Mouse(MouseEvent {
+                kind: MouseKind::WheelDown,
+                x: 39,
+                y: 11,
+                mods: Mods::NONE,
+            })],
+            "one scroll, no Esc and nothing typed: {seen:?}"
+        );
+        assert_eq!(
+            waits, 1,
+            "one wait, and only for the ESC that ended the read"
+        );
+    }
+
+    /// The other half: a person's own Esc must still arrive as Esc, and it must not cost a
+    /// second round of reading to say so.
+    #[test]
+    fn a_lone_esc_with_nothing_behind_it_is_still_the_esc_key() {
+        let mut src = Reads::new(&["\x1b"]);
+        let mut pending = Vec::new();
+        let mut asked = None;
+        let (keys, used) = one_round(&mut src, &mut pending, &mut |d| {
+            asked = Some(d);
+            false
+        });
+        assert_eq!(asked, Some(ESC_WAIT), "a bounded wait, not an open one");
+        assert_eq!(keys, vec![Event::Key(KeyEvent::plain(KeyCode::Esc))]);
+        assert_eq!(used, 1);
+    }
+
+    /// One wait, not a loop: a report that needs a third read is carried, so the wait cannot
+    /// hold the frame past its bound.
+    #[test]
+    fn a_report_that_needs_a_third_read_is_carried_into_the_next_round() {
+        let mut src = Reads::new(&["\x1b", "[<65;40"]);
+        let mut pending = Vec::new();
+        let mut waits = 0;
+        let (keys, used) = one_round(&mut src, &mut pending, &mut |_| {
+            waits += 1;
+            true
+        });
+        assert_eq!(waits, 1);
+        assert!(keys.is_empty(), "half a report is not typed: {keys:?}");
+        assert_eq!(used, 0);
+        assert_eq!(pending.as_slice(), b"\x1b[<65;40");
+    }
+
+    /// Ordinary input is not waited for at all: the poll is for the ESC a sequence can hide
+    /// behind, and a keystroke that is not one pays nothing.
+    #[test]
+    fn ordinary_input_asks_no_wait_at_all() {
+        let mut src = Reads::new(&["x"]);
+        let mut pending = Vec::new();
+        let mut asked = 0;
+        let (keys, _) = one_round(&mut src, &mut pending, &mut |_| {
+            asked += 1;
+            true
+        });
+        assert_eq!(asked, 0);
+        assert_eq!(keys, vec![Event::Key(KeyEvent::char('x'))]);
     }
 }

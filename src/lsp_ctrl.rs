@@ -43,20 +43,23 @@ impl Editor {
             return false;
         };
         let rows = bs.buf.row_count();
+        // A document ends with a newline unless its last row is the empty one that leaves:
+        // its end is a line start, which is what every position in a didChange is.
+        let last_empty = bs
+            .buf
+            .row_opt(rows.saturating_sub(1))
+            .is_none_or(|r| r.is_empty());
+        let end = ((rows - usize::from(last_empty)) as u64, 0);
         let sent = match bs.lsp_span {
             Some(span) if l.wants_ranges() => {
-                let (lo, hi) = span.mid(rows);
-                // The text ends with a newline unless the last row is empty, so the
-                // document ends on the line after the last non-empty one: a line start,
-                // which is what every other position in a didChange is too.
-                let last_empty = bs
-                    .buf
-                    .row_opt(rows.saturating_sub(1))
-                    .is_none_or(|r| r.is_empty());
-                let end = ((rows - usize::from(last_empty)) as u64, 0);
-                l.change_span(lo, span.tail(), end, &span_text(&bs.buf, lo, hi))
+                let (lo, hi) = span.mid(rows, last_empty);
+                let text = span_text(&bs.buf, lo, hi);
+                match l.change_span(span, rows, last_empty, end, &text) {
+                    lsp::Change::NoRoom => l.change(&bs.buf.text()).went(),
+                    other => other.went(),
+                }
             }
-            _ => l.change(&bs.buf.text()),
+            _ => l.change(&bs.buf.text()).went(),
         };
         if sent {
             bs.lsp_dirty = false;

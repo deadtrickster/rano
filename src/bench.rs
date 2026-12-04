@@ -53,6 +53,101 @@ fn time<F: FnMut()>(n: usize, mut f: F) -> (f64, f64) {
     (med, p95)
 }
 
+/// What one keystroke's didChange costs to build and write: the whole document, which is
+/// what every send used to carry, against the span the edit named.
+#[test]
+#[ignore = "performance measurement; run explicitly with --ignored --nocapture"]
+fn bench_lsp_change_cost() {
+    use crate::lsp::DocSpan;
+
+    const ROWS: usize = 1_000_000;
+    let text: String = (0..ROWS)
+        .map(|i| format!("line {i} of a file nobody typed by hand\n"))
+        .collect();
+    let mut e = Editor::new(
+        Buffer::from_text(&text, None, crate::encoding::Encoding::Utf8),
+        config::Config::default(),
+    );
+    let rows = e.bs().buf.row_count();
+    assert_eq!(rows, ROWS, "the fixture");
+    let (mut client, written, _def, _tx) = crate::lsp::test_client("file:///t.rs");
+    client.opened_with(&text);
+    e.bs_mut().lsp = Some(client);
+
+    // One row edited in the middle: the span a keystroke leaves behind.
+    let row = rows / 2;
+    fn span_send(e: &mut Editor, rows: usize, row: usize) -> bool {
+        let mut s = DocSpan::synced(rows);
+        s.edit(row, 1, 1, rows);
+        {
+            let bs = e.bs_mut();
+            bs.lsp_span = Some(s);
+            bs.lsp_dirty = true;
+        }
+        e.lsp_push(Instant::now())
+    }
+    fn whole_send(e: &mut Editor) -> bool {
+        {
+            let bs = e.bs_mut();
+            bs.lsp_span = None;
+            bs.lsp_dirty = true;
+        }
+        e.lsp_push(Instant::now())
+    }
+    let (span_ns, whole_ns) = crate::timing::best_ratio(5, || {
+        let t = Instant::now();
+        assert!(span_send(&mut e, rows, row), "the span send went out");
+        let span = t.elapsed().as_nanos();
+        let t = Instant::now();
+        assert!(whole_send(&mut e), "the whole-document send went out");
+        let whole = t.elapsed().as_nanos();
+        // The test sink holds every byte written; a few whole documents would be most of
+        // the memory this measures through.
+        written.lock().unwrap().clear();
+        (span, whole)
+    });
+
+    // The text building alone, which is where the 24 ms was: `Buffer::text` walks every
+    // row and allocates one document-sized string; the span copies the rows it covers.
+    let (span_text_ns, whole_text_ns) = crate::timing::best_ratio(5, || {
+        let t = Instant::now();
+        let n = crate::lsp_ctrl::span_text(&e.bs().buf, row, row + 1).len();
+        std::hint::black_box(n);
+        let span = t.elapsed().as_nanos();
+        let t = Instant::now();
+        let n = e.bs().buf.text().len();
+        std::hint::black_box(n);
+        let whole = t.elapsed().as_nanos();
+        (span, whole)
+    });
+
+    let ratio = |a: u128, b: u128| a as f64 / (b as f64).max(f64::MIN_POSITIVE);
+    println!(
+        "\ndidChange, one row of {ROWS} changed: {} document, least of 5\n",
+        human(text.len() as u64)
+    );
+    println!(
+        "{:<28} {:>12} {:>12} {:>9}",
+        "", "span", "whole", "whole/span"
+    );
+    println!("{}", "-".repeat(64));
+    println!(
+        "{:<28} {:>12} {:>12} {:>8.1}x",
+        "build + write",
+        ms(span_ns as f64 / 1000.0),
+        ms(whole_ns as f64 / 1000.0),
+        ratio(whole_ns, span_ns)
+    );
+    println!(
+        "{:<28} {:>12} {:>12} {:>8.1}x",
+        "the text alone",
+        ms(span_text_ns as f64 / 1000.0),
+        ms(whole_text_ns as f64 / 1000.0),
+        ratio(whole_text_ns, span_text_ns)
+    );
+    println!();
+}
+
 fn ms(us: f64) -> String {
     if us >= 10_000.0 {
         format!("{:>8.2} ms", us / 1000.0)

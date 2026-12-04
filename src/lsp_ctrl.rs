@@ -12,20 +12,57 @@ use crate::lsp;
 use crate::syntax;
 
 impl Editor {
-    /// Send the pending didChange once the 300 ms debounce has elapsed; the flag
-    /// clears even with no client, so a later handshake never sends a stale change.
+    /// Send the pending didChange once the 300 ms debounce has elapsed; the flag clears even
+    /// with no client, so a later handshake never sends a stale change.
     pub(crate) fn lsp_flush(&mut self, now: Instant) -> bool {
         let bs = self.bs_mut();
         if !bs.lsp_dirty || now < bs.lsp_last_send + Duration::from_millis(300) {
             return false;
         }
-        let mut sent = false;
-        if let Some(l) = bs.lsp.as_mut() {
-            l.change(&bs.buf.text());
-            sent = true;
+        // No client and none on its way: there is nothing to send the change to, and a
+        // handshake says what the document is when it opens it.
+        if bs.lsp.is_none() && bs.lsp_starting.is_none() {
+            bs.lsp_dirty = false;
+            bs.lsp_last_send = now;
+            return false;
         }
-        bs.lsp_dirty = false;
-        bs.lsp_last_send = now;
+        self.lsp_push(now)
+    }
+
+    /// Push what the buffer owes its server: one range when the span says which rows
+    /// changed and the server takes ranges, else the whole document.
+    ///
+    /// A send that did not go out leaves the flag and the span standing. Clearing them
+    /// would leave the server holding a document that no later change ever corrects.
+    pub(crate) fn lsp_push(&mut self, now: Instant) -> bool {
+        let bs = self.bs_mut();
+        if !bs.lsp_dirty {
+            return false;
+        }
+        let Some(l) = bs.lsp.as_mut() else {
+            return false;
+        };
+        let rows = bs.buf.row_count();
+        let sent = match bs.lsp_span {
+            Some(span) if l.wants_ranges() => {
+                let (lo, hi) = span.mid(rows);
+                // The text ends with a newline unless the last row is empty, so the
+                // document ends on the line after the last non-empty one: a line start,
+                // which is what every other position in a didChange is too.
+                let last_empty = bs
+                    .buf
+                    .row_opt(rows.saturating_sub(1))
+                    .is_none_or(|r| r.is_empty());
+                let end = ((rows - usize::from(last_empty)) as u64, 0);
+                l.change_span(lo, span.tail(), end, &span_text(&bs.buf, lo, hi))
+            }
+            _ => l.change(&bs.buf.text()),
+        };
+        if sent {
+            bs.lsp_dirty = false;
+            bs.lsp_last_send = now;
+            bs.lsp_span = Some(lsp::DocSpan::synced(rows));
+        }
         sent
     }
 
@@ -99,6 +136,10 @@ impl Editor {
             _ => dir,
         };
         let text = bs.buf.text();
+        // What the didOpen carries is the document as it is, so nothing is owed: edits made
+        // from here widen the span, and the handshake's didOpen text is their baseline.
+        bs.lsp_span = Some(lsp::DocSpan::synced(bs.buf.row_count()));
+        bs.lsp_dirty = false;
         // Async handshake: `lsp_poll` adopts the client when the background
         // initialize finishes; dropping a stale receiver shuts it down.
         bs.lsp_starting = Some((
@@ -123,9 +164,12 @@ impl Editor {
             match rx.try_recv() {
                 Ok(Ok(client)) => {
                     if tag == started_for {
-                        // Catch-up: edits made during the handshake were only flagged.
                         let bs = self.bs_mut();
-                        bs.lsp_dirty = true;
+                        // Edits made during the handshake only widened the span, and a
+                        // flush in that window kept it: with no edit there is nothing to
+                        // send, because the didOpen carried the document.
+                        let rows = bs.buf.row_count();
+                        bs.lsp_dirty = bs.lsp_span.is_none_or(|s| !s.is_synced(rows));
                         bs.lsp = Some(client);
                     }
                     // Stale: dropping `client` here runs shutdown.
@@ -261,4 +305,26 @@ impl Editor {
             self.close_view();
         }
     }
+}
+
+/// The replacement text one ranged didChange carries: rows `[lo, hi)`, then the newline
+/// the range's end leaves behind - every range but one ending at the start of a line, and
+/// the last ending at the end of the document, which has a newline only if its last row
+/// is not empty.
+pub(crate) fn span_text(buf: &crate::buffer::Buffer, lo: usize, hi: usize) -> String {
+    let rows = buf.row_count();
+    let mut text = String::new();
+    for (i, row) in buf.rows_range(lo, hi).iter().enumerate() {
+        if i > 0 {
+            text.push('\n');
+        }
+        text.extend(row);
+    }
+    let last_nonempty = buf
+        .row_opt(rows.saturating_sub(1))
+        .is_some_and(|r| !r.is_empty());
+    if hi < rows || last_nonempty {
+        text.push('\n');
+    }
+    text
 }

@@ -105,8 +105,82 @@ pub struct LspClient {
     /// Where the server's copy of the document ends: the end of the last
     /// text sent (didOpen, then each didChange). See `did_change_params`.
     sent_end: (u64, u64),
+    /// What the server said it takes in a didChange, read once at initialize: the whole
+    /// document until it says otherwise. See [`sync_kind`].
+    sync: SyncKind,
     initialized: bool,
     pub lang: Lang,
+}
+
+/// What a server takes in a didChange: `textDocumentSync.change` narrowed to the two
+/// things rano can send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    /// The whole document in one range edit, whatever was edited.
+    Full,
+    /// One range covering just the rows that changed.
+    Incremental,
+}
+
+/// The rows of the document that differ from the copy a server holds: rows `[0, lo)` and
+/// the last `tail` rows say the same thing on both sides, so only the rows between them
+/// have to be sent.
+///
+/// A didChange is throttled, so several edits share one send: this is the union of them,
+/// widened edit by edit. It is not "the last edit" - one field holding that would send one
+/// edit and leave the server missing the others, which is the wrap table's old bug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocSpan {
+    lo: usize,
+    tail: usize,
+}
+
+impl DocSpan {
+    /// Nothing differs: a document just sent, or the text a didOpen carried.
+    pub fn synced(rows: usize) -> Self {
+        Self {
+            lo: rows,
+            tail: rows,
+        }
+    }
+
+    /// First row that differs.
+    pub fn lo(&self) -> usize {
+        self.lo
+    }
+
+    /// Rows at the end that do not differ.
+    pub fn tail(&self) -> usize {
+        self.tail
+    }
+
+    /// No row differs, in a document of `rows` rows.
+    pub fn is_synced(&self, rows: usize) -> bool {
+        self.lo >= rows && self.tail >= rows
+    }
+
+    /// The rows to send, in a document of `rows`: everything the two copies disagree on.
+    pub fn mid(&self, rows: usize) -> (usize, usize) {
+        let lo = self.lo.min(rows);
+        (lo, rows.saturating_sub(self.tail).max(lo))
+    }
+
+    /// Widen over an edit that rewrote `old` rows at `at` into `new` rows, the document
+    /// holding `rows` now. This is a `WrapEdit`'s claim, which the wrap table already takes
+    /// as given: a wrong one there is a wrong table, so it is no worse here.
+    pub fn edit(&mut self, at: usize, old: usize, new: usize, rows: usize) {
+        let before = (rows + old).saturating_sub(new);
+        // Rows above the edit stay where they were; rows below it move but say what they
+        // said, and only those that were already past the edit can stay at the end.
+        self.lo = self.lo.min(at);
+        self.tail = self.tail.min(before.saturating_sub(at.saturating_add(old)));
+        // A caller that named rows the document does not have is the only way past this,
+        // and the send it would produce lands past the end of the server's copy.
+        debug_assert!(
+            self.lo <= rows && self.tail <= rows,
+            "{self:?} of {rows} rows"
+        );
+    }
 }
 
 /// Resolve an LSP server binary: `PATH`, then the tool-manager directories a process does
@@ -836,20 +910,44 @@ fn text_end(text: &str) -> (u64, u64) {
     (last as u64, last_len)
 }
 
-/// The `didChange` params for a full-document sync: one range edit replacing the whole
-/// of the server's copy, from the start to where the last text sent ended. The range
-/// must describe the OLD document, or the server is left with an empty one.
-fn did_change_params(uri: &str, version: i32, old_end: (u64, u64), text: &str) -> Value {
+/// The `didChange` params: one range of the server's copy replaced by `text`. The range
+/// must describe the OLD document - the rows last sent, not the size of the new text - or
+/// the server is left holding a document nobody has.
+fn did_change_params(
+    uri: &str,
+    version: i32,
+    start: (u64, u64),
+    end: (u64, u64),
+    text: &str,
+) -> Value {
     json!({
         "textDocument": { "uri": uri, "version": version },
         "contentChanges": [{
             "range": {
-                "start": { "line": 0, "character": 0 },
-                "end": { "line": old_end.0, "character": old_end.1 }
+                "start": { "line": start.0, "character": start.1 },
+                "end": { "line": end.0, "character": end.1 }
             },
             "text": text
         }]
     })
+}
+
+/// The rows a document of this end has: its text is `lines` pieces and a trailing newline
+/// leaves one more, empty piece.
+fn rows_of_end(end: (u64, u64)) -> usize {
+    let trailing = u64::from(end.0 > 0 && end.1 == 0);
+    (end.0 + 1 - trailing) as usize
+}
+
+/// The `textDocumentSync` a server announced, as one of the two things rano can send. Both
+/// spellings are legal - a bare number and an object whose `change` is one - and anything
+/// missing or unreadable is full sync, which is what rano sent before it read this at all.
+fn sync_kind(initialize_result: &Value) -> SyncKind {
+    let sync = &initialize_result["capabilities"]["textDocumentSync"];
+    match sync.get("change").unwrap_or(sync).as_u64() {
+        Some(2) => SyncKind::Incremental,
+        _ => SyncKind::Full,
+    }
 }
 
 /// The `initialize` params. What we declare is what a server offers: a capability left
@@ -942,6 +1040,8 @@ impl LspClient {
             doc_path: Some(doc.to_path_buf()),
             doc_version: 1,
             sent_end: (0, 0),
+            // Until the initialize result says otherwise.
+            sync: SyncKind::Full,
             initialized: false,
             lang,
         };
@@ -1033,6 +1133,8 @@ impl LspClient {
         if result.get("capabilities").is_none() {
             return Err("LSP: malformed initialize response".into());
         }
+        // Before the didOpen, so the first change already knows what this server takes.
+        self.sync = sync_kind(&result);
         self.notify("initialized", json!({}));
 
         let uri = self.doc_uri.clone().unwrap();
@@ -1052,19 +1154,70 @@ impl LspClient {
         Ok(())
     }
 
-    /// Send a change. Servers may ask for full or incremental sync, and one range edit
-    /// replacing the whole document is valid for both (offsets are UTF-16 code units).
-    pub fn change(&mut self, text: &str) {
+    /// Send the whole document, as one range over the whole of the server's copy. Valid for
+    /// any server, and the only send for one that takes no ranges. False when nothing went
+    /// out, which leaves the caller's pending change standing.
+    pub fn change(&mut self, text: &str) -> bool {
+        let end = text_end(text);
+        self.change_range((0, 0), self.sent_end, end, text)
+    }
+
+    /// Send one range replacing rows of the server's copy with `text`: the first `lo` rows
+    /// and the last `tail` rows are the same on both sides, so the range runs from the
+    /// start of row `lo` to the start of row `sent rows - tail`. Every position here is a
+    /// line start, so no position encoding enters it.
+    pub fn change_span(&mut self, lo: usize, tail: usize, end: (u64, u64), text: &str) -> bool {
+        let sent_rows = rows_of_end(self.sent_end);
+        // The span only ever describes rows both copies have: one that does not fit is a
+        // caller that lost track, and a send from it would cut the server's copy short.
+        debug_assert!(
+            lo + tail <= sent_rows,
+            "rows {lo}+{tail} of {sent_rows} sent"
+        );
+        let stop = if tail == 0 {
+            // Nothing at the end survives, so the range ends where the copy does.
+            self.sent_end
+        } else {
+            (sent_rows.saturating_sub(tail) as u64, 0)
+        };
+        self.change_range((lo as u64, 0), stop, end, text)
+    }
+
+    /// The one place a didChange is written: the version moves only for a message the
+    /// server got, and so does `sent_end`.
+    fn change_range(
+        &mut self,
+        start: (u64, u64),
+        end: (u64, u64),
+        doc_end: (u64, u64),
+        text: &str,
+    ) -> bool {
         if !self.can_send() {
-            return;
+            return false;
         }
         let Some(uri) = self.doc_uri.clone() else {
-            return;
+            return false;
         };
-        self.doc_version += 1;
-        let params = did_change_params(&uri, self.doc_version, self.sent_end, text);
-        self.sent_end = text_end(text);
-        self.notify("textDocument/didChange", params);
+        let version = self.doc_version + 1;
+        let params = did_change_params(&uri, version, start, end, text);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": params
+        });
+        // A write that fails is a server that did not get the change: the version and the
+        // copy both stay where they were, so what is left to send stays pending.
+        if write_message(self.stdin.as_mut(), &msg).is_err() {
+            return false;
+        }
+        self.doc_version = version;
+        self.sent_end = doc_end;
+        true
+    }
+
+    /// Whether the server takes one range rather than the whole document.
+    pub fn wants_ranges(&self) -> bool {
+        self.sync == SyncKind::Incremental
     }
 
     /// Tell the server the document is gone. A shutdown alone leaves it holding a document
@@ -1319,6 +1472,7 @@ pub(crate) fn test_client(uri: &str) -> TestServer {
         doc_path: None,
         doc_version: 1,
         sent_end: (0, 0),
+        sync: SyncKind::Full,
         initialized: true,
         lang: Lang::Rust,
     };
@@ -1336,6 +1490,19 @@ impl LspClient {
         if let Ok(mut l) = self.state.log.lock() {
             l.record(line);
         }
+    }
+
+    /// The copy this client's server holds, as `handshake` leaves it, without a server to
+    /// speak to: a test that sends changes needs a document for them to be changes of.
+    pub(crate) fn opened_with(&mut self, text: &str) {
+        self.sent_end = text_end(text);
+        self.sync = SyncKind::Incremental;
+        self.initialized = true;
+    }
+
+    /// The same client, from a server that asked for the whole document each time.
+    pub(crate) fn full_sync_for_test(&mut self) {
+        self.sync = SyncKind::Full;
     }
 
     /// The death the reader thread would have recorded, for the editor's tests: a server
@@ -1659,7 +1826,7 @@ mod tests {
 
     #[test]
     fn did_change_params_replaces_the_old_document() {
-        let v = did_change_params("file:///t", 3, (0, 0), "abc\ndef\n");
+        let v = did_change_params("file:///t", 3, (0, 0), (0, 0), "abc\ndef\n");
         assert_eq!(v["textDocument"]["uri"], "file:///t");
         assert_eq!(v["textDocument"]["version"], 3);
         // The range is what the server HAS (here: an empty document opened
@@ -1669,6 +1836,165 @@ mod tests {
             json!({ "line": 0, "character": 0 })
         );
         assert_eq!(v["contentChanges"][0]["text"], "abc\ndef\n");
+    }
+
+    // ---- what a didChange carries, and how much of the document it is ----
+
+    #[test]
+    fn rows_of_an_end_count_the_row_not_the_trailing_line() {
+        // A document ending in a newline has one more piece than it has rows; one that
+        // does not has exactly as many.
+        assert_eq!(rows_of_end(text_end("")), 1);
+        assert_eq!(rows_of_end(text_end("a")), 1);
+        assert_eq!(rows_of_end(text_end("a\n")), 1);
+        assert_eq!(rows_of_end(text_end("a\nb")), 2);
+        assert_eq!(rows_of_end(text_end("a\nb\n")), 2);
+        assert_eq!(rows_of_end(text_end("a\n\n")), 2);
+        assert_eq!(rows_of_end(text_end("привет\n😀\n")), 2);
+    }
+
+    #[test]
+    fn a_span_is_the_union_of_the_edits_it_widened_over() {
+        // Three rows, then row 1 changes: rows 0 and 2 still agree.
+        let mut s = DocSpan::synced(3);
+        s.edit(1, 1, 1, 3);
+        assert_eq!((s.lo(), s.tail(), s.mid(3)), (1, 1, (1, 2)));
+        // Then row 2: the second edit does not replace the first, and the union is both.
+        s.edit(2, 1, 1, 3);
+        assert_eq!((s.lo(), s.tail(), s.mid(3)), (1, 0, (1, 3)));
+    }
+
+    #[test]
+    fn a_span_widens_for_an_edit_above_and_below_it() {
+        let mut s = DocSpan::synced(10);
+        s.edit(5, 1, 1, 10);
+        assert_eq!(s.mid(10), (5, 6));
+        // Above the span: the start moves up, the end does not.
+        s.edit(2, 1, 1, 10);
+        assert_eq!(s.mid(10), (2, 6));
+        // Below it: the end moves down, the start does not.
+        s.edit(8, 1, 1, 10);
+        assert_eq!(s.mid(10), (2, 9));
+    }
+
+    #[test]
+    fn a_split_row_grows_the_span_and_keeps_the_rows_below_it() {
+        let mut s = DocSpan::synced(4);
+        // Row 1 became two rows: 4 rows are 5, and rows 2 and 3 are still the last two.
+        s.edit(1, 1, 2, 5);
+        assert_eq!(s.mid(5), (1, 3));
+    }
+
+    #[test]
+    fn a_join_takes_the_row_it_swallowed_into_the_span() {
+        let mut s = DocSpan::synced(4);
+        // Rows 1 and 2 became one: 4 rows are 3, and only row 3 is left unchanged.
+        s.edit(1, 2, 1, 3);
+        assert_eq!(s.mid(3), (1, 2));
+    }
+
+    #[test]
+    fn an_edit_at_the_last_row_leaves_no_tail() {
+        let mut s = DocSpan::synced(4);
+        s.edit(3, 1, 1, 4);
+        assert_eq!((s.lo(), s.tail(), s.mid(4)), (3, 0, (3, 4)));
+    }
+
+    #[test]
+    fn a_send_of_a_span_stops_where_the_tail_begins() {
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("aa\nbb\ncc\ndd\n");
+        // Rows 1 and 2 change, row 3 does not: the range stops at the start of row 3.
+        assert!(client.change_span(1, 1, (3, 0), "BB\n"));
+        let v = sent_json(&written);
+        let range = &v[0]["params"]["contentChanges"][0]["range"];
+        assert_eq!(range["start"], json!({ "line": 1, "character": 0 }));
+        assert_eq!(range["end"], json!({ "line": 3, "character": 0 }));
+        assert_eq!(v[0]["params"]["textDocument"]["version"], 2);
+    }
+
+    #[test]
+    fn a_span_with_no_tail_ends_where_the_copy_does() {
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        // The server's copy ends mid-line, so the range must too.
+        client.opened_with("aa\nbb");
+        assert!(client.change_span(1, 0, (1, 1), "BB"));
+        let v = sent_json(&written);
+        let range = &v[0]["params"]["contentChanges"][0]["range"];
+        assert_eq!(range["start"], json!({ "line": 1, "character": 0 }));
+        assert_eq!(range["end"], json!({ "line": 1, "character": 2 }));
+    }
+
+    #[test]
+    fn a_change_the_server_never_got_leaves_the_version_alone() {
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("a\n");
+        // Not initialized: no message can go out.
+        client.initialized = false;
+        assert!(!client.change_span(0, 0, (0, 1), "b\n"));
+        assert!(!client.change("b\n"));
+        assert!(written.lock().unwrap().is_empty(), "nothing was sent");
+        client.initialized = true;
+        assert!(client.change("b\n"));
+        let v = sent_json(&written);
+        // The first version a server sees after its didOpen is 2, not 4.
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0]["params"]["textDocument"]["version"], 2);
+    }
+
+    #[test]
+    fn the_sync_a_server_announces_is_what_rano_sends() {
+        let kind = |caps: Value| sync_kind(&json!({ "capabilities": caps }));
+        // Both spellings, and the yes case for each.
+        assert_eq!(
+            kind(json!({ "textDocumentSync": 2 })),
+            SyncKind::Incremental
+        );
+        assert_eq!(
+            kind(json!({ "textDocumentSync": { "change": 2, "openClose": true } })),
+            SyncKind::Incremental
+        );
+        // Full sync, none, nothing said, and a shape nobody defined: the whole document,
+        // which is what rano sent before it read this at all.
+        assert_eq!(kind(json!({ "textDocumentSync": 1 })), SyncKind::Full);
+        assert_eq!(
+            kind(json!({ "textDocumentSync": { "change": 1 } })),
+            SyncKind::Full
+        );
+        assert_eq!(kind(json!({ "textDocumentSync": 0 })), SyncKind::Full);
+        assert_eq!(kind(json!({})), SyncKind::Full);
+        assert_eq!(
+            kind(json!({ "textDocumentSync": "incremental" })),
+            SyncKind::Full
+        );
+        // An encoding is not read: rano offers none, so UTF-16 is the default it gets, and
+        // every position a didChange carries is a line start where code units do not enter.
+        assert_eq!(
+            kind(json!({ "textDocumentSync": 2, "positionEncoding": "utf-16" })),
+            SyncKind::Incremental
+        );
+    }
+
+    /// The framed JSON of every message a test client wrote, in order.
+    fn sent_json(written: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
+        let bytes = written.lock().unwrap().clone();
+        let mut out = Vec::new();
+        let mut rest = &bytes[..];
+        while let Some(at) = rest.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&rest[..at]).to_string();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let body = &rest[at + 4..];
+            if body.len() < len {
+                break;
+            }
+            out.push(serde_json::from_slice(&body[..len]).expect("a framed message"));
+            rest = &body[len..];
+        }
+        out
     }
 
     /// The four capabilities rano has keys for must be in what it declares: a server
@@ -1854,6 +2180,7 @@ mod tests {
             doc_path: None,
             doc_version: 1,
             sent_end: (0, 0),
+            sync: SyncKind::Full,
             initialized: false,
             lang: Lang::Rust,
         }
@@ -2159,6 +2486,7 @@ mod tests {
             doc_path: Some(PathBuf::from("/tmp/x.rs")),
             doc_version: 1,
             sent_end: (0, 0),
+            sync: SyncKind::Full,
             initialized: false,
             lang: Lang::Rust,
         }

@@ -26,13 +26,11 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 ## LSP
 
-- `didChange` sends the whole document (`src/lsp.rs:1067`). Send ranges when the server allows.
-
 ### Completion junk on the repo path
 
 Typing `text.` in `src/prompt.rs` inside the rano checkout makes rust-analyzer return the
 path-fallback list (`self::`, `crate::`, locals). A copy of the repo at another path returns
-`str` members. Server-side and path-dependent. The retry and junk-parking (`src/editor.rs:1626`)
+`str` members. Server-side and path-dependent. The retry and junk-parking (`src/editor.rs:1633`)
 only work around it.
 
 - Diff the initialize/didOpen streams of a failing and a working run (`RANO_LSP_RAW`): `rootUri`,
@@ -102,10 +100,10 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   bytes" is not a thing UTF-8 can settle: a 2-byte lead byte is a combining mark as readily as a
   letter (`0xCC` against `0xC3`), and `is_wide_cp` takes a codepoint.
 - Undo stores whole rows: `UndoStep.before/after: Vec<Vec<char>>` (`src/editor.rs:71-77`), filled by
-  `begin_action` (`:1256`) and `current_after` (`:1358`). About 31 ms of a 33.5 ms keystroke on a
+  `begin_action` (`:1267`) and `current_after` (`:1369`). About 31 ms of a 33.5 ms keystroke on a
   20.9 MB single row. Store `(row, char_range, text)` deltas. `coalesce_kind` tests "both steps
   touched one row". Add a property test first: N random edits, undo all, byte-identical.
-- The wrap prefix (`src/bufstate.rs:78`) was re-summed from the edited row down on every edit in
+- The wrap prefix (`src/bufstate.rs:82`) was re-summed from the edited row down on every edit in
   `ensure_wrap_prefix` (`src/editor.rs:727`), on every keystroke. Done: `WrapPrefix`
   (`src/wrapidx.rs`) is a Fenwick tree over the per-row segment counts, so one edited row is a point
   update, and the total, the sum at a row and the row a visual row falls in are O(log rows). The
@@ -117,11 +115,6 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   (`src/editor.rs:1020-1024`). Undecided: accept with a status note, widen backwards until the
   first row parses without `ERROR`, or seed from a real parse once every mutation goes through
   `Buffer`.
-- LSP didChange rebuilds text from chars via `Buffer::text` (`src/buffer.rs:270`), ~24 ms at
-  30 MB: `src/lsp_ctrl.rs:24`, and the same send before a request at `src/editor.rs:1577`,
-  `:1796` and `src/picker.rs:121`. Open: what the server holds is not what the file holds, so a
-  correct minimal diff needs the last-sent text kept as a second document-sized copy - which
-  cuts against the principle above. `Buffer::pristine_bytes` answers the parse, not this.
 - `Buffer::pristine_bytes` (`src/buffer.rs:313`) refuses an edit, CRLF, a non-UTF-8 encoding and a
   docker log the loader unwrapped, but `modified` is the only in-buffer edit signal and two sites
   leave it false while the rows differ from the file: a plugin's `on_open` transform

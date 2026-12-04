@@ -111,17 +111,13 @@ impl Editor {
     pub(crate) fn find_usages(&mut self) {
         self.completion_close();
         let cur = self.bs().cursor;
+        // The position must match the server's view of the document.
+        self.lsp_push(Instant::now());
         let bs = self.bs_mut();
         let Some(l) = bs.lsp.as_mut() else {
             self.flash("No LSP server");
             return;
         };
-        // The position must match the server's view of the document.
-        if bs.lsp_dirty {
-            l.change(&bs.buf.text());
-            bs.lsp_dirty = false;
-            bs.lsp_last_send = Instant::now();
-        }
         let uri = l.doc_uri.clone().unwrap_or_default();
         let line = bs.buf.row_opt(cur.row).cloned().unwrap_or_default();
         let locs = match l.references(

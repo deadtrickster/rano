@@ -220,7 +220,7 @@ because a placeholder row is only filled from a terminal that already holds the 
 (`src/main.rs:582`). The panel's read mark is acked after the rows are on the glass, never on
 receipt (`src/main.rs:595-600`).
 
-The same block names the tab: `Editor::tab_title` (`src/editor.rs:3345`) is the buffer on screen -
+The same block names the tab: `Editor::tab_title` (`src/editor.rs:3350`) is the buffer on screen -
 the file's basename, the folder's own name for a folder, `untitled` for a scratch buffer - and
 `set_title` writes it only when that text changed, because an OSC 2 per frame is an escape sequence
 per frame and some terminals redraw the tab bar for one.
@@ -295,7 +295,7 @@ are non-blocking, the host puts their fds in the poll set, and `BottomTerm::feed
 (`src/bottomterm.rs:591`) drains them in `tick` so `yes` cannot freeze the frame. `LogTail::poll`
 (`src/logtail.rs:79`) and `logsearch::scan` (`src/logsearch.rs:68`) read on the calling thread. And
 `exec_ctrl::run_filter` (`src/exec_ctrl.rs:319`) blocks on purpose: it is gofmt-before-save with a
-5 s bound (`FORMAT_TIMEOUT` `src/editor.rs:4999`), not a keystroke path.
+5 s bound (`FORMAT_TIMEOUT` `src/editor.rs:5004`), not a keystroke path.
 
 ## Cargo features
 

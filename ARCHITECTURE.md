@@ -277,10 +277,10 @@ state is the `Arc<Mutex<…>>` a worker and the client that spawned it share.
 | exec stdin writer | `spawn_sh` (`src/exec.rs:83`) | the child's stdin | nothing |
 | exec pipe readers, two per job | `spawn_reader` (`src/exec.rs:153`) | stdout, stderr | byte chunks, drained by `try_finish`, which waits out `READER_GRACE` |
 | exec reaper | `impl Drop for ExecJob` (`src/exec.rs:240`) | `kill_group`, `waitpid` | nothing |
-| LSP reader | `spawn_reader` (`src/lsp.rs:822`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
-| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:466`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
-| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:1063`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
-| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1405`) | `exit`, `kill`, `wait` | nothing |
+| LSP reader | `spawn_reader` (`src/lsp.rs:852`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
+| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:496`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
+| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:1086`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
+| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1456`) | `exit`, `kill`, `wait` | nothing |
 | letibot reader | `Client::on` (`src/letibot.rs:710`), named `rano-letibot` | the daemon socket | `Frame`s drained by `try_frame` (`src/letibot.rs:926`) in `pump` |
 | server accept loop | `Server::start` (`src/server.rs:83`) | the unix socket | `Request`s applied at `src/main.rs:519` |
 | update check | `UpdateCheck::start` (`src/update_ctrl.rs:22`) | one HTTPS request | one value, polled by `update_poll` |

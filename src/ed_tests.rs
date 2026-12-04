@@ -3788,16 +3788,28 @@ impl Held {
         changes
     }
 
+    /// The invariant as a `Result`, for the property test: `check` is the same question
+    /// asked by a script, which can say which step it was.
+    fn held(&mut self, ed: &Editor) -> Result<(), String> {
+        self.catch_up();
+        if ed.bs().lsp_dirty {
+            return Ok(());
+        }
+        let now = ed.bs().buf.text();
+        if self.doc != now {
+            return Err(format!(
+                "server {:?} buffer {now:?}, after the range {:?} carrying {:?}",
+                self.doc, self.last_lines, self.last_text
+            ));
+        }
+        Ok(())
+    }
+
     /// The invariant, checked after anything that may have sent: with nothing pending the
     /// server's copy IS the buffer, and with something pending it may differ.
     fn check(&mut self, ed: &Editor) {
-        self.catch_up();
-        if !ed.bs().lsp_dirty {
-            assert_eq!(
-                self.doc,
-                ed.bs().buf.text(),
-                "the server holds another document"
-            );
+        if let Err(e) = self.held(ed) {
+            panic!("the server holds another document: {e}");
         }
     }
 }
@@ -3951,6 +3963,92 @@ fn the_text_one_range_carries_is_the_rows_and_the_newlines_around_them() {
     assert_eq!(crate::lsp_ctrl::span_text(&ends_empty, 0, 2), "ab\n");
     assert_eq!(crate::lsp_ctrl::span_text(&ends_empty, 1, 2), "");
     assert_eq!(crate::lsp_ctrl::span_text(&ends_empty, 2, 2), "");
+}
+
+#[test]
+fn a_send_after_a_blank_last_row_lands_where_the_server_is() {
+    // A one-line file opens as rows ["a"] and its copy ends at (1,0). Enter at the end of
+    // the line leaves ["a", ""] - the SAME text, two rows - and from then on the copy's
+    // line count and the buffer's row count differ by one. The span's `tail` counts buffer
+    // rows, so a range that subtracts it from the copy's rows lands a row early and inserts
+    // what it meant to replace.
+    let mut ed = test_ed("a");
+    let mut held = Held::opened(&mut ed, "a\n");
+    let now = Instant::now();
+    ed.bs_mut().cursor = Pos { row: 0, col: 1 };
+    ed.newline();
+    assert_eq!(ed.bs().buf.row_count(), 2, "the fixture leaves a blank row");
+    assert_eq!(ed.bs().buf.text(), "a\n", "the text did not change");
+    ed.lsp_push(now);
+    held.check(&ed);
+
+    // The first edit after it is where the two counts disagree.
+    ed.bs_mut().cursor = Pos { row: 0, col: 0 };
+    ed.insert_char('x');
+    ed.lsp_push(now + Duration::from_millis(1));
+    held.check(&ed);
+    assert_eq!(
+        held.doc, "xa\n",
+        "the copy grew a line instead of a character"
+    );
+}
+
+#[test]
+fn any_sequence_of_edits_leaves_the_server_the_document() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as Runner, TestCaseError, TestRunner};
+
+    // The scripted tests are shapes I thought of. This one is every shape: the empty last
+    // row, a join at the end, a row dropped, an undo, and a send after each of them.
+    fn an_op() -> impl Strategy<Value = u8> {
+        0u8..10
+    }
+
+    let mut runner = TestRunner::new(Runner {
+        cases: 200,
+        ..Runner::default()
+    });
+    runner
+        .run(&prop::collection::vec(an_op(), 1..40), |ops| {
+            let mut ed = test_ed("a\nb");
+            let doc = ed.bs().buf.text();
+            let mut held = Held::opened(&mut ed, &doc);
+            for op in ops {
+                let rows = ed.bs().buf.row_count();
+                let cur = ed.bs().cursor;
+                // A position the op can reach, from the op itself, so the sequence is the
+                // only thing driving it.
+                let row = (op as usize + cur.row) % rows.max(1);
+                let col = (op as usize % 3).min(ed.bs().buf.line_len(row));
+                ed.bs_mut().cursor = Pos { row, col };
+                match op % 8 {
+                    0 => ed.insert_char('x'),
+                    1 => ed.newline(),
+                    2 => ed.backspace(),
+                    3 => ed.delete_at(),
+                    4 => {
+                        // An edit the buffer took and no `WrapEdit` names: the whole
+                        // document is owed after it.
+                        ed.bs_mut().buf.insert_row(row, vec!['Z']);
+                        ed.edit_invalidate();
+                    }
+                    5 => ed.undo(),
+                    6 => ed.delete_at(),
+                    _ => {}
+                }
+                // A send on most steps and not on every third: the throttle is what makes
+                // several edits share one span, and a span carrying two edits is the shape a
+                // single "which row" field gets wrong.
+                if op % 3 != 0 {
+                    ed.lsp_push(Instant::now());
+                }
+                if let Err(e) = held.held(&ed) {
+                    return Err(TestCaseError::fail(format!("after op {op}: {e}")));
+                }
+            }
+            Ok(())
+        })
+        .expect("every sequence of edits leaves the server the document");
 }
 
 #[test]

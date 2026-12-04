@@ -122,6 +122,26 @@ pub enum SyncKind {
     Incremental,
 }
 
+/// What a `didChange` attempt came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Written: the server's copy is the document as of this change.
+    Sent,
+    /// Nothing went out, because there is no server to take it or the one there is has
+    /// gone. What was owed is still owed, and the caller keeps its flag and its span.
+    NotSent,
+    /// The rows do not fit the copy the server holds. The caller sends the whole document,
+    /// which fits anything.
+    NoRoom,
+}
+
+impl Change {
+    /// Whether the server has the document now.
+    pub fn went(self) -> bool {
+        self == Change::Sent
+    }
+}
+
 /// The rows of the document that differ from the copy a server holds: rows `[0, lo)` and
 /// the last `tail` rows say the same thing on both sides, so only the rows between them
 /// have to be sent.
@@ -160,9 +180,19 @@ impl DocSpan {
     }
 
     /// The rows to send, in a document of `rows`: everything the two copies disagree on.
-    pub fn mid(&self, rows: usize) -> (usize, usize) {
+    ///
+    /// `last_row_empty` is the document's last row being the blank one a trailing newline
+    /// leaves: then its text stops one line BEFORE its row count says, because that row has
+    /// no newline after it. A range that starts at the row count there would stand past the
+    /// end of the document, so it starts one row up instead - a row that agrees, sent again,
+    /// which is what deletes the copy's extra tail.
+    pub fn mid(&self, rows: usize, last_row_empty: bool) -> (usize, usize) {
         let lo = self.lo.min(rows);
-        (lo, rows.saturating_sub(self.tail).max(lo))
+        let hi = rows.saturating_sub(self.tail).max(lo);
+        if lo == hi && lo == rows && last_row_empty && lo > 0 {
+            return (lo - 1, hi);
+        }
+        (lo, hi)
     }
 
     /// Widen over an edit that rewrote `old` rows at `at` into `new` rows, the document
@@ -941,13 +971,6 @@ fn did_change_params(
     })
 }
 
-/// The rows a document of this end has: its text is `lines` pieces and a trailing newline
-/// leaves one more, empty piece.
-fn rows_of_end(end: (u64, u64)) -> usize {
-    let trailing = u64::from(end.0 > 0 && end.1 == 0);
-    (end.0 + 1 - trailing) as usize
-}
-
 /// The `textDocumentSync` a server announced, as one of the two things rano can send. Both
 /// spellings are legal - a bare number and an object whose `change` is one - and anything
 /// missing or unreadable is full sync, which is what rano sent before it read this at all.
@@ -1164,38 +1187,66 @@ impl LspClient {
     }
 
     /// Send the whole document, as one range over the whole of the server's copy. Valid for
-    /// any server, and the only send for one that takes no ranges. False when nothing went
-    /// out, which leaves the caller's pending change standing.
-    pub fn change(&mut self, text: &str) -> bool {
+    /// any server, and the only send for one that takes no ranges.
+    pub fn change(&mut self, text: &str) -> Change {
         let end = text_end(text);
-        self.change_range((0, 0), self.sent_end, end, text)
+        if self.change_range((0, 0), self.sent_end, end, text) {
+            Change::Sent
+        } else {
+            Change::NotSent
+        }
     }
 
-    /// Send one range replacing rows of the server's copy with `text`: the first `lo` rows
-    /// and the last `tail` rows are the same on both sides, so the range runs from the
-    /// start of row `lo` to the start of row `sent rows - tail`. Every position here is a
-    /// line start, so no position encoding enters it.
-    pub fn change_span(&mut self, lo: usize, tail: usize, end: (u64, u64), text: &str) -> bool {
-        let sent_rows = rows_of_end(self.sent_end);
-        // The span only ever describes rows both copies have: one that does not fit is a
-        // caller that lost track, and a send from it would cut the server's copy short.
-        debug_assert!(
-            lo + tail <= sent_rows,
-            "rows {lo}+{tail} of {sent_rows} sent"
-        );
-        let stop = if tail == 0 {
+    /// The range a span covers in the copy the server holds, or `None` when the span cannot
+    /// be laid on it.
+    ///
+    /// `rows` is the document's row count, and `last_row_empty` whether its last row is the
+    /// empty one a trailing newline leaves. The copy's LINE count is `sent_end`'s line plus
+    /// one, and it is not the document's row count: a document ending in a blank row is one
+    /// row longer than the same text without one, so a span measured in rows cannot be
+    /// subtracted from it without saying which row it ends on.
+    fn range_end(
+        &self,
+        span: DocSpan,
+        rows: usize,
+        last_row_empty: bool,
+    ) -> Option<((u64, u64), (u64, u64))> {
+        let lines = self.sent_end.0 as usize + 1;
+        let (lo, _) = span.mid(rows, last_row_empty);
+        let stop = if span.tail() == 0 {
             // Nothing at the end survives, so the range ends where the copy does.
             self.sent_end
         } else {
-            (sent_rows.saturating_sub(tail) as u64, 0)
+            // The rows both copies agree on begin this many lines before the end: the last
+            // `tail` rows, plus the empty line a trailing newline leaves.
+            let back = span.tail() + usize::from(!last_row_empty);
+            (lines.checked_sub(back)? as u64, 0)
         };
-        // A range that runs backwards would move a server's copy instead of replacing a
-        // part of it, and only a caller that lost track of the rows can produce one.
-        debug_assert!(
-            (stop.0, stop.1) >= (lo as u64, 0),
-            "range {lo}..{stop:?} of {sent_rows} sent rows"
-        );
-        self.change_range((lo as u64, 0), stop, end, text)
+        // A range whose start is past its end would move the copy instead of replacing a
+        // part of it, and only a caller that lost track of the rows can produce one. The
+        // whole document is the answer for it, in every build.
+        ((stop.0, stop.1) >= (lo as u64, 0)).then_some(((lo as u64, 0), stop))
+    }
+
+    /// Send the span as one range replacing rows of the server's copy with `text`, and
+    /// record that the document now ends at `end`. Every position in it is a line start, so
+    /// no position encoding enters.
+    pub fn change_span(
+        &mut self,
+        span: DocSpan,
+        rows: usize,
+        last_row_empty: bool,
+        end: (u64, u64),
+        text: &str,
+    ) -> Change {
+        let Some((start, stop)) = self.range_end(span, rows, last_row_empty) else {
+            return Change::NoRoom;
+        };
+        if self.change_range(start, stop, end, text) {
+            Change::Sent
+        } else {
+            Change::NotSent
+        }
     }
 
     /// The one place a didChange is written: the version moves only for a message the
@@ -1856,16 +1907,125 @@ mod tests {
     // ---- what a didChange carries, and how much of the document it is ----
 
     #[test]
-    fn rows_of_an_end_count_the_row_not_the_trailing_line() {
-        // A document ending in a newline has one more piece than it has rows; one that
-        // does not has exactly as many.
-        assert_eq!(rows_of_end(text_end("")), 1);
-        assert_eq!(rows_of_end(text_end("a")), 1);
-        assert_eq!(rows_of_end(text_end("a\n")), 1);
-        assert_eq!(rows_of_end(text_end("a\nb")), 2);
-        assert_eq!(rows_of_end(text_end("a\nb\n")), 2);
-        assert_eq!(rows_of_end(text_end("a\n\n")), 2);
-        assert_eq!(rows_of_end(text_end("привет\n😀\n")), 2);
+    fn an_empty_span_sends_no_text_and_deletes_the_rows_it_covers() {
+        // Rows `[lo, lo)` are the replacement for a last row the document dropped: the
+        // range runs from that row to the end of the server's copy and puts NOTHING there.
+        // A newline in this replacement is a blank line the server keeps for ever.
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("ab\ncd\n");
+        // Two rows, and the last went: `removed(1, 1)` names one row past the document.
+        let mut span = DocSpan::synced(2);
+        assert!(span.edit(1, 2, 1, 1));
+        assert_eq!(client.change_span(span, 1, false, (1, 0), ""), Change::Sent);
+        let v = sent_json(&written);
+        let change = &v[0]["params"]["contentChanges"][0];
+        assert_eq!(
+            change["range"]["start"],
+            json!({ "line": 1, "character": 0 })
+        );
+        assert_eq!(change["range"]["end"], json!({ "line": 2, "character": 0 }));
+        assert_eq!(change["text"], "", "an empty span sent text");
+    }
+
+    #[test]
+    fn a_send_of_a_span_stops_where_the_tail_begins() {
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("aa\nbb\ncc\ndd\n");
+        // Rows 1 and 2 differ, row 3 agrees: the range stops at the start of row 3.
+        let mut span = DocSpan::synced(4);
+        assert!(span.edit(1, 1, 1, 4));
+        assert!(span.edit(2, 1, 1, 4));
+        assert_eq!((span.lo(), span.tail()), (1, 1));
+        assert_eq!(
+            client.change_span(span, 4, false, (4, 0), "BB\nCC\n"),
+            Change::Sent
+        );
+        let v = sent_json(&written);
+        let range = &v[0]["params"]["contentChanges"][0]["range"];
+        assert_eq!(range["start"], json!({ "line": 1, "character": 0 }));
+        assert_eq!(range["end"], json!({ "line": 3, "character": 0 }));
+        assert_eq!(v[0]["params"]["textDocument"]["version"], 2);
+    }
+
+    #[test]
+    fn a_span_with_no_tail_ends_where_the_copy_does() {
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        // The server's copy ends mid-line, so the range must too.
+        client.opened_with("aa\nbb");
+        let mut span = DocSpan::synced(2);
+        assert!(span.edit(1, 1, 1, 2));
+        assert_eq!(span.tail(), 0, "the edit touched the last row");
+        assert_eq!(
+            client.change_span(span, 2, false, (1, 1), "BB"),
+            Change::Sent
+        );
+        let v = sent_json(&written);
+        let range = &v[0]["params"]["contentChanges"][0]["range"];
+        assert_eq!(range["start"], json!({ "line": 1, "character": 0 }));
+        assert_eq!(range["end"], json!({ "line": 1, "character": 2 }));
+    }
+
+    /// A copy whose last row is EMPTY has the same text as one without it and one line
+    /// fewer than its rows: the range has to stop a line earlier than a row count says.
+    #[test]
+    fn a_copy_ending_in_a_blank_row_stops_a_line_earlier() {
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        // "a\n" - lines ["a", ""] - serving a document of rows ["a", ""] that differs in
+        // row 0 and agrees on the blank last one.
+        client.opened_with("a\n");
+        let mut span = DocSpan::synced(2);
+        assert!(span.edit(0, 1, 1, 2));
+        assert_eq!((span.lo(), span.tail()), (0, 1));
+        assert_eq!(
+            client.change_span(span, 2, true, (1, 0), "xa\n"),
+            Change::Sent
+        );
+        let v = sent_json(&written);
+        let range = &v[0]["params"]["contentChanges"][0]["range"];
+        // Line 1, not line 0: the blank row both copies agree on is line 1 of the copy.
+        assert_eq!(range["start"], json!({ "line": 0, "character": 0 }));
+        assert_eq!(range["end"], json!({ "line": 1, "character": 0 }));
+    }
+
+    #[test]
+    fn a_span_that_does_not_fit_the_copy_is_refused_rather_than_sent() {
+        // An empty copy holds one line, so nothing of a two-row document can be kept; a
+        // range from row 1 to its end would run backwards, and a release build must not
+        // send that.
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("");
+        let mut span = DocSpan::synced(2);
+        assert!(span.edit(1, 1, 1, 2));
+        assert_eq!(
+            client.change_span(span, 2, false, (2, 0), "b\n"),
+            Change::NoRoom
+        );
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "a refused span was sent"
+        );
+    }
+
+    #[test]
+    fn a_change_the_server_never_got_leaves_the_version_alone() {
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("a\n");
+        // Not initialized: no message can go out.
+        client.initialized = false;
+        let mut span = DocSpan::synced(1);
+        assert!(span.edit(0, 1, 1, 1));
+        assert_eq!(
+            client.change_span(span, 1, false, (1, 0), "b\n"),
+            Change::NotSent
+        );
+        assert_eq!(client.change("b\n"), Change::NotSent);
+        assert!(written.lock().unwrap().is_empty(), "nothing was sent");
+        client.initialized = true;
+        assert_eq!(client.change("b\n"), Change::Sent);
+        let v = sent_json(&written);
+        // The first version a server sees after its didOpen is 2, not 4.
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0]["params"]["textDocument"]["version"], 2);
     }
 
     #[test]
@@ -1873,23 +2033,23 @@ mod tests {
         // Three rows, then row 1 changes: rows 0 and 2 still agree.
         let mut s = DocSpan::synced(3);
         assert!(s.edit(1, 1, 1, 3));
-        assert_eq!((s.lo(), s.tail(), s.mid(3)), (1, 1, (1, 2)));
+        assert_eq!((s.lo(), s.tail(), s.mid(3, false)), (1, 1, (1, 2)));
         // Then row 2: the second edit does not replace the first, and the union is both.
         assert!(s.edit(2, 1, 1, 3));
-        assert_eq!((s.lo(), s.tail(), s.mid(3)), (1, 0, (1, 3)));
+        assert_eq!((s.lo(), s.tail(), s.mid(3, false)), (1, 0, (1, 3)));
     }
 
     #[test]
     fn a_span_widens_for_an_edit_above_and_below_it() {
         let mut s = DocSpan::synced(10);
         assert!(s.edit(5, 1, 1, 10));
-        assert_eq!(s.mid(10), (5, 6));
+        assert_eq!(s.mid(10, false), (5, 6));
         // Above the span: the start moves up, the end does not.
         assert!(s.edit(2, 1, 1, 10));
-        assert_eq!(s.mid(10), (2, 6));
+        assert_eq!(s.mid(10, false), (2, 6));
         // Below it: the end moves down, the start does not.
         assert!(s.edit(8, 1, 1, 10));
-        assert_eq!(s.mid(10), (2, 9));
+        assert_eq!(s.mid(10, false), (2, 9));
     }
 
     #[test]
@@ -1897,7 +2057,7 @@ mod tests {
         let mut s = DocSpan::synced(4);
         // Row 1 became two rows: 4 rows are 5, and rows 2 and 3 are still the last two.
         assert!(s.edit(1, 1, 2, 5));
-        assert_eq!(s.mid(5), (1, 3));
+        assert_eq!(s.mid(5, false), (1, 3));
     }
 
     #[test]
@@ -1905,7 +2065,7 @@ mod tests {
         let mut s = DocSpan::synced(4);
         // Rows 1 and 2 became one: 4 rows are 3, and only row 3 is left unchanged.
         assert!(s.edit(1, 2, 1, 3));
-        assert_eq!(s.mid(3), (1, 2));
+        assert_eq!(s.mid(3, false), (1, 2));
     }
 
     #[test]
@@ -1916,7 +2076,7 @@ mod tests {
         // copy are what has to go - so `lo` lands on the row count and the mid is empty.
         let mut s = DocSpan::synced(2);
         assert!(s.edit(1, 2, 1, 1));
-        assert_eq!((s.lo(), s.tail(), s.mid(1)), (1, 0, (1, 1)));
+        assert_eq!((s.lo(), s.tail(), s.mid(1, false)), (1, 0, (1, 1)));
     }
 
     #[test]
@@ -1932,67 +2092,7 @@ mod tests {
     fn an_edit_at_the_last_row_leaves_no_tail() {
         let mut s = DocSpan::synced(4);
         assert!(s.edit(3, 1, 1, 4));
-        assert_eq!((s.lo(), s.tail(), s.mid(4)), (3, 0, (3, 4)));
-    }
-
-    #[test]
-    fn an_empty_span_sends_no_text_and_deletes_the_rows_it_covers() {
-        // Rows `[lo, lo)` are the replacement for a last row the document dropped: the
-        // range runs from that row to the end of the server's copy and puts NOTHING there.
-        // A newline in this replacement is a blank line the server keeps for ever.
-        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
-        client.opened_with("ab\ncd\n");
-        assert!(client.change_span(1, 0, (1, 0), ""));
-        let v = sent_json(&written);
-        let change = &v[0]["params"]["contentChanges"][0];
-        assert_eq!(
-            change["range"]["start"],
-            json!({ "line": 1, "character": 0 })
-        );
-        assert_eq!(change["range"]["end"], json!({ "line": 2, "character": 0 }));
-        assert_eq!(change["text"], "", "an empty span sent text");
-    }
-
-    #[test]
-    fn a_send_of_a_span_stops_where_the_tail_begins() {
-        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
-        client.opened_with("aa\nbb\ncc\ndd\n");
-        // Rows 1 and 2 change, row 3 does not: the range stops at the start of row 3.
-        assert!(client.change_span(1, 1, (3, 0), "BB\n"));
-        let v = sent_json(&written);
-        let range = &v[0]["params"]["contentChanges"][0]["range"];
-        assert_eq!(range["start"], json!({ "line": 1, "character": 0 }));
-        assert_eq!(range["end"], json!({ "line": 3, "character": 0 }));
-        assert_eq!(v[0]["params"]["textDocument"]["version"], 2);
-    }
-
-    #[test]
-    fn a_span_with_no_tail_ends_where_the_copy_does() {
-        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
-        // The server's copy ends mid-line, so the range must too.
-        client.opened_with("aa\nbb");
-        assert!(client.change_span(1, 0, (1, 1), "BB"));
-        let v = sent_json(&written);
-        let range = &v[0]["params"]["contentChanges"][0]["range"];
-        assert_eq!(range["start"], json!({ "line": 1, "character": 0 }));
-        assert_eq!(range["end"], json!({ "line": 1, "character": 2 }));
-    }
-
-    #[test]
-    fn a_change_the_server_never_got_leaves_the_version_alone() {
-        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
-        client.opened_with("a\n");
-        // Not initialized: no message can go out.
-        client.initialized = false;
-        assert!(!client.change_span(0, 0, (0, 1), "b\n"));
-        assert!(!client.change("b\n"));
-        assert!(written.lock().unwrap().is_empty(), "nothing was sent");
-        client.initialized = true;
-        assert!(client.change("b\n"));
-        let v = sent_json(&written);
-        // The first version a server sees after its didOpen is 2, not 4.
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0]["params"]["textDocument"]["version"], 2);
+        assert_eq!((s.lo(), s.tail(), s.mid(4, false)), (3, 0, (3, 4)));
     }
 
     #[test]

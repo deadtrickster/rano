@@ -584,6 +584,11 @@ fn run(
                 palette,
                 cursor.map(|(x, y)| (y as usize, x as usize)),
             );
+            // The tab follows the frame: the same `dirty` that says rows changed says the buffer
+            // may have, and `set_title` writes nothing when the words have not changed. The title
+            // stack pushed on enter is popped on leave, so the shell's own title comes back on
+            // the way out and across a `^Z`.
+            terminal.set_title(&ed.tab_title());
             dirty = false;
             // The read mark goes out after the rows are on the glass, never on receipt: a crash
             // costs a duplicate rather than a silence.

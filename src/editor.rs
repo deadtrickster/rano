@@ -3333,6 +3333,28 @@ impl Editor {
         }
     }
 
+    /// What the terminal's own tab should say: the thing on screen, then the program.
+    ///
+    /// Not [`Editor::title_text`], which is the bar drawn inside the window and wants the whole
+    /// path and the `[i/n]` of a buffer list. A tab is the only thing distinguishing fifty
+    /// terminals, so it says one name, and it says it even when the file has none.
+    ///
+    /// A folder names itself rather than the spelling that opened it: `rano .` is a folder like
+    /// any other, and a tab reading `.` names nothing. A view a provider answered names the path
+    /// it was asked about, which is the same answer.
+    pub fn tab_title(&self) -> String {
+        let bs = self.bs();
+        let what = match bs.buf.name.as_deref() {
+            Some(path) if bs.dir.is_some() => dir_name(path),
+            Some(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir_name(path)),
+            None => "untitled".to_string(),
+        };
+        format!("{what} · rano")
+    }
+
     /// Ask for a mode, opening on the one in effect: an editor that guesses
     /// must be able to be told it guessed wrong.
     pub fn start_setmode(&mut self) {
@@ -4925,6 +4947,16 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
                 .unwrap_or_else(|_| path.to_path_buf())
         }
     })
+}
+
+/// A folder's own name. `.` and `..` are spellings of a place and `file_name()` has no answer
+/// for either, so the place is asked first; a root, which has no name of its own, is said as the
+/// path that was given.
+fn dir_name(path: &Path) -> String {
+    canonical(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 pub(crate) fn refresh_syntax_diags(bs: &mut BufferState) {

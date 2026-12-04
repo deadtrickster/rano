@@ -5716,6 +5716,53 @@ fn f8_takes_a_line_after_the_name() {
     assert_eq!(ed.bs().cursor.row, 2);
 }
 
+/// The tab title is the thing on screen, so a tab in a stack of terminals says where you are.
+#[test]
+fn the_tab_title_names_what_is_on_screen() {
+    let d = temp_dir("title");
+    let a = d.0.join("alpha.txt");
+    let b = d.0.join("beta.txt");
+    fs::write(&a, "one\n").unwrap();
+    fs::write(&b, "two\n").unwrap();
+
+    let mut ed = test_ed("nothing named yet");
+    assert_eq!(ed.tab_title(), "untitled · rano");
+
+    ed.config.multibuffer = true;
+    assert!(ed.open_file(&a.display().to_string()));
+    assert_eq!(ed.tab_title(), "alpha.txt · rano");
+    assert!(ed.open_file(&b.display().to_string()));
+    assert_eq!(ed.tab_title(), "beta.txt · rano");
+
+    // A switch follows, by the key that switches: the tab is about what is on screen, not about
+    // what was opened last.
+    press(&mut ed, KeyCode::Char('<'), Mods::ALT);
+    assert_eq!(ed.tab_title(), "alpha.txt · rano");
+    press(&mut ed, KeyCode::Char('>'), Mods::ALT);
+    assert_eq!(ed.tab_title(), "beta.txt · rano");
+}
+
+/// `rano .` opened a folder like any other, so its tab says the folder's name and not the dot
+/// the shell passed - which is what left the terminal reading `rano .`.
+#[test]
+fn a_folder_titles_itself_and_not_the_spelling_that_opened_it() {
+    let d = temp_dir("title_dir");
+    fs::write(d.0.join("one.txt"), "x").unwrap();
+    let mut ed = test_ed("");
+    assert!(ed.open_file(&d.0.display().to_string()));
+    let name = d.0.file_name().unwrap().to_string_lossy().to_string();
+    assert_eq!(ed.tab_title(), format!("{name} · rano"));
+
+    let cwd = std::env::current_dir().unwrap();
+    let mut ed = test_ed("");
+    assert!(ed.open_dir(std::path::Path::new(".")));
+    assert_eq!(
+        ed.tab_title(),
+        format!("{} · rano", cwd.file_name().unwrap().to_string_lossy()),
+        "a dot is a spelling of a place, and a tab names the place"
+    );
+}
+
 #[test]
 fn m_s_sends_the_file_the_cursor_and_the_selection() {
     use std::cell::RefCell;

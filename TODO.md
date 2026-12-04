@@ -125,13 +125,13 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
 - `Buffer::pristine_bytes` (`src/buffer.rs:313`) refuses an edit, CRLF, a non-UTF-8 encoding and a
   docker log the loader unwrapped, but `modified` is the only in-buffer edit signal and two sites
   leave it false while the rows differ from the file: a plugin's `on_open` transform
-  (`src/editor.rs:4296`, `set_rows` with `disk` still set, and
+  (`src/editor.rs:4318`, `set_rows` with `disk` still set, and
   `opening_a_file_runs_the_open_hook` (`ed_tests.rs:1717`) rewrites text through a wat hook) and
-  the quit prompt's `n` (`src/editor.rs:4545`, `answer_save` clears the flag without reverting the
+  the quit prompt's `n` (`src/editor.rs:4567`, `answer_save` clears the flag without reverting the
   rows). Both want one `Buffer` bool - the rows are a reading of the file, not its bytes.
   `DiskStamp` is `(mtime, len)` (`src/buffer.rs:11`), so a same-length rewrite inside the mtime
   granularity is undetectable, as it is in `changed_on_disk`
-  (`src/editor.rs:3473`).
+  (`src/editor.rs:3495`).
 
 After the swap:
 

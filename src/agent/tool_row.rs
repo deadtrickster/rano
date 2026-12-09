@@ -159,7 +159,13 @@ impl ToolRow {
         let bad = !matches!(self.outcome, Outcome::Ok);
         // A tool's own prose is read for `code` spans; a command's output and a file's text are not.
         let is_prose = !matches!(Verb::of(&self.name), Verb::Run | Verb::Read);
-        let mark = if self.fold.is_open() { "▾" } else { "▸" };
+        // An open window reads as an open row's arrow, without touching `fold`: the layout follows
+        // the fold, the glyph follows whatever is showing.
+        let mark = if self.fold.is_open() || self.window.is_some() {
+            "▾"
+        } else {
+            "▸"
+        };
         // The verb and the target are the two words a person scans a settled call for; the id takes
         // their place only when the target is not known.
         let verb_kind = Verb::of(&self.name);
@@ -785,6 +791,21 @@ mod tests {
         assert!(end.len() > 5, "the last page is one line: {end:?}");
         r.window = Some(max - 1);
         assert_ne!(shown(&r).last(), end.last(), "Up did not move");
+    }
+
+    /// The arrow follows an open window, not just the fold: a clicked row says `▾` while its
+    /// payload window is showing, with the layout still folded.
+    #[test]
+    fn an_open_window_draws_the_open_arrow_without_unfolding() {
+        let mut r = ToolRow::new("bash", "c0", Outcome::Ok, numbered(40, "line"));
+        assert!(
+            plain(&r.lines(100))[0].contains("▸"),
+            "a folded row with no window opens with the closed arrow"
+        );
+        r.window = Some(0);
+        let head = plain(&r.lines(100))[0].clone();
+        assert!(head.contains("▾"), "the open window did not draw ▾: {head}");
+        assert!(!head.contains("▸"), "both arrows on one row: {head}");
     }
 
     /// The envelope's markers never show, and a document of a reason folds to its gist with the verb

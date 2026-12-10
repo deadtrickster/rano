@@ -2007,6 +2007,27 @@ mod tests {
     }
 
     #[test]
+    fn a_span_whose_tail_outruns_the_copy_is_refused_rather_than_sent() {
+        // The other arm from the test above: there the range started past its own end, here
+        // the tail claims a row the one-line copy does not have. `checked_sub` answers None;
+        // `saturating_sub` would make a (0,0) stop that compares equal to a (0,0) start and
+        // go out as an empty range the server applies to text nobody looked at.
+        let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
+        client.opened_with("");
+        let mut span = DocSpan::synced(1);
+        assert!(span.edit(0, 0, 0, 1), "the fixture's edit");
+        assert_eq!((span.lo(), span.tail()), (0, 1), "the fixture's span");
+        assert_eq!(
+            client.change_span(span, 1, false, (1, 0), "x\n"),
+            Change::NoRoom
+        );
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "a refused span was sent"
+        );
+    }
+
+    #[test]
     fn a_change_the_server_never_got_leaves_the_version_alone() {
         let (mut client, written, _def, _tx) = super::test_client("file:///t.rs");
         client.opened_with("a\n");

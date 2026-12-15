@@ -55,6 +55,12 @@ pub enum Block {
         /// Ragged by construction: what the model wrote is what is shown.
         rows: Vec<Vec<Vec<Run>>>,
     },
+    /// Raw HTML, kept as the lines it was written on. There is no inline
+    /// structure to project out of it, and treating it as a paragraph joins the
+    /// lines and re-wraps the result.
+    Html {
+        lines: Vec<String>,
+    },
     Rule,
 }
 
@@ -129,6 +135,7 @@ impl Block {
             Block::Table { head, rows, .. } => {
                 format!("table · {} × {}", rows.len(), head.len())
             }
+            Block::Html { lines } => lines.first().cloned().unwrap_or_default(),
             Block::Rule => "───".into(),
         }
     }
@@ -998,6 +1005,18 @@ fn block_of(node: &Node, src: &str, spans: &[Span]) -> Option<Block> {
         "list" => Some(list_block(node, src, spans)),
         "pipe_table" => Some(table_block(node, src, spans)),
         "thematic_break" => Some(Block::Rule),
+        // Raw HTML keeps the lines it was written on. As a paragraph its lines
+        // are joined and re-wrapped, which is what turned a `<picture>` written
+        // as four lines into one run of prose broken in the middle of a URL.
+        "html_block" => {
+            let text = slice(src, node.start, node.end)?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(Block::Html {
+                lines: text.lines().map(|l| l.trim_end().to_string()).collect(),
+            })
+        }
         // Raw HTML and anything the grammar grew that this projection does not know:
         // shown as the text it is rather than dropped. A head that silently loses a
         // block is worse than one that shows it unstyled.
@@ -3105,6 +3124,12 @@ mod a_stale_range_is_not_a_crash {
                 Block::Table { head, rows, .. } => {
                     for l in head.iter().chain(rows.iter().flatten()) {
                         out.push_str(&runs_text(l));
+                        out.push('\n');
+                    }
+                }
+                Block::Html { lines } => {
+                    for l in lines {
+                        out.push_str(l);
                         out.push('\n');
                     }
                 }

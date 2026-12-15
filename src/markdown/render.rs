@@ -461,6 +461,14 @@ fn render_block_with(b: &Block, width: usize, code: Option<&mut CodePaint>) -> V
         })
         .collect(),
         Block::Table { head, align, rows } => table_lines(head, align, rows, w),
+        // Markup, not prose. Each source line is wrapped on its own, so a tag
+        // per line stays a tag per line; a line too long for the width breaks at
+        // the spaces between attributes rather than inside a URL.
+        Block::Html { lines } => lines
+            .iter()
+            .flat_map(|l| wrap(&[span(l.as_str(), Role::Plain)], w))
+            .map(Line::new)
+            .collect(),
         Block::Rule => vec![faint("─".repeat(w.min(60)))],
     }
 }

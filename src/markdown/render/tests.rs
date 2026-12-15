@@ -245,6 +245,44 @@ fn a_whole_document_has_one_blank_row_between_blocks() {
     assert_eq!(render_blocks(md.blocks(), 72, &opts()), lines);
 }
 
+mod html {
+    //! Raw HTML had no block of its own: `html_block` fell to the catch-all in
+    //! `block_of`, which builds a `Block::Paragraph`, and a paragraph joins its
+    //! lines and re-wraps the result. A `<picture>` written as four lines came
+    //! out as one run of prose, broken in the middle of a URL. Reported on a
+    //! README.
+
+    use super::*;
+    use crate::markdown::parse::Block;
+
+    /// The block from the README that reported this, with the hosts shortened so
+    /// the test is about the join rather than about a 90-character URL.
+    const PICTURE: &str = "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"a-dark.svg\">\n  <img src=\"a-light.png\" width=\"800\" height=\"167\">\n</picture>\n";
+
+    fn rows(src: &str, width: usize) -> Vec<String> {
+        text(&render(src, width))
+    }
+
+    #[test]
+    fn a_raw_html_block_keeps_its_source_lines() {
+        let r = rows(PICTURE, 200);
+        assert_eq!(r.len(), 4, "{r:#?}");
+        assert!(r[0].starts_with("<picture>"), "{r:#?}");
+        assert!(r[1].contains("<source") && !r[1].contains("<img"), "{r:#?}");
+        assert!(r[2].contains("<img") && !r[2].contains("<source"), "{r:#?}");
+        assert!(r[3].starts_with("</picture>"), "{r:#?}");
+    }
+
+    #[test]
+    fn an_html_block_is_a_block_of_its_own() {
+        let blocks = lex(PICTURE);
+        assert!(
+            matches!(blocks.first(), Some(Block::Html { .. })),
+            "{blocks:#?}"
+        );
+    }
+}
+
 mod tables {
     //! The table a real session reported as broken: a GFM table had no block
     //! of its own, so it lexed as a paragraph and wrapped as prose.

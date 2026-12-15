@@ -336,17 +336,40 @@ pub fn lex(s: &str) -> Vec<Block> {
     parse_standalone(s, &mut bytes, &mut calls)
 }
 
+/// One image a document names.
+///
+/// `fallback` is the `<img>`'s own `src` when an HTML `<source>` won instead: a browser that
+/// cannot decode what a `<source>` named draws the `<img>`, and a reader with no converter for
+/// an `.avif` needs that same second chance. A markdown reference has none.
+#[derive(Debug, Clone)]
+pub struct ImageRef {
+    pub alt: String,
+    pub target: String,
+    pub fallback: Option<String>,
+}
+
 /// The images a document names — `![alt](target)` — as `(alt, target)`, in
 /// order; the rendered rows carry only the alt text. Local targets only:
 /// neither renderer reaches the network.
 pub fn images(text: &str) -> Vec<(String, String)> {
+    markdown_refs(text)
+        .into_iter()
+        .map(|(_, r)| (r.alt, r.target))
+        .collect()
+}
+
+/// [`images`] with the byte offset each reference starts at, so they can be laid among the
+/// ones an HTML block names without losing the order the document has them in.
+fn markdown_refs(text: &str) -> Vec<(usize, ImageRef)> {
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("![") {
-        rest = &rest[at + 2..];
+    let mut base = 0;
+    while let Some(at) = text[base..].find("![") {
+        let start = base + at;
+        let mut rest = &text[start + 2..];
         let Some(close) = rest.find("](") else { break };
         // The alt text is one line; a `![` whose `](` is paragraphs away is not an image.
         if rest[..close].contains('\n') {
+            base = start + 2;
             continue;
         }
         let alt = rest[..close].trim().to_string();
@@ -356,14 +379,47 @@ pub fn images(text: &str) -> Vec<(String, String)> {
         let target = rest[..end].split(" \"").next().unwrap_or("").trim();
         let target = target.trim_start_matches('<').trim_end_matches('>');
         if !target.is_empty() && !target.contains("://") && !target.contains('\n') {
-            out.push((alt, target.to_string()));
+            out.push((
+                start,
+                ImageRef {
+                    alt,
+                    target: target.to_string(),
+                    fallback: None,
+                },
+            ));
         }
-        rest = &rest[end + 1..];
+        base = start + 2 + close + 2 + end + 1;
     }
     out
 }
 
-/// The images an HTML block names, as `(alt, target)` in document order: the `<img>` a
+/// Every image the document names, in the order it names them: `![alt](path)` and the
+/// `<img>`/`<picture>` of raw HTML alike, by the background the terminal reported.
+///
+/// Order is not cosmetic. The preview splices each picture under the row that shows its
+/// reference with a cursor that only moves forward, so a list out of document order hangs the
+/// banner at the bottom of the page instead of under its markup.
+pub fn image_refs(text: &str, light: bool) -> Vec<ImageRef> {
+    let md = markdown_refs(text);
+    let html = html_image_refs(text, light);
+    let mut out = Vec::with_capacity(md.len() + html.len());
+    let (mut i, mut j) = (0, 0);
+    while i < md.len() && j < html.len() {
+        if md[i].0 <= html[j].0 {
+            out.push(md[i].1.clone());
+            i += 1;
+        } else {
+            out.push(html[j].1.clone());
+            j += 1;
+        }
+    }
+    out.extend(md[i..].iter().map(|(_, r)| r.clone()));
+    out.extend(html[j..].iter().map(|(_, r)| r.clone()));
+    out
+}
+
+/// The images an HTML block names, each with the byte offset its `<img>` ends at, in
+/// document order: the `<img>` a
 /// `<picture>` ends with, or the `<source>` beside it whose `media` asks for the scheme this
 /// terminal reported. `light` is the OSC 11 answer the palette is chosen from
 /// ([`crate::style::Palette::Light`]), so the choice is the reader's own background making it,
@@ -371,7 +427,7 @@ pub fn images(text: &str) -> Vec<(String, String)> {
 ///
 /// Unlike [`images`], a URL target is returned: whether to fetch one is the caller's policy,
 /// not the reader's.
-pub fn html_images(text: &str, light: bool) -> Vec<(String, String)> {
+fn html_image_refs(text: &str, light: bool) -> Vec<(usize, ImageRef)> {
     let mut out = Vec::new();
     // The candidates seen since the last `<img>`. A `<picture>` writes its `<source>`s first
     // and the `<img>` last, and the first candidate whose `media` fits is the image the
@@ -379,7 +435,11 @@ pub fn html_images(text: &str, light: bool) -> Vec<(String, String)> {
     // no `<img>` draws nothing, which is what a browser does too.
     let mut pending: Vec<String> = Vec::new();
     let mut rest = text;
+    // Where `rest` begins in `text`: the offset is what interleaves these with the markdown
+    // references, and `after` is a suffix of `rest`, so the consumed prefix is the difference.
+    let mut base = 0;
     while let Some((name, attrs, after)) = next_tag(rest) {
+        let at = base + rest.len() - after.len();
         match name.as_str() {
             // Only a `srcset` makes a `<source>` a picture candidate: a `<video>`'s carries
             // `src` and names a video, which is not something this draws.
@@ -393,18 +453,31 @@ pub fn html_images(text: &str, light: bool) -> Vec<(String, String)> {
                 }
             }
             "img" => {
-                let chosen = pending.first().cloned().or_else(|| {
-                    attr(attrs, "src")
-                        .or_else(|| attr(attrs, "srcset").and_then(|s| srcset_first(&s)))
-                });
+                let own = attr(attrs, "src")
+                    .or_else(|| attr(attrs, "srcset").and_then(|s| srcset_first(&s)));
+                let chosen = pending.first().cloned();
+                // What the browser would draw if it cannot decode the winner: the `<img>`'s
+                // own `src`, kept for the reader to try when this machine cannot.
+                let fallback = match (&chosen, &own) {
+                    (Some(c), Some(o)) if c != o => Some(o.clone()),
+                    _ => None,
+                };
                 pending.clear();
-                if let Some(target) = chosen.filter(|t| !t.is_empty()) {
-                    out.push((attr(attrs, "alt").unwrap_or_default(), target));
+                if let Some(target) = chosen.or(own).filter(|t| !t.is_empty()) {
+                    out.push((
+                        at,
+                        ImageRef {
+                            alt: attr(attrs, "alt").unwrap_or_default(),
+                            target,
+                            fallback,
+                        },
+                    ));
                 }
             }
             _ => {}
         }
         rest = after;
+        base = at;
     }
     out
 }
@@ -1881,16 +1954,32 @@ mod tests {
         assert_eq!(images("![unclosed](s.png"), Vec::new());
     }
 
+    /// The `(alt, target)` an HTML block names, without the offsets the merge works with.
+    fn html_targets(text: &str, light: bool) -> Vec<(String, String)> {
+        html_image_refs(text, light)
+            .into_iter()
+            .map(|(_, r)| (r.alt, r.target))
+            .collect()
+    }
+
+    /// Every image a document names, by target, in the order it names them.
+    fn refs(text: &str, light: bool) -> Vec<String> {
+        image_refs(text, light)
+            .into_iter()
+            .map(|r| r.target)
+            .collect()
+    }
+
     #[test]
     fn a_picture_picks_the_candidate_that_matches_the_terminals_scheme() {
         const PICTURE: &str = "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"a-dark.svg\">\n  <img src=\"a-light.png\" width=\"800\" height=\"167\">\n</picture>\n";
         assert_eq!(
-            html_images(PICTURE, false),
+            html_targets(PICTURE, false),
             vec![(String::new(), "a-dark.svg".to_string())],
             "a dark terminal takes the dark source"
         );
         assert_eq!(
-            html_images(PICTURE, true),
+            html_targets(PICTURE, true),
             vec![(String::new(), "a-light.png".to_string())],
             "a light terminal takes the img, which is the picture's own fallback"
         );
@@ -1901,7 +1990,7 @@ mod tests {
         const ONE: &str = "<picture>\n  <source srcset=\"either.svg 1x, either2x.svg 2x\">\n  <img src=\"fallback.png\">\n</picture>\n";
         for light in [false, true] {
             assert_eq!(
-                html_images(ONE, light),
+                html_targets(ONE, light),
                 vec![(String::new(), "either.svg".to_string())],
                 "the first candidate of a srcset, light {light}"
             );
@@ -1911,7 +2000,7 @@ mod tests {
     #[test]
     fn a_bare_img_is_an_image_and_a_videos_source_is_not() {
         assert_eq!(
-            html_images(
+            html_targets(
                 "<p>text</p>\n<img src=\"logo.png\" alt=\"the logo\">\n",
                 false
             ),
@@ -1919,7 +2008,7 @@ mod tests {
         );
         // A `<video>`'s `<source>` names a video: it carries `src`, never `srcset`.
         assert_eq!(
-            html_images(
+            html_targets(
                 "<video><source src=\"clip.mp4\" type=\"video/mp4\"></video>\n",
                 false
             ),
@@ -1930,9 +2019,44 @@ mod tests {
     #[test]
     fn a_remote_target_is_read_because_fetching_is_the_callers_policy() {
         assert_eq!(
-            html_images("<img src=\"https://raw.example.com/a/b.png\">", false),
+            html_targets("<img src=\"https://raw.example.com/a/b.png\">", false),
             vec![(String::new(), "https://raw.example.com/a/b.png".to_string())]
         );
+    }
+
+    #[test]
+    fn a_picture_and_a_markdown_image_stay_in_the_order_the_document_has_them() {
+        // The preview splices each picture under the row that shows it, with a cursor that
+        // only moves forward: a banner listed after a screenshot is drawn under it.
+        const BANNER_FIRST: &str = "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"banner-dark.svg\">\n  <img src=\"banner-light.png\">\n</picture>\n\n# Title\n\n![shot](shot.png)\n";
+        assert_eq!(
+            refs(BANNER_FIRST, false),
+            vec!["banner-dark.svg".to_string(), "shot.png".to_string()]
+        );
+        const MARKDOWN_FIRST: &str = "![shot](shot.png)\n\n<img src=\"logo.png\">\n";
+        assert_eq!(
+            refs(MARKDOWN_FIRST, false),
+            vec!["shot.png".to_string(), "logo.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_winning_source_keeps_the_imgs_src_as_its_fallback() {
+        // A browser that cannot decode the `<source>` it picked draws the `<img>`. The reader
+        // needs the same second try, because an `.avif` may have no converter on the machine.
+        const PICTURE: &str = "<picture>\n  <source srcset=\"banner.avif\">\n  <img src=\"banner.png\">\n</picture>\n";
+        let one = image_refs(PICTURE, false);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].target, "banner.avif");
+        assert_eq!(one[0].fallback.as_deref(), Some("banner.png"));
+        // A bare `<img>` has nothing else to try, and a `<source>` naming the same file as
+        // the `<img>` is not a second chance.
+        assert_eq!(
+            image_refs("<img src=\"logo.png\">", false)[0].fallback,
+            None
+        );
+        const SAME: &str = "<picture><source srcset=\"a.png\"><img src=\"a.png\"></picture>";
+        assert_eq!(image_refs(SAME, false)[0].fallback, None);
     }
 
     #[test]

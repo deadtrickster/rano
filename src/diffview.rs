@@ -577,8 +577,10 @@ impl Editor {
         }
     }
 
-    /// The document's `![alt](path)` and the `<img>` of a `<picture>` in raw HTML, resolved against its directory; an unreadable one is skipped, not flashed.
-    /// Which `<source>` candidate a `<picture>` gives is the background the terminal reported (OSC 11) deciding.
+    /// The document's `![alt](path)` and the `<img>` of a `<picture>` in raw HTML, in document
+    /// order and resolved against its directory; an unreadable one is skipped, not flashed.
+    /// Which `<source>` candidate a `<picture>` gives is the background the terminal reported
+    /// (OSC 11) deciding, and its `<img>` is what is tried when the machine cannot decode it.
     fn document_images(&self, text: &str) -> Vec<Img> {
         if !self.images {
             return Vec::new();
@@ -593,14 +595,31 @@ impl Editor {
         let max_px = crate::image::box_px(column);
         // One conversion budget for the whole document, not one per picture; a reference past it draws nothing.
         let started = std::time::Instant::now();
-        let mut out = Vec::new();
-        let html = crate::markdown::html_images(text, self.background_light);
-        for (alt, target) in crate::markdown::images(text).into_iter().chain(html) {
-            let converts = !crate::image::is_png(Some(std::path::Path::new(&target)));
-            if converts && started.elapsed() > crate::image::CONVERT_TIMEOUT {
-                continue;
+        let read = |target: &str| -> Option<crate::image::Pic> {
+            if !crate::image::is_png(Some(std::path::Path::new(target)))
+                && started.elapsed() > crate::image::CONVERT_TIMEOUT
+            {
+                return None;
             }
-            let Ok(pic) = crate::image::read(&target, dir, max_px) else {
+            crate::image::read(target, dir, max_px).ok()
+        };
+        let mut out = Vec::new();
+        // In the order the document names them: `splice_pictures` anchors each picture at the
+        // first row at or past the one before it, so a list out of order hangs a banner under
+        // an unrelated paragraph instead of under its own markup.
+        for r in crate::markdown::image_refs(text, self.background_light) {
+            let crate::markdown::ImageRef {
+                alt,
+                target,
+                fallback,
+            } = r;
+            // A `<source>` can name a format this machine cannot decode, an `.avif` with no
+            // converter being the common one: the browser then draws the `<img>`, and so do we.
+            let Some((target, pic)) = read(&target).map(|pic| (target, pic)).or_else(|| {
+                let alt_target = fallback?;
+                let pic = read(&alt_target)?;
+                Some((alt_target, pic))
+            }) else {
                 continue;
             };
             let path = crate::image::resolve(&target, dir);

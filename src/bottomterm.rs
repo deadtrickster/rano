@@ -899,14 +899,34 @@ fn row_line(screen: &vt100::Screen, y: usize, cols: usize, focused: bool) -> Lin
     Line::new(spans)
 }
 
+/// A pty, or `None` when this host has none to give. `ENXIO` out of `openpty` is the host's
+/// pty table full - `kern.tty.ptmx_max`, 511 here, measured at the refusal - and a busy box
+/// reaches it: the merge gate's suite went red over it. A short wait wins a pair someone
+/// freed; a host with none at all skips, as `tests/` already does. Any other error is not the
+/// host being busy, so it stays a panic.
+#[cfg(test)]
+fn pty_try<T>(what: &str, f: impl Fn() -> std::io::Result<T>) -> Option<T> {
+    for n in 0..8 {
+        match f() {
+            Ok(v) => return Some(v),
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                std::thread::sleep(std::time::Duration::from_millis(50 * (n + 1)));
+            }
+            Err(e) => panic!("a pty: {e}"),
+        }
+    }
+    eprintln!("no pty here: {what} is skipped");
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A tab on a pty the test drives: the test writes the slave, the tab reads the master.
     /// A real `sleep` is the child so Drop's SIGHUP and reap have someone to answer to.
-    fn pipe_tab() -> (Tab, RawFd) {
-        let (master, slave) = openpty(40, 6).expect("a pty");
+    fn pipe_tab() -> Option<(Tab, RawFd)> {
+        let (master, slave) = pty_try("the tab test", || openpty(40, 6))?;
         unsafe {
             libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
         }
@@ -916,7 +936,7 @@ mod tests {
             .expect("sleep");
         let pid = child.id() as libc::pid_t;
         std::mem::forget(child);
-        (
+        Some((
             Tab {
                 parser: new_parser(40, 6, 200),
                 master,
@@ -926,7 +946,7 @@ mod tests {
                 cwd: std::path::PathBuf::from("."),
             },
             slave,
-        )
+        ))
     }
 
     /// Feed until the screen answers `pred`: a pty delivers a write in however many reads it
@@ -954,7 +974,9 @@ mod tests {
     /// chunks, leaves data in the pty that the next call reads.
     #[test]
     fn a_flooding_shell_leaves_data_for_the_next_tick() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         // **Under the pty's own queue**: macOS holds about 1 KiB, so a writer that outruns it
         // blocks before the first read ever happens - 1251 bytes against a 1000-byte budget hung
         // this test for ten minutes. The flood is what the BUDGET has to be small against.
@@ -977,7 +999,9 @@ mod tests {
     /// pid: no zombie left for the life of the editor.
     #[test]
     fn drop_kills_a_shell_that_ignores_sighup_and_reaps_it() {
-        let (master, slave) = openpty(40, 6).expect("a pty");
+        let Some((master, slave)) = pty_try("the tab test", || openpty(40, 6)) else {
+            return;
+        };
         // An ignored signal survives exec, so this `sleep` really does ignore SIGHUP.
         let child = std::process::Command::new("sh")
             .args(["-c", "trap '' HUP; exec sleep 30"])
@@ -1027,7 +1051,9 @@ mod tests {
     /// a process spawned after the tab opened does not have the fd.
     #[test]
     fn a_child_of_the_editor_does_not_inherit_the_pty() {
-        let t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200)) else {
+            return;
+        };
         let flags = unsafe { libc::fcntl(t.master, libc::F_GETFD) };
         assert!(
             flags >= 0 && flags & libc::FD_CLOEXEC != 0,
@@ -1051,7 +1077,11 @@ mod tests {
         std::fs::write(&path, "terminal_scrollback = 5\n").expect("a config");
         let cfg = crate::config::load_from(&path);
         assert_eq!(cfg.terminal_scrollback, 5, "parsed from config.toml");
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, cfg.terminal_scrollback).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || {
+            Tab::open(Path::new("/tmp"), 40, 6, cfg.terminal_scrollback)
+        }) else {
+            return;
+        };
         for i in 0..20 {
             t.parser.process(format!("line{i}\r\n").as_bytes());
         }
@@ -1068,7 +1098,9 @@ mod tests {
     /// A paste is the pty's input, and it is bracketed exactly when the program asked (2004).
     #[test]
     fn a_paste_reaches_the_pty_bracketed_when_asked() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         // Raw mode on the slave: a canonical line discipline would hold the paste until a
         // newline, and the test would be reading its own timeout.
         unsafe {
@@ -1101,7 +1133,10 @@ mod tests {
     /// A shell that exits is noticed: the status is in the tab's title, not a silent dead pane.
     #[test]
     fn a_shell_that_exits_is_noticed_and_titled() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         // A shell with no PS1 prints no prompt, and a gate box may spawn one that is not
         // interactive at all until it has read a line: give it a line to run.
         t.send(b"exit 42\n");
@@ -1122,7 +1157,9 @@ mod tests {
     /// A dead tab is not written to: keys after the exit never reach the pty.
     #[test]
     fn a_dead_tab_is_not_written_to() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
             libc::tcgetattr(slave, &mut tio);
@@ -1148,7 +1185,10 @@ mod tests {
     /// The pty is the size the strip draws: `stty size` says so, before and after a resize.
     #[test]
     fn the_pty_size_is_what_stty_reports() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         for (cols, rows) in [(40u16, 6u16), (50, 9)] {
             if (cols, rows) != (40, 6) {
                 t.resize(cols, rows);
@@ -1175,7 +1215,10 @@ mod tests {
     /// The shell is told what the parser implements well.
     #[test]
     fn the_shell_is_told_the_terminal_is_xterm_256color() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         t.send(b"echo $TERM\n");
         let mut saw = false;
         for _ in 0..3000 {
@@ -1200,7 +1243,10 @@ mod tests {
     /// the shell answers the next command.
     #[test]
     fn a_pipeline_ends_on_sigpipe_not_a_broken_pipe_message() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         t.send(b"yes | head -1\n");
         t.send(b"echo after-pipe\n");
         let mut answered = false;
@@ -1231,7 +1277,10 @@ mod tests {
     /// A tab is a real pty with a real shell behind it: it answers `echo`.
     #[test]
     fn a_tab_answers_a_command() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         t.send(b"echo hi\n");
         for _ in 0..40 {
             t.feed();
@@ -1250,7 +1299,9 @@ mod tests {
     /// The bytes a key becomes: control letters are their control bytes, and the pty gets them.
     #[test]
     fn the_pty_receives_the_control_bytes() {
-        let t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200)) else {
+            return;
+        };
         use crate::term::{KeyCode, Mods};
         for (code, mods, want) in [
             (KeyCode::Tab, Mods::NONE, vec![0x09]),
@@ -1268,7 +1319,9 @@ mod tests {
     /// SGR sets a foreground per cell, and reset clears it.
     #[test]
     fn sgr_colours_are_kept_per_cell() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         write_all(slave, b"\x1b[31mR\x1b[0mX");
         assert!(feed_until(&mut t, |t| t.lines()[0].plain().contains('X')));
         let line = &t.lines()[0];
@@ -1290,7 +1343,9 @@ mod tests {
     /// What scrolled off the top is in the scrollback, and PgUp reads it.
     #[test]
     fn a_scrolled_back_line_is_in_history() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         // A program's line ends: the pty's ONLCR turns `\n` into `\r\n`, so a bare `\n` would
         // make two newlines. Ten lines in a six-row screen leave four in the scrollback.
         for i in 1..=10 {
@@ -1316,7 +1371,9 @@ mod tests {
     /// drawn where the next character lands.
     #[test]
     fn backspace_erases_and_the_caret_is_drawn() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         // What a readline sends for one erased character: back, blank it, back again.
         write_all(slave, b"ab\x08 \x08");
         assert!(feed_until(&mut t, |t| {
@@ -1341,7 +1398,10 @@ mod tests {
     /// screen holds the numbers and a prompt, not the command's echo.
     #[test]
     fn clear_and_seq_leave_three_lines_and_a_prompt() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         // The prompt this waits for is not the shell's own: a gate box spawns one with no PS1,
         // which never prints `$ `. Set one, so what is waited for can actually arrive.
         t.send(b"PS1='$ '\n");
@@ -1391,7 +1451,9 @@ mod tests {
     /// where a terminal ignores `dim`.
     #[test]
     fn the_painted_caret_is_for_an_unfocused_strip_only() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         // A reverse-video line, then the caret at its end: the caret must REPLACE the cell's
         // reverse style, not merge with it.
         write_all(slave, b"\x1b[7mXX\x1b[0m");
@@ -1431,7 +1493,10 @@ mod tests {
     /// only what followed it.
     #[test]
     fn an_osc_title_is_not_text_on_the_screen() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         // The title is built in the shell, so the command's own echo cannot spell it: what is
         // left on the screen is only what followed it.
         t.send(b"T=$(printf 'the-%s' title); printf '\\033]0;%s\\007x\\n' \"$T\"\n");
@@ -1449,7 +1514,9 @@ mod tests {
     /// sixteen, which is what the hand parser could do.
     #[test]
     fn a_256_colour_sgr_keeps_its_colour() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         write_all(slave, b"\x1b[38;5;196mX\x1b[0m");
         assert!(feed_until(&mut t, |t| {
             t.lines()[0].plain().contains('X')
@@ -1478,7 +1545,10 @@ mod tests {
     /// the program rather than rano's scrollback.
     #[test]
     fn less_shows_line_one_in_column_one_and_pages_with_pgdn() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         t.send(b"seq 1 300 > /tmp/rano-vt-less.txt; less /tmp/rano-vt-less.txt\n");
         assert!(feed_until(&mut t, |t| {
             t.lines().iter().any(|l| l.plain().starts_with('1'))
@@ -1494,7 +1564,10 @@ mod tests {
     /// `vi` draws on the alternate screen, and `:q!` gives the shell's own screen back.
     #[test]
     fn vi_quits_and_the_shells_screen_comes_back() {
-        let mut t = Tab::open(Path::new("/tmp"), 40, 6, 200).expect("a pty");
+        let Some(mut t) = pty_try("the tab test", || Tab::open(Path::new("/tmp"), 40, 6, 200))
+        else {
+            return;
+        };
         t.send(b"echo before-vi\n");
         assert!(feed_until(&mut t, |t| {
             t.lines().iter().any(|l| l.plain().contains("before-vi"))
@@ -1519,7 +1592,9 @@ mod tests {
     /// The emulator is not a byte pipe: a carriage return moves the cursor, it does not type one.
     #[test]
     fn a_carriage_return_is_not_a_character() {
-        let (mut t, slave) = pipe_tab();
+        let Some((mut t, slave)) = pipe_tab() else {
+            return;
+        };
         write_all(slave, b"ab\rX");
         assert!(feed_until(&mut t, |t| t.lines()[0].plain().contains('X')));
         let row = t.lines()[0].plain();
@@ -1536,8 +1611,8 @@ mod picker_tests {
     use super::*;
 
     /// A pty pair and a tab whose screen the test writes to: `word_at` reads what was written.
-    fn tab_with(text: &str) -> BottomTerm {
-        let (master, slave) = openpty(40, 6).expect("a pty");
+    fn tab_with(text: &str) -> Option<BottomTerm> {
+        let (master, slave) = pty_try("the picker test", || openpty(40, 6))?;
         unsafe {
             libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
         }
@@ -1563,12 +1638,14 @@ mod picker_tests {
             ..BottomTerm::default()
         };
         bt.tabs.push(tab);
-        bt
+        Some(bt)
     }
 
     #[test]
     fn a_word_at_the_click_is_the_run_around_it() {
-        let bt = tab_with("\r\ncat src/main.rs OK");
+        let Some(bt) = tab_with("\r\ncat src/main.rs OK") else {
+            return;
+        };
         // After `\r\n` the line sits on row 1 (row 0 held the pre-newline cursor).
         assert_eq!(bt.word_at(0, 1, 6).as_deref(), Some("src/main.rs"));
         assert_eq!(bt.word_at(0, 1, 0).as_deref(), Some("cat"));
@@ -1581,7 +1658,9 @@ mod picker_tests {
     fn a_palette_index_is_passed_through_not_translated() {
         // 31 is the shell's own red: the cell carries the index, and the emitter writes `31`, so
         // the terminal theme - not an RGB table - names the colour.
-        let bt = tab_with("\x1b[31mred\x1b[0m plain\r\n");
+        let Some(bt) = tab_with("\x1b[31mred\x1b[0m plain\r\n") else {
+            return;
+        };
         let lines = bt.lines_for(40, Path::new("."), true);
         let red = lines[0]
             .spans
@@ -1594,7 +1673,7 @@ mod picker_tests {
 
     #[test]
     fn hiding_keeps_the_shells_and_closing_does_not() {
-        let mut bt = tab_with("");
+        let Some(mut bt) = tab_with("") else { return };
         let pid = bt.tabs[0].pid;
         bt.hidden = true;
         assert!(!bt.tabs.is_empty(), "hidden, the tab is still there");

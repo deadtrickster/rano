@@ -226,6 +226,10 @@ pub struct Editor {
     /// Whether the terminal takes inline pictures: a cell it cannot fill is
     /// drawn as garbage, so off until a host says otherwise.
     pub images: bool,
+    /// The terminal answered OSC 11 with a light background. Which candidate a `<picture>`
+    /// offers is the reader's own background deciding, and this is the answer the preview has
+    /// to go on; dark is what an unread terminal is assumed to be, as the palette does.
+    pub background_light: bool,
     /// tmux's `allow-passthrough` is off: why a picture cannot be drawn here, said by name.
     pub tmux_passthrough_off: bool,
     /// The host draws the status row and the key bar itself, full width: the editor's own
@@ -437,6 +441,7 @@ impl Editor {
             diff_view: None,
             diff_split: false,
             images: false,
+            background_light: false,
             tmux_passthrough_off: false,
             foot_drawn_by_host: false,
             scrollbar_in_border: false,

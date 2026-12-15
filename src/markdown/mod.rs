@@ -25,7 +25,8 @@ pub(crate) mod testing;
 pub use line::{STRUCK, base, line_to_ansi, span, to_ansi, to_plain};
 pub use parse::{
     Align, Block, DEFAULT_MAX_UNFROZEN, IncrementalMarkdown, InlineStyle, ListMarker, Run,
-    code_runs, images, lex, runs_text, stable_boundary, stable_boundary_with, tail_cut,
+    code_runs, html_images, images, lex, runs_text, stable_boundary, stable_boundary_with,
+    tail_cut,
 };
 pub use render::{RenderOptions, citation, render_block, render_blocks, render_bounded};
 pub use view::{Decor, MarkdownView};

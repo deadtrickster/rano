@@ -30,7 +30,7 @@ Evidence and the reasoning are in [the review record](docs/review/2026-11-03-rel
 
 Typing `text.` in `src/prompt.rs` inside the rano checkout makes rust-analyzer return the
 path-fallback list (`self::`, `crate::`, locals). A copy of the repo at another path returns
-`str` members. Server-side and path-dependent. The retry and junk-parking (`src/editor.rs:1635`)
+`str` members. Server-side and path-dependent. The retry and junk-parking (`src/editor.rs:1640`)
 only work around it.
 
 - Diff the initialize/didOpen streams of a failing and a working run (`RANO_LSP_RAW`): `rootUri`,
@@ -100,11 +100,11 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   bytes" is not a thing UTF-8 can settle: a 2-byte lead byte is a combining mark as readily as a
   letter (`0xCC` against `0xC3`), and `is_wide_cp` takes a codepoint.
 - Undo stores whole rows: `UndoStep.before/after: Vec<Vec<char>>` (`src/editor.rs:71-77`), filled by
-  `begin_action` (`:1269`) and `current_after` (`:1371`). About 31 ms of a 33.5 ms keystroke on a
+  `begin_action` (`:1274`) and `current_after` (`:1376`). About 31 ms of a 33.5 ms keystroke on a
   20.9 MB single row. Store `(row, char_range, text)` deltas. `coalesce_kind` tests "both steps
   touched one row". Add a property test first: N random edits, undo all, byte-identical.
 - The wrap prefix (`src/bufstate.rs:82`) was re-summed from the edited row down on every edit in
-  `ensure_wrap_prefix` (`src/editor.rs:727`), on every keystroke. Done: `WrapPrefix`
+  `ensure_wrap_prefix` (`src/editor.rs:732`), on every keystroke. Done: `WrapPrefix`
   (`src/wrapidx.rs`) is a Fenwick tree over the per-row segment counts, so one edited row is a point
   update, and the total, the sum at a row and the row a visual row falls in are O(log rows). The
   full rebuild is still O(rows), and turning wrap off drops the table, because nothing keeps it
@@ -112,19 +112,19 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   15.1 ms from the middle of the file, where the loop actually ran from.
 - Windowed highlight edges are approximate: a construct opening above the window is coloured as
   if it opened inside it (`src/syntax.rs:1189`). Margins 200 rows / 4,000 cols
-  (`src/editor.rs:1020-1024`). Undecided: accept with a status note, widen backwards until the
+  (`src/editor.rs:1025-1029`). Undecided: accept with a status note, widen backwards until the
   first row parses without `ERROR`, or seed from a real parse once every mutation goes through
   `Buffer`.
 - `Buffer::pristine_bytes` (`src/buffer.rs:313`) refuses an edit, CRLF, a non-UTF-8 encoding and a
   docker log the loader unwrapped, but `modified` is the only in-buffer edit signal and two sites
   leave it false while the rows differ from the file: a plugin's `on_open` transform
-  (`src/editor.rs:4323`, `set_rows` with `disk` still set, and
+  (`src/editor.rs:4328`, `set_rows` with `disk` still set, and
   `opening_a_file_runs_the_open_hook` (`ed_tests.rs:1717`) rewrites text through a wat hook) and
-  the quit prompt's `n` (`src/editor.rs:4572`, `answer_save` clears the flag without reverting the
+  the quit prompt's `n` (`src/editor.rs:4577`, `answer_save` clears the flag without reverting the
   rows). Both want one `Buffer` bool - the rows are a reading of the file, not its bytes.
   `DiskStamp` is `(mtime, len)` (`src/buffer.rs:11`), so a same-length rewrite inside the mtime
   granularity is undetectable, as it is in `changed_on_disk`
-  (`src/editor.rs:3500`).
+  (`src/editor.rs:3505`).
 
 After the swap:
 

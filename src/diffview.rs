@@ -577,7 +577,8 @@ impl Editor {
         }
     }
 
-    /// The document's `![alt](path)` references, resolved against its directory; an unreadable one is skipped, not flashed.
+    /// The document's `![alt](path)` and the `<img>` of a `<picture>` in raw HTML, resolved against its directory; an unreadable one is skipped, not flashed.
+    /// Which `<source>` candidate a `<picture>` gives is the background the terminal reported (OSC 11) deciding.
     fn document_images(&self, text: &str) -> Vec<Img> {
         if !self.images {
             return Vec::new();
@@ -593,7 +594,8 @@ impl Editor {
         // One conversion budget for the whole document, not one per picture; a reference past it draws nothing.
         let started = std::time::Instant::now();
         let mut out = Vec::new();
-        for (alt, target) in crate::markdown::images(text) {
+        let html = crate::markdown::html_images(text, self.background_light);
+        for (alt, target) in crate::markdown::images(text).into_iter().chain(html) {
             let converts = !crate::image::is_png(Some(std::path::Path::new(&target)));
             if converts && started.elapsed() > crate::image::CONVERT_TIMEOUT {
                 continue;

@@ -363,6 +363,137 @@ pub fn images(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The images an HTML block names, as `(alt, target)` in document order: the `<img>` a
+/// `<picture>` ends with, or the `<source>` beside it whose `media` asks for the scheme this
+/// terminal reported. `light` is the OSC 11 answer the palette is chosen from
+/// ([`crate::style::Palette::Light`]), so the choice is the reader's own background making it,
+/// not a guess at the author's.
+///
+/// Unlike [`images`], a URL target is returned: whether to fetch one is the caller's policy,
+/// not the reader's.
+pub fn html_images(text: &str, light: bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // The candidates seen since the last `<img>`. A `<picture>` writes its `<source>`s first
+    // and the `<img>` last, and the first candidate whose `media` fits is the image the
+    // browser draws - so the `<img>` is what closes a candidate list, and a `<picture>` with
+    // no `<img>` draws nothing, which is what a browser does too.
+    let mut pending: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some((name, attrs, after)) = next_tag(rest) {
+        match name.as_str() {
+            // Only a `srcset` makes a `<source>` a picture candidate: a `<video>`'s carries
+            // `src` and names a video, which is not something this draws.
+            "source" => {
+                let media = attr(attrs, "media").unwrap_or_default();
+                if media_applies(&media, light)
+                    && let Some(set) = attr(attrs, "srcset")
+                    && let Some(first) = srcset_first(&set)
+                {
+                    pending.push(first);
+                }
+            }
+            "img" => {
+                let chosen = pending.first().cloned().or_else(|| {
+                    attr(attrs, "src")
+                        .or_else(|| attr(attrs, "srcset").and_then(|s| srcset_first(&s)))
+                });
+                pending.clear();
+                if let Some(target) = chosen.filter(|t| !t.is_empty()) {
+                    out.push((attr(attrs, "alt").unwrap_or_default(), target));
+                }
+            }
+            _ => {}
+        }
+        rest = after;
+    }
+    out
+}
+
+/// The next HTML tag in `s`: its lower-cased name, its attributes as written, and the text
+/// after it. A `</p>`, a comment and a `<` that is only text are skipped rather than
+/// returned, so a caller can walk the tags of a document without a grammar.
+fn next_tag(s: &str) -> Option<(String, &str, &str)> {
+    let bytes = s.as_bytes();
+    let mut at = 0usize;
+    loop {
+        let open = at + s[at..].find('<')?;
+        let mut i = open + 1;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i == open + 1 {
+            at = (open + 1).min(bytes.len());
+            continue;
+        }
+        let name = s[open + 1..i].to_ascii_lowercase();
+        // The attributes run to the tag's own `>`, and a quoted value may hold one: an
+        // `alt="a > b"` that ended the tag early would lose the image after it.
+        let mut j = i;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'"' | b'\'' if quote.is_none() => quote = Some(bytes[j]),
+                q if Some(q) == quote => quote = None,
+                b'>' if quote.is_none() => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        return Some((name, &s[i..j], &s[(j + 1).min(bytes.len())..]));
+    }
+}
+
+/// An HTML attribute's value with its quotes off: `src`, `srcset`, `alt`, `media`. A name
+/// that is only part of a longer one (`data-src` holding `src`) is not the attribute.
+fn attr(attrs: &str, name: &str) -> Option<String> {
+    let mut rest = attrs;
+    while let Some(k) = rest.find(name) {
+        let after = &rest[k + name.len()..];
+        let whole_word = k == 0 || matches!(rest.as_bytes()[k - 1], b' ' | b'\t' | b'\n' | b'\r');
+        let Some(value) = after.trim_start().strip_prefix('=') else {
+            rest = after;
+            continue;
+        };
+        let value = value.trim_start();
+        let value = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let inner = &value[q.len_utf8()..];
+                inner.get(..inner.find(q)?)?.to_string()
+            }
+            _ => value.split_whitespace().next().unwrap_or("").to_string(),
+        };
+        if whole_word && !value.is_empty() {
+            return Some(value);
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Whether a `<source>`'s `media` asks for the scheme this terminal reported. An attribute
+/// that says nothing about colour - none at all, a width, a resolution - applies either way:
+/// guessing the author meant this terminal is the safer half of the mistake.
+fn media_applies(media: &str, light: bool) -> bool {
+    let m = media.to_ascii_lowercase();
+    let Some(at) = m.find("prefers-color-scheme:") else {
+        return true;
+    };
+    let want = m[at + "prefers-color-scheme:".len()..].trim_start();
+    if want.starts_with("dark") {
+        !light
+    } else if want.starts_with("light") {
+        light
+    } else {
+        true
+    }
+}
+
+/// The first candidate of a `srcset`: the URL before its first descriptor.
+fn srcset_first(set: &str) -> Option<String> {
+    set.split(',')
+        .find_map(|c| c.split_whitespace().next().map(str::to_string))
+}
+
 // ---------------------------------------------------------------------------
 // The inline pass
 // ---------------------------------------------------------------------------
@@ -1748,6 +1879,60 @@ mod tests {
         assert_eq!(images("![one\n\ntwo](s.png)"), Vec::new());
         assert_eq!(images("no pictures here"), Vec::new());
         assert_eq!(images("![unclosed](s.png"), Vec::new());
+    }
+
+    #[test]
+    fn a_picture_picks_the_candidate_that_matches_the_terminals_scheme() {
+        const PICTURE: &str = "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"a-dark.svg\">\n  <img src=\"a-light.png\" width=\"800\" height=\"167\">\n</picture>\n";
+        assert_eq!(
+            html_images(PICTURE, false),
+            vec![(String::new(), "a-dark.svg".to_string())],
+            "a dark terminal takes the dark source"
+        );
+        assert_eq!(
+            html_images(PICTURE, true),
+            vec![(String::new(), "a-light.png".to_string())],
+            "a light terminal takes the img, which is the picture's own fallback"
+        );
+    }
+
+    #[test]
+    fn a_source_without_media_applies_to_either_scheme() {
+        const ONE: &str = "<picture>\n  <source srcset=\"either.svg 1x, either2x.svg 2x\">\n  <img src=\"fallback.png\">\n</picture>\n";
+        for light in [false, true] {
+            assert_eq!(
+                html_images(ONE, light),
+                vec![(String::new(), "either.svg".to_string())],
+                "the first candidate of a srcset, light {light}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_img_is_an_image_and_a_videos_source_is_not() {
+        assert_eq!(
+            html_images(
+                "<p>text</p>\n<img src=\"logo.png\" alt=\"the logo\">\n",
+                false
+            ),
+            vec![("the logo".to_string(), "logo.png".to_string())]
+        );
+        // A `<video>`'s `<source>` names a video: it carries `src`, never `srcset`.
+        assert_eq!(
+            html_images(
+                "<video><source src=\"clip.mp4\" type=\"video/mp4\"></video>\n",
+                false
+            ),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_remote_target_is_read_because_fetching_is_the_callers_policy() {
+        assert_eq!(
+            html_images("<img src=\"https://raw.example.com/a/b.png\">", false),
+            vec![(String::new(), "https://raw.example.com/a/b.png".to_string())]
+        );
     }
 
     #[test]

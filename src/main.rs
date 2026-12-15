@@ -657,6 +657,7 @@ fn run(
                 }
                 Event::Background { light } => {
                     palette = Palette::detected(light);
+                    ed.background_light = light;
                     dirty = true;
                 }
                 Event::FocusGained | Event::FocusLost => {}

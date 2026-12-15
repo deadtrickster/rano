@@ -1,6 +1,10 @@
 //! A picture read off the disk, for M-P's picture view and a markdown preview's `![…](path)`: the
 //! bytes the kitty protocol carries and the cell size they are cut to. The terminal decodes PNG and
 //! nothing else, so another format goes through a converter on the machine.
+//!
+//! [`fetch`] is the other half: a picture named by URL, the policy that decides whether to ask
+//! the reader about its host, the request, and the cache the bytes land in.
+pub mod fetch;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

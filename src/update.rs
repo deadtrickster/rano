@@ -152,11 +152,18 @@ pub trait Get {
 /// `insecure` line there would silently turn verification off for a binary we then execute.
 pub struct Curl;
 
-/// The curl arguments every request here shares. `-q` MUST be first.
-fn curl_args() -> Vec<String> {
+/// The curl arguments every request here shares. `-q` MUST be first. `follow` is whether the
+/// request may be handed to another host: a release asset is served through a redirect, and a
+/// preview picture is not - see [`crate::image::fetch`], which refuses one at the point of
+/// contact rather than learning afterwards whom it had asked.
+pub(crate) fn curl_args(follow: bool) -> Vec<String> {
     vec![
         "-q".to_string(),
-        "-fsSL".to_string(),
+        if follow {
+            "-fsSL".to_string()
+        } else {
+            "-fsS".to_string()
+        },
         "--proto".to_string(),
         "=https".to_string(),
         "--proto-redir".to_string(),
@@ -171,7 +178,7 @@ impl Get for Curl {
     fn get(&self, url: &str) -> Result<String, String> {
         // Belt and braces with `--proto`: enforced in code as well as by flags.
         require_https(url)?;
-        let mut args = curl_args();
+        let mut args = curl_args(true);
         args.extend([
             "--max-time".to_string(),
             "10".to_string(),
@@ -193,7 +200,7 @@ impl Get for Curl {
 impl Curl {
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
         require_https(url)?;
-        let mut args = curl_args();
+        let mut args = curl_args(true);
         args.extend(["--max-time".to_string(), "120".to_string(), url.to_string()]);
         let out = std::process::Command::new("curl")
             .args(&args)

@@ -55,7 +55,7 @@ only work around it.
   `Source::Picture` and `sync_image` take one unchanged.
 - No key for a larger picture. The box is capped by `image_box` (`src/term/graphics.rs:22`)
   and 30 rows in `image_cells`. Undecided.
-- Animated pictures show their first frame (`{in}[0]`, `src/image.rs:53`).
+- Animated pictures show their first frame (`{in}[0]`, `src/image.rs:57`).
 
 ## Log mode
 

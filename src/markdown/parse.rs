@@ -349,8 +349,9 @@ pub struct ImageRef {
 }
 
 /// The images a document names — `![alt](target)` — as `(alt, target)`, in
-/// order; the rendered rows carry only the alt text. Local targets only:
-/// neither renderer reaches the network.
+/// order; the rendered rows carry only the alt text. A URL target is returned like any
+/// other: whether to fetch one is the caller's policy ([`crate::image::fetch`]), not the
+/// reader's, and a reader who said no to a host gets no picture rather than no reference.
 pub fn images(text: &str) -> Vec<(String, String)> {
     markdown_refs(text)
         .into_iter()
@@ -378,7 +379,7 @@ fn markdown_refs(text: &str) -> Vec<(usize, ImageRef)> {
         // `(path "title")`: the title is not part of the path.
         let target = rest[..end].split(" \"").next().unwrap_or("").trim();
         let target = target.trim_start_matches('<').trim_end_matches('>');
-        if !target.is_empty() && !target.contains("://") && !target.contains('\n') {
+        if !target.is_empty() && !target.contains('\n') {
             out.push((
                 start,
                 ImageRef {
@@ -425,8 +426,8 @@ pub fn image_refs(text: &str, light: bool) -> Vec<ImageRef> {
 /// ([`crate::style::Palette::Light`]), so the choice is the reader's own background making it,
 /// not a guess at the author's.
 ///
-/// Unlike [`images`], a URL target is returned: whether to fetch one is the caller's policy,
-/// not the reader's.
+/// A URL target is returned here as it is by [`images`]: whether to fetch one is the
+/// caller's policy, not the reader's.
 fn html_image_refs(text: &str, light: bool) -> Vec<(usize, ImageRef)> {
     let mut out = Vec::new();
     // The candidates seen since the last `<img>`. A `<picture>` writes its `<source>`s first
@@ -1947,8 +1948,14 @@ mod tests {
                 (String::new(), "no-alt.png".to_string()),
             ]
         );
-        // A URL target is skipped, and a `![` whose `](` is paragraphs away is not an image.
-        assert_eq!(images("![x](https://example.com/s.png)"), Vec::new());
+        // A URL target is a reference like any other. The reader is asked about the host
+        // before anything leaves the machine; skipping it here would skip the asking too, and
+        // a document's picture would then be missing with nothing said about why.
+        assert_eq!(
+            images("![x](https://example.com/s.png)"),
+            vec![("x".to_string(), "https://example.com/s.png".to_string())]
+        );
+        // A `![` whose `](` is paragraphs away is not an image.
         assert_eq!(images("![one\n\ntwo](s.png)"), Vec::new());
         assert_eq!(images("no pictures here"), Vec::new());
         assert_eq!(images("![unclosed](s.png"), Vec::new());

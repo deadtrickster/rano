@@ -1094,3 +1094,157 @@ fn is_atx_heading(t: &str) -> bool {
     let hashes = t.chars().take_while(|c| *c == '#').count();
     (1..=6).contains(&hashes) && t[hashes..].starts_with(' ')
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::Buffer;
+    use crate::config::Config;
+    use crate::encoding::Encoding;
+    use std::path::Path;
+
+    /// A temp dir of our own, gone when the test ends. Tagged, because the suite runs these
+    /// in one process and two tests must not write over one another's pictures.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
+        let d = std::env::temp_dir().join(format!("rano-docimg-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).expect("a temp dir to write pictures into");
+        TempDir(d)
+    }
+
+    /// The signature plus a real IHDR carrying `w` and `h`: [`crate::image::read`] takes a
+    /// PNG as it is and nothing here decodes one, so no converter is ever asked to run.
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend_from_slice(&13u32.to_be_bytes());
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        v
+    }
+
+    fn write_png(dir: &Path, name: &str, w: u32, h: u32) {
+        std::fs::write(dir.join(name), png_bytes(w, h)).expect("a picture on disk");
+    }
+
+    /// An editor over a document sitting in `dir`, with pictures on: the buffer's own path
+    /// is what a relative reference resolves against, so it has to be set.
+    fn editor_in(dir: &Path, name: &str, doc: &str) -> Editor {
+        let buf = Buffer::from_text(doc, Some(dir.join(name)), Encoding::Utf8);
+        let mut ed = Editor::new(buf, Config::default());
+        ed.images = true;
+        ed
+    }
+
+    fn targets(imgs: &[Img]) -> Vec<String> {
+        imgs.iter().map(|i| i.target.clone()).collect()
+    }
+
+    #[test]
+    fn a_picture_draws_the_one_candidate_the_terminals_background_picked() {
+        let d = temp_dir("picture");
+        write_png(&d.0, "banner-dark.png", 30, 20);
+        write_png(&d.0, "banner-light.png", 12, 8);
+        const DOC: &str = "# Title\n\n<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"banner-dark.png\">\n  <img src=\"banner-light.png\">\n</picture>\n";
+        // The size is the proof the right file came back: the IHDR is the one we wrote
+        // into that candidate, and the two candidates differ.
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        let imgs = ed.document_images(DOC);
+        assert_eq!(targets(&imgs), vec!["banner-dark.png".to_string()]);
+        assert_eq!(imgs.len(), 1, "a <picture> is one picture, not two");
+        assert_eq!(imgs[0].intrinsic, (30, 20));
+        ed.background_light = true;
+        let imgs = ed.document_images(DOC);
+        assert_eq!(targets(&imgs), vec!["banner-light.png".to_string()]);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].intrinsic, (12, 8));
+    }
+
+    #[test]
+    fn pictures_come_back_in_document_order_because_splice_pictures_only_moves_forward() {
+        // `splice_pictures` anchors each picture at the first row at or past the one before
+        // it, so a list out of document order hangs a picture under someone else's markup.
+        let d = temp_dir("order");
+        write_png(&d.0, "first.png", 4, 4);
+        write_png(&d.0, "second.png", 6, 6);
+        write_png(&d.0, "third.png", 8, 8);
+        const DOC: &str = "![first](first.png)\n\n<img src=\"second.png\" alt=\"second\">\n\n![third](third.png)\n";
+        let ed = editor_in(&d.0, "notes.md", DOC);
+        assert_eq!(
+            targets(&ed.document_images(DOC)),
+            vec![
+                "first.png".to_string(),
+                "second.png".to_string(),
+                "third.png".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_winning_source_that_cannot_be_read_draws_the_imgs_own_src() {
+        let d = temp_dir("fallback");
+        write_png(&d.0, "banner.png", 16, 9);
+        const MISSING: &str =
+            "<picture><source srcset=\"banner.nope\"><img src=\"banner.png\"></picture>\n";
+        const NOT_A_FILE: &str =
+            "<picture><source srcset=\"notapicture\"><img src=\"banner.png\"></picture>\n";
+        std::fs::create_dir(d.0.join("notapicture")).expect("a directory that is no picture");
+        let ed = editor_in(&d.0, "notes.md", MISSING);
+        // A name this machine has nothing for is the `.avif` with no converter: the browser
+        // draws the `<img>` in that case, and so do we.
+        let imgs = ed.document_images(MISSING);
+        assert_eq!(targets(&imgs), vec!["banner.png".to_string()]);
+        assert_eq!(imgs[0].intrinsic, (16, 9), "the fallback's own bytes");
+        // A target that is there but is not a file fails the same way.
+        let imgs = ed.document_images(NOT_A_FILE);
+        assert_eq!(targets(&imgs), vec!["banner.png".to_string()]);
+    }
+
+    #[test]
+    fn an_unreadable_target_with_no_fallback_draws_nothing_and_says_nothing() {
+        let d = temp_dir("missing");
+        const DOC: &str = "# Title\n\n![gone](gone.png)\n\n<img src=\"also-gone.svg\">\n";
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        assert!(ed.document_images(DOC).is_empty());
+        // The caller's door too: the preview opens on the prose, and a picture that was
+        // skipped leaves neither a placeholder row nor a word in the status line.
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        let view = ed.diff_view.as_ref().expect("the preview opened");
+        let rows: Vec<String> = view.lines.iter().map(|l| l.plain()).collect();
+        assert!(
+            rows.iter().all(|r| !r.contains('\u{10EEEE}')),
+            "no picture rows: {rows:?}"
+        );
+        assert!(
+            ed.status_text().is_none(),
+            "a skipped picture is not flashed"
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_takes_no_pictures_reads_none_of_them() {
+        let d = temp_dir("off");
+        write_png(&d.0, "banner.png", 16, 9);
+        write_png(&d.0, "logo.png", 5, 5);
+        const DOC: &str = "![banner](banner.png)\n\n<img src=\"logo.png\">\n";
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        assert_eq!(
+            targets(&ed.document_images(DOC)),
+            vec!["banner.png".to_string(), "logo.png".to_string()],
+            "both kinds of reference are read while the flag is on"
+        );
+        ed.images = false;
+        assert!(
+            ed.document_images(DOC).is_empty(),
+            "the flag stops it before any file is read"
+        );
+    }
+}

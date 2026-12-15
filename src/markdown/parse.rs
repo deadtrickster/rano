@@ -36,14 +36,12 @@ pub enum Block {
         closed: bool,
     },
     List {
-        ordered: bool,
-        /// The number the first item was written with: numbering from the
-        /// block index would restart every block of a loose list at `1.`
-        start: usize,
         items: Vec<Vec<Run>>,
         /// How far each item is indented, in columns, parallel to `items`:
         /// the marker's own column, rounded to even and capped at 8.
         indents: Vec<usize>,
+        /// Each item's own marker, parallel to `items`.
+        markers: Vec<ListMarker>,
     },
     Quote {
         lines: Vec<Vec<Run>>,
@@ -58,6 +56,15 @@ pub enum Block {
         rows: Vec<Vec<Vec<Run>>>,
     },
     Rule,
+}
+
+/// A list item's own marker. The kind belongs to the item and the number to
+/// its level, not to the block: a `-` written under a `1.` is a bullet, and a
+/// nested `1.` counts from its own first number rather than its parent's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMarker {
+    Bullet,
+    Number(usize),
 }
 
 /// A run of text with one inline style. The markers are gone: `**bold**`
@@ -1202,44 +1209,34 @@ fn text_without_continuations(node: &Node, src: &str) -> String {
 fn list_block(node: &Node, src: &str, spans: &[Span]) -> Block {
     let mut items = Vec::new();
     let mut indents = Vec::new();
-    let mut ordered = false;
-    let mut start = 1;
-    let mut first = true;
-    collect_items(
-        node,
-        src,
-        spans,
-        &mut items,
-        &mut indents,
-        &mut ordered,
-        &mut start,
-        &mut first,
-    );
+    let mut markers = Vec::new();
+    collect_items(node, src, spans, &mut items, &mut indents, &mut markers);
     Block::List {
-        ordered,
-        start,
         items,
         indents,
+        markers,
     }
 }
 
 /// Flatten a list's items, nested lists included, each with the column it
-/// was written at, rounded to even and capped at 8.
-// A recursive walk that fills five accumulators at once (the items, their
-// indents and the list's ordered/start/first facts); bundling them into a
-// struct would be a rewrite of the walk rather than a fix, so the argument
-// count is allowed here.
-#[allow(clippy::too_many_arguments)]
+/// was written at (rounded to even and capped at 8) and the marker it owns.
+///
+/// The marker is decided here, where the nesting is still known, and not by
+/// the renderer: a flat vector of items cannot tell a `-` written under a `1.`
+/// from a third numbered point, and reading it as one was the bug.
 fn collect_items(
     node: &Node,
     src: &str,
     spans: &[Span],
     items: &mut Vec<Vec<Run>>,
     indents: &mut Vec<usize>,
-    ordered: &mut bool,
-    start: &mut usize,
-    first: &mut bool,
+    markers: &mut Vec<ListMarker>,
 ) {
+    // This node's own level: the number its first item was written with, and
+    // how many numbered items have been counted since. A nested list is its own
+    // call, so it counts from its own first number.
+    let mut level_start: Option<usize> = None;
+    let mut seen = 0usize;
     for c in &node.children {
         match c.kind.as_str() {
             "list_item" => {
@@ -1263,34 +1260,41 @@ fn collect_items(
                     })
                     .cloned()
                     .collect();
-                if *first {
-                    *first = false;
-                    if let Some(m) = marker {
-                        let is_ordered =
-                            m.kind == "list_marker_dot" || m.kind == "list_marker_parenthesis";
-                        *ordered = is_ordered;
-                        if is_ordered {
-                            // The marker node's text includes the delimiter and the
-                            // space that follows it — `"7. "` — so the trailing
-                            // punctuation comes off before the digits are read.
-                            *start = slice(src, m.start, m.end)
+                let item_marker = match marker {
+                    Some(m)
+                        if m.kind == "list_marker_dot" || m.kind == "list_marker_parenthesis" =>
+                    {
+                        // A level shows the number its first item was written with, and
+                        // the items after it count up whatever they were written as:
+                        // a model writing `1.` for every point is an idiom, not a claim.
+                        // The marker node's text includes the delimiter and the space
+                        // after it — `"7. "` — so the trailing punctuation comes off
+                        // before the digits are read.
+                        let start = *level_start.get_or_insert_with(|| {
+                            slice(src, m.start, m.end)
                                 .and_then(|t| t.trim().trim_end_matches(['.', ')']).parse().ok())
-                                .unwrap_or(1);
-                        }
+                                .unwrap_or(1)
+                        });
+                        let number = start + seen;
+                        seen += 1;
+                        ListMarker::Number(number)
                     }
-                }
+                    // A `-`, `*`, `+`, or a node the grammar gave no marker for.
+                    _ => ListMarker::Bullet,
+                };
                 let item = item_runs(&rest, src, spans);
                 if !item.is_empty() {
                     items.push(item);
                     indents.push(marker_indent(src, marker));
+                    markers.push(item_marker);
                 }
                 for g in &c.children {
                     if g.kind == "list" {
-                        collect_items(g, src, spans, items, indents, ordered, start, first);
+                        collect_items(g, src, spans, items, indents, markers);
                     }
                 }
             }
-            "list" => collect_items(c, src, spans, items, indents, ordered, start, first),
+            "list" => collect_items(c, src, spans, items, indents, markers),
             _ => {}
         }
     }
@@ -2023,43 +2027,67 @@ tail
         assert_eq!(lines, &["let a = 1;"]);
     }
 
+    /// The first block's list markers — empty when the first block is not a list.
+    fn first_markers(b: &[Block]) -> &[ListMarker] {
+        match b.first() {
+            Some(Block::List { markers, .. }) => markers,
+            _ => &[],
+        }
+    }
+
+    /// The numbers a marker list carries, in order: the shape a test reads
+    /// without restating the enum at every assert.
+    pub(super) fn numbers(markers: &[ListMarker]) -> Vec<usize> {
+        markers
+            .iter()
+            .filter_map(|m| match m {
+                ListMarker::Number(n) => Some(*n),
+                ListMarker::Bullet => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_loose_ordered_list_keeps_the_numbers_it_was_written_with() {
         let b = lex("1. first\n\n2. second\n\n3. third\n\ntail\n");
-        let Some(Block::List {
-            ordered,
-            start,
-            items,
-            ..
-        }) = b.first()
-        else {
+        let Some(Block::List { items, markers, .. }) = b.first() else {
             panic!("{b:#?}");
         };
-        assert!(ordered);
-        assert_eq!(*start, 1);
         assert_eq!(
             items.iter().map(|i| runs_text(i)).collect::<Vec<_>>(),
             ["first", "second", "third"]
         );
-        // And the renderer's numbering — `start + i` — is the model's own.
-        let numbered: Vec<usize> = (0..items.len()).map(|i| start + i).collect();
-        assert_eq!(numbered, vec![1, 2, 3]);
+        // The numbers the renderer prints are the model's own, counted where the
+        // nesting was known — not `start + i`, which is what the renderer did.
+        assert_eq!(numbers(markers), vec![1, 2, 3]);
         // A list the model started at seven stays at seven.
         let b = lex("7. seven\n8. eight\n\ntail\n");
-        assert!(
-            matches!(b.first(), Some(Block::List { start: 7, .. })),
+        assert_eq!(numbers(first_markers(&b)), vec![7, 8]);
+        // A bullet list carries no numbers at all.
+        let b = lex("- a\n- b\n");
+        assert_eq!(numbers(first_markers(&b)), Vec::<usize>::new());
+    }
+
+    /// Each item carries its own marker: the kind from the marker it was written
+    /// with, the number from its own level. The block used to hold one `ordered`
+    /// bool read off the first item, so a `-` under a `1.` inherited its number.
+    #[test]
+    fn a_nested_item_carries_its_own_marker() {
+        use ListMarker::{Bullet, Number};
+        let b = lex("1. one\n2. two\n   - sub\n   - sub two\n3. three\n");
+        assert_eq!(
+            first_markers(&b),
+            &[Number(1), Number(2), Bullet, Bullet, Number(3)],
             "{b:#?}"
         );
-        // A bullet list has no written number and starts at one.
-        let b = lex("- a\n- b\n");
-        assert!(matches!(
-            b.first(),
-            Some(Block::List {
-                ordered: false,
-                start: 1,
-                ..
-            })
-        ));
+        // A nested ordered list counts from its own first number, and the
+        // parent's count goes on from where it left off.
+        let b = lex("1. one\n   1. sub\n   2. sub two\n2. two\n");
+        assert_eq!(
+            first_markers(&b),
+            &[Number(1), Number(1), Number(2), Number(2)],
+            "{b:#?}"
+        );
     }
 
     #[test]
@@ -2338,7 +2366,7 @@ mod nesting {
 #[cfg(test)]
 mod streaming_matches_one_parse {
     use super::*;
-    use crate::markdown::parse::tests::{blocks, stream};
+    use crate::markdown::parse::tests::{blocks, numbers, stream};
 
     fn agrees(doc: &str) {
         let whole = lex(doc);
@@ -2375,10 +2403,10 @@ mod streaming_matches_one_parse {
         let doc = "1. one\n\n2. two\n\n3. three\n\n4. four\n\n5. five\n\n6. six\n\nThat is all.\n";
         agrees(doc);
         let blocks = lex(doc);
-        let Some(Block::List { items, start, .. }) = blocks.first() else {
+        let Some(Block::List { items, markers, .. }) = blocks.first() else {
             panic!()
         };
-        assert_eq!(*start, 1);
+        assert_eq!(numbers(markers), vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(items.len(), 6, "six points, one list");
     }
 
@@ -2838,6 +2866,7 @@ mod a_fence_ends_only_at_a_line_of_its_own {
 #[cfg(test)]
 mod tail_cut_is_exact {
     use super::*;
+    use crate::markdown::parse::tests::numbers;
 
     fn exact_below_the_first(src: &str, min: usize) {
         let Some(cut) = tail_cut(src, min) else {
@@ -2930,11 +2959,8 @@ mod tail_cut_is_exact {
         let starts = |bs: &[Block]| -> Vec<usize> {
             bs.iter()
                 .filter_map(|b| match b {
-                    Block::List {
-                        ordered: true,
-                        start,
-                        ..
-                    } => Some(*start),
+                    // What a list starts on: the number of its first numbered item.
+                    Block::List { markers, .. } => numbers(markers).first().copied(),
                     _ => None,
                 })
                 .collect()

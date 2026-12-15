@@ -329,6 +329,38 @@ mod tables {
         assert!(r[1].starts_with("8. "), "{r:#?}");
     }
 
+    /// The marker's kind and its number are the item's own, not the block's. A
+    /// `-` under a `1.` is still a bullet, and a nested `1.` restarts at its own
+    /// first number rather than carrying its parent's count on.
+    #[test]
+    fn a_nested_item_keeps_its_own_marker_and_restarts_its_own_count() {
+        // The reported shape: two numbered points, a bullet list under the
+        // second. They read `3.` and `4.` — the parent's counter, still running.
+        let r = rows(
+            "1. check the stack\n2. compare to the profiler\n   - information\n   - perf penalty\n",
+            80,
+        );
+        assert_eq!(
+            r,
+            vec![
+                "1. check the stack",
+                "2. compare to the profiler",
+                "  · information",
+                "  · perf penalty",
+            ],
+            "{r:#?}"
+        );
+
+        // A nested ORDERED list restarts at its own first number: `1. sub` is 1,
+        // not 3. The same counter running on, seen from the other side.
+        let r = rows("1. a\n   1. sub\n   2. sub two\n2. b\n", 80);
+        assert_eq!(
+            r,
+            vec!["1. a", "  1. sub", "  2. sub two", "2. b"],
+            "{r:#?}"
+        );
+    }
+
     /// A bullet is structure and is faint; an ordered list's number is content
     /// and is not.
     #[test]

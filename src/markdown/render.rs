@@ -13,7 +13,7 @@ use crate::syntax::{Lang, Stream};
 use crate::render::{Line, Span, Style};
 
 use super::line::{STRUCK, based_line, push_span, span, spans_width};
-use super::parse::{Align, Block, InlineStyle, Run};
+use super::parse::{Align, Block, InlineStyle, ListMarker, Run};
 use super::wrap::{truncate, wrap};
 
 /// How a reply is drawn, beyond the width it is drawn at.
@@ -399,10 +399,9 @@ fn render_block_with(b: &Block, width: usize, code: Option<&mut CodePaint>) -> V
             out
         }
         Block::List {
-            ordered,
-            start,
             items,
             indents,
+            markers,
         } => {
             let mut out = Vec::new();
             for (i, it) in items.iter().enumerate() {
@@ -415,13 +414,15 @@ fn render_block_with(b: &Block, width: usize, code: Option<&mut CodePaint>) -> V
                 // competes with it down a long list. An ordered list's number
                 // is content — it is what the prose refers back to — so it is
                 // not de-emphasised; a bullet is pure structure and is.
-                let (marker, marker_role) = if *ordered {
-                    // `start + i`, not `i + 1`: numbering from the index
-                    // inside the block made every item of a six-point answer
-                    // read `1.`.
-                    (format!("{}. ", start + i), Role::Plain)
-                } else {
-                    ("· ".to_string(), Role::Faint)
+                //
+                // The marker is read, not worked out here: the parse counted each
+                // item at the level it was written at, where the nesting was still
+                // known. Counting over this one flat vector instead — the `start + i`
+                // this replaces — read a `-` under a `1.` as that list's third
+                // numbered point, and never restarted a nested `1.`.
+                let (marker, marker_role) = match markers.get(i) {
+                    Some(ListMarker::Number(n)) => (format!("{n}. "), Role::Plain),
+                    _ => ("· ".to_string(), Role::Faint),
                 };
                 // Columns, not bytes — `"· "` is two columns and three — and
                 // the nest goes inside this arithmetic so a wrapped

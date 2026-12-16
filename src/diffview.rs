@@ -614,8 +614,8 @@ impl Editor {
             } = r;
             // A `<source>` can name a format this machine cannot decode, an `.avif` with no
             // converter being the common one: the browser then draws the `<img>`, and so do we.
-            // Bytes that have not arrived are not that, so a fetch in flight ends the reference
-            // here rather than drawing its fallback in a picture's place.
+            // Bytes still on their way are not that: the reference draws its `<img>` fallback if
+            // the markup named one, and the refresh replaces it once the fetch lands.
             let Some((target, path, pic)) = self
                 .picture_bytes(&target, dir.as_deref(), max_px, started)
                 .map(|(path, pic)| (target, path, pic))

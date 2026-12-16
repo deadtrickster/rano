@@ -739,6 +739,19 @@ impl Fetcher {
         self.failed.get(&cache_key(target)).map(|s| s.as_str())
     }
 
+    /// Whether this target is somewhere between `request` and an answer: queued, in flight,
+    /// or waiting on the reader. A reference still on its way is not one this machine cannot
+    /// decode, and only that difference decides whether a `<picture>` should fall back.
+    pub fn pending(&self, target: &str) -> bool {
+        let url = match classify(target) {
+            Target::Allowed { url, .. } | Target::Other { url, .. } => url,
+            Target::Local | Target::Rejected(_) => return false,
+        };
+        self.seen.contains(&url)
+            && !self.ready.contains_key(&url)
+            && !self.failed.contains_key(&url)
+    }
+
     /// What to say to the reader, drained so each refusal is said once.
     pub fn take_say(&mut self) -> Vec<String> {
         std::mem::take(&mut self.say)

@@ -614,12 +614,15 @@ impl Editor {
             } = r;
             // A `<source>` can name a format this machine cannot decode, an `.avif` with no
             // converter being the common one: the browser then draws the `<img>`, and so do we.
-            // Bytes still on their way are not that: the reference draws its `<img>` fallback if
-            // the markup named one, and the refresh replaces it once the fetch lands.
-            let Some((target, path, pic)) = self
-                .picture_bytes(&target, dir.as_deref(), max_px, started)
-                .map(|(path, pic)| (target, path, pic))
-                .or_else(|| {
+            // Bytes still on their way are not that: falling through there would request the
+            // fallback's host and ask the reader about a picture the winner is about to replace.
+            let got = self.picture_bytes(&target, dir.as_deref(), max_px, started);
+            let pending = self.image_fetch.pending(&target);
+            let Some((target, path, pic)) =
+                got.map(|(path, pic)| (target, path, pic)).or_else(|| {
+                    if pending {
+                        return None;
+                    }
                     let alt_target = fallback?;
                     let (path, pic) =
                         self.picture_bytes(&alt_target, dir.as_deref(), max_px, started)?;
@@ -1594,6 +1597,73 @@ mod tests {
             picture_blocks(&ed).len(),
             2,
             "and the picture arrives on a later tick, unasked"
+        );
+    }
+
+    #[test]
+    fn a_picture_in_flight_does_not_ask_about_its_fallback_host() {
+        // The `<source>` is on an allowlisted host and the `<img>` is on one nobody named.
+        // While the source is still coming the fallback must not be requested: that would put
+        // a question about its host on the status row for a picture the winner replaces.
+        let d = temp_dir("picfall");
+        const DOC: &str = "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"https://raw.githubusercontent.com/o/r/main/a.png\">\n  <img src=\"https://offlist.test/b.png\">\n</picture>\n";
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let stub = Arc::new(Stub {
+            entered: Some(entered_tx),
+            gate: Mutex::new(Some(release_rx)),
+            ..Stub::default()
+        });
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, stub.clone(), &[]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        ed.image_fetch_poll();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the source's fetch has begun");
+        assert!(
+            ed.image_fetch.ask().is_none(),
+            "asked about the fallback's host while the source was coming: {:?}",
+            ed.image_fetch.ask().map(|a| a.host.clone())
+        );
+        let asked = stub.asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().all(|u| !u.contains("offlist.test")),
+            "the fallback was requested: {asked:?}"
+        );
+        drop(release_tx);
+        drain(&mut ed);
+        assert_eq!(
+            picture_blocks(&ed).len(),
+            1,
+            "the source draws once it lands"
+        );
+    }
+
+    #[test]
+    fn a_refused_source_still_falls_back_to_its_img() {
+        // Declining the `<source>`'s host is not the source still coming: the browser's rule
+        // is that an unavailable source shows the `<img>`, and the "no" was about the source's
+        // host, not about the placeholder's. If `pending` ever grew to cover an answered deny
+        // this fallthrough would quietly become a blank row.
+        let d = temp_dir("refsrc");
+        const DOC: &str = "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"https://offlist.test/s.png\">\n  <img src=\"https://raw.githubusercontent.com/o/r/main/b.png\">\n</picture>\n";
+        let stub = Arc::new(Stub::default());
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, stub.clone(), &[("offlist.test", false)]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        drain(&mut ed);
+        assert_eq!(picture_blocks(&ed).len(), 1, "the <img> draws");
+        let asked = stub.asked.lock().unwrap().clone();
+        assert!(
+            asked
+                .iter()
+                .any(|u| u.contains("raw.githubusercontent.com")),
+            "the <img> was fetched: {asked:?}"
+        );
+        assert!(
+            ed.image_fetch.ask().is_none(),
+            "no new question: the <img> is on an allowlisted host"
         );
     }
 

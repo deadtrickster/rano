@@ -581,7 +581,11 @@ impl Editor {
     /// order and resolved against its directory; an unreadable one is skipped, not flashed.
     /// Which `<source>` candidate a `<picture>` gives is the background the terminal reported
     /// (OSC 11) deciding, and its `<img>` is what is tried when the machine cannot decode it.
-    fn document_images(&self, text: &str) -> Vec<Img> {
+    ///
+    /// A URL is the fetcher's and not the disk's: it is queued here and drawn from the reader's
+    /// cache once its bytes have arrived. Nothing waits - a reference still arriving is left out
+    /// of this frame, and [`Editor::image_fetch_poll`] redraws the view with it when it lands.
+    fn document_images(&mut self, text: &str) -> Vec<Img> {
         if !self.images {
             return Vec::new();
         }
@@ -590,23 +594,18 @@ impl Editor {
             .buf
             .name
             .as_deref()
-            .and_then(std::path::Path::parent);
+            .and_then(std::path::Path::parent)
+            .map(|d| d.to_path_buf());
         let column = self.text_grid().0;
         let max_px = crate::image::box_px(column);
         // One conversion budget for the whole document, not one per picture; a reference past it draws nothing.
         let started = std::time::Instant::now();
-        let read = |target: &str| -> Option<crate::image::Pic> {
-            if !crate::image::is_png(Some(std::path::Path::new(target)))
-                && started.elapsed() > crate::image::CONVERT_TIMEOUT
-            {
-                return None;
-            }
-            crate::image::read(target, dir, max_px).ok()
-        };
         let mut out = Vec::new();
         // In the order the document names them: `splice_pictures` anchors each picture at the
         // first row at or past the one before it, so a list out of order hangs a banner under
-        // an unrelated paragraph instead of under its own markup.
+        // an unrelated paragraph instead of under its own markup. That is why a fetched picture
+        // comes out of this same walk: a second pass appending what had arrived would put every
+        // late picture at the end of the list, and so at the end of the document.
         for r in crate::markdown::image_refs(text, self.background_light) {
             let crate::markdown::ImageRef {
                 alt,
@@ -615,18 +614,26 @@ impl Editor {
             } = r;
             // A `<source>` can name a format this machine cannot decode, an `.avif` with no
             // converter being the common one: the browser then draws the `<img>`, and so do we.
-            let Some((target, pic)) = read(&target).map(|pic| (target, pic)).or_else(|| {
-                let alt_target = fallback?;
-                let pic = read(&alt_target)?;
-                Some((alt_target, pic))
-            }) else {
+            // Bytes that have not arrived are not that, so a fetch in flight ends the reference
+            // here rather than drawing its fallback in a picture's place.
+            let Some((target, path, pic)) = self
+                .picture_bytes(&target, dir.as_deref(), max_px, started)
+                .map(|(path, pic)| (target, path, pic))
+                .or_else(|| {
+                    let alt_target = fallback?;
+                    let (path, pic) =
+                        self.picture_bytes(&alt_target, dir.as_deref(), max_px, started)?;
+                    Some((alt_target, path, pic))
+                })
+            else {
                 continue;
             };
-            let path = crate::image::resolve(&target, dir);
             out.push(Img {
                 // The bytes ride the id: a document whose picture changed at the same path
                 // re-renders as a new image rather than the old bitmap.
                 id: crate::term::graphics::content_id(&path.to_string_lossy(), &pic.png),
+                // The reference the anchor row shows is the document's own target, cache path
+                // or no: `picture_anchor` finds the row by the text between the brackets.
                 cells: (0, 0),
                 alt,
                 target,
@@ -635,6 +642,114 @@ impl Editor {
             });
         }
         out
+    }
+
+    /// One reference's bytes, and the file they came from: a path off the disk beside its
+    /// document, a URL out of the reader's cache once the fetch has landed, nothing at all for
+    /// one still coming. `Fetcher::request` queues and returns, which is what keeps a socket out
+    /// of the frame; a fetch that ended is what makes [`Editor::image_fetch_poll`] say dirty.
+    fn picture_bytes(
+        &mut self,
+        target: &str,
+        dir: Option<&std::path::Path>,
+        max_px: u32,
+        started: std::time::Instant,
+    ) -> Option<(std::path::PathBuf, crate::image::Pic)> {
+        let path = match crate::image::fetch::classify(target) {
+            crate::image::fetch::Target::Local => crate::image::resolve(target, dir),
+            // Allowed, asked about, or refused: the fetcher is the one that says which, and the
+            // refusal is its sentence about this address rather than a filesystem error here.
+            _ => {
+                self.image_fetch.request(target);
+                self.image_fetch.ready(target).map(|p| p.to_path_buf())?
+            }
+        };
+        if !crate::image::is_png(Some(&path)) && started.elapsed() > crate::image::CONVERT_TIMEOUT {
+            return None;
+        }
+        let pic = crate::image::read(&path.to_string_lossy(), None, max_px).ok()?;
+        Some((path, pic))
+    }
+
+    /// The fetcher's turn, from the tick: collect what arrived, say what it refused, put the one
+    /// question it owes, and redraw a preview a picture came into. Nothing here waits - the whole
+    /// point of the layer is that a frame is never held open for a round trip.
+    pub(crate) fn image_fetch_poll(&mut self) -> bool {
+        let mut dirty = self.image_fetch.poll();
+        let says = self.image_fetch.take_say();
+        if let Some((first, rest)) = says.split_first() {
+            // The status row carries one sentence; the rest go out only under `RANO_IMAGE_DEBUG`.
+            // stderr is the alternate screen this is drawn into, so an unasked spill is a scar on
+            // the glass until the rows over it change - which is why the plugin's are gated too.
+            if std::env::var_os("RANO_IMAGE_DEBUG").is_some() {
+                for why in rest {
+                    eprintln!("rano: {why}");
+                }
+            }
+            let msg = if rest.is_empty() {
+                first.clone()
+            } else {
+                format!("{first} ({} more: RANO_IMAGE_DEBUG shows them)", rest.len())
+            };
+            self.flash(&msg);
+            dirty = true;
+        }
+        // Checked whether or not this poll surfaced the question: if the row was busy with
+        // another prompt at the moment it arose, this is the next chance to put it.
+        if self.prompt.is_none() && self.image_fetch.ask().is_some() {
+            self.prompt = Some(crate::prompt::Prompt {
+                kind: crate::prompt::PromptKind::ConfirmImageHost,
+                text: String::new(),
+                cursor: 0,
+            });
+            dirty = true;
+        }
+        if dirty {
+            self.refresh_view_pictures();
+        }
+        dirty
+    }
+
+    /// The open preview's pictures, rebuilt whole from the same walk that made them. A picture
+    /// that arrived late cannot be appended to the list the view holds: `splice_pictures` only
+    /// moves forward, so an entry added at the end is anchored after every row already placed -
+    /// under somebody else's markup, or off the end of the document.
+    fn refresh_view_pictures(&mut self) -> bool {
+        // Out of `self` and back in: the rebuild asks the fetcher, which lives on the editor.
+        let Some(mut view) = self.diff_view.take() else {
+            return false;
+        };
+        let text = match &view.source {
+            Source::Markdown { text, .. } => text.clone(),
+            _ => {
+                self.diff_view = Some(view);
+                return false;
+            }
+        };
+        let images = self.document_images(&text);
+        let changed = match &mut view.source {
+            Source::Markdown { images: have, .. } => {
+                let same = have.len() == images.len()
+                    && have
+                        .iter()
+                        .zip(&images)
+                        .all(|(a, b)| a.id == b.id && a.target == b.target);
+                if !same {
+                    *have = images;
+                }
+                !same
+            }
+            _ => false,
+        };
+        if !changed {
+            self.diff_view = Some(view);
+            return false;
+        }
+        let w = self.pane_w();
+        view.render(w);
+        self.diff_view = Some(view);
+        self.sync_image();
+        true
     }
 
     /// Bring the terminal's pictures in line with the open view: upload one it lacks,
@@ -1101,7 +1216,10 @@ mod tests {
     use crate::buffer::Buffer;
     use crate::config::Config;
     use crate::encoding::Encoding;
+    use crate::term::{KeyCode, KeyEvent, Mods};
     use std::path::Path;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{Arc, Mutex};
 
     /// A temp dir of our own, gone when the test ends. Tagged, because the suite runs these
     /// in one process and two tests must not write over one another's pictures.
@@ -1148,6 +1266,130 @@ mod tests {
         imgs.iter().map(|i| i.target.clone()).collect()
     }
 
+    /// A puller that hands back what the test named and records every address it was asked for.
+    /// `gate` parks a fetch until the test drops its sender and `entered` says the fetch got
+    /// that far: together they make "nothing has arrived yet" a fact rather than a race, which
+    /// is the only way a test can show a frame was not held open for a round trip.
+    struct Stub {
+        asked: Mutex<Vec<String>>,
+        entered: Option<Sender<()>>,
+        gate: Mutex<Option<Receiver<()>>>,
+        body: Vec<u8>,
+        fail: Option<String>,
+    }
+
+    /// The default stub ANSWERS with a picture: a stub that refuses cannot be the starting point
+    /// of a test that expects a picture to appear.
+    impl Default for Stub {
+        fn default() -> Self {
+            Stub {
+                asked: Mutex::new(Vec::new()),
+                entered: None,
+                gate: Mutex::new(None),
+                body: png_bytes(20, 12),
+                fail: None,
+            }
+        }
+    }
+
+    impl crate::image::fetch::Fetch for Stub {
+        fn fetch(&self, url: &str, out: &Path) -> Result<(), String> {
+            self.asked.lock().unwrap().push(url.to_string());
+            if let Some(tx) = &self.entered {
+                let _ = tx.send(());
+            }
+            // The floor is what makes "nothing has arrived yet" a measurement rather than a
+            // race. It is long because the test never waits for it: dropping the sender ends it.
+            let parked = self.gate.lock().unwrap().take();
+            if let Some(rx) = parked {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+            }
+            if let Some(why) = &self.fail {
+                return Err(why.clone());
+            }
+            std::fs::write(out, &self.body).map_err(|e| e.to_string())
+        }
+    }
+
+    /// The fetcher under test: the stub's pull, and a cache and an answer file inside the test's
+    /// own directory, so no test touches a network or anyone's real host answers.
+    fn wired(
+        dir: &Path,
+        stub: Arc<Stub>,
+        answers: &[(&str, bool)],
+    ) -> crate::image::fetch::Fetcher {
+        let mut hosts = crate::image::fetch::Hosts::at(&dir.join("image-hosts"));
+        for (host, yes) in answers {
+            hosts.set(host, *yes).expect("an answer written down");
+        }
+        crate::image::fetch::Fetcher::with(
+            stub as Arc<dyn crate::image::fetch::Fetch>,
+            crate::image::fetch::cache_dir_under(dir),
+            hosts,
+        )
+    }
+
+    /// The tick, over and over, until the fetcher owes nothing: a fetch ends BETWEEN two polls,
+    /// so a picture appears on the poll after the one that started it.
+    fn drain(ed: &mut Editor) {
+        for _ in 0..500 {
+            ed.image_fetch_poll();
+            if !ed.image_fetch.busy() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the fetch never ended");
+    }
+
+    fn rows(ed: &Editor) -> Vec<String> {
+        ed.diff_view
+            .as_ref()
+            .expect("a preview to read rows from")
+            .lines
+            .iter()
+            .map(|l| l.plain())
+            .collect()
+    }
+
+    /// The row a reference left behind. The renderer writes the ALT TEXT and drops the markup,
+    /// so this is the only handle a test has on where a picture's own reference sits.
+    fn row_of(rows: &[String], alt: &str) -> usize {
+        rows.iter()
+            .position(|r| r.trim() == alt)
+            .unwrap_or_else(|| panic!("no row reading {alt:?} in {rows:?}"))
+    }
+
+    /// Each picture's first row and its id: a run of placeholder rows is one picture, and
+    /// [`crate::term::graphics::placeholder_style`] hides the id in the row's foreground colour.
+    fn picture_blocks(ed: &Editor) -> Vec<(usize, u32)> {
+        let view = ed.diff_view.as_ref().expect("a preview to read rows from");
+        let mut out: Vec<(usize, u32)> = Vec::new();
+        let mut prev: Option<(usize, u32)> = None;
+        for (i, line) in view.lines.iter().enumerate() {
+            let id = line.plain().contains('\u{10EEEE}').then(|| {
+                line.spans
+                    .iter()
+                    .find_map(|s| s.style.raw.fg_rgb)
+                    .map(|b| (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32)
+                    .expect("a placeholder row carries its picture's id")
+            });
+            match (id, prev) {
+                // The same picture's next row: not a new block.
+                (Some(id), Some((r, p))) if r + 1 == i && p == id => {}
+                (Some(id), _) => out.push((i, id)),
+                (None, _) => {}
+            }
+            prev = id.map(|id| (i, id));
+        }
+        out
+    }
+
+    /// The ids `document_images` gives now, in the order the document names its references.
+    fn walk_ids(ed: &mut Editor, doc: &str) -> Vec<u32> {
+        ed.document_images(doc).iter().map(|i| i.id).collect()
+    }
+
     #[test]
     fn a_picture_draws_the_one_candidate_the_terminals_background_picked() {
         let d = temp_dir("picture");
@@ -1177,7 +1419,7 @@ mod tests {
         write_png(&d.0, "second.png", 6, 6);
         write_png(&d.0, "third.png", 8, 8);
         const DOC: &str = "![first](first.png)\n\n<img src=\"second.png\" alt=\"second\">\n\n![third](third.png)\n";
-        let ed = editor_in(&d.0, "notes.md", DOC);
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
         assert_eq!(
             targets(&ed.document_images(DOC)),
             vec![
@@ -1197,7 +1439,7 @@ mod tests {
         const NOT_A_FILE: &str =
             "<picture><source srcset=\"notapicture\"><img src=\"banner.png\"></picture>\n";
         std::fs::create_dir(d.0.join("notapicture")).expect("a directory that is no picture");
-        let ed = editor_in(&d.0, "notes.md", MISSING);
+        let mut ed = editor_in(&d.0, "notes.md", MISSING);
         // A name this machine has nothing for is the `.avif` with no converter: the browser
         // draws the `<img>` in that case, and so do we.
         let imgs = ed.document_images(MISSING);
@@ -1246,5 +1488,210 @@ mod tests {
             ed.document_images(DOC).is_empty(),
             "the flag stops it before any file is read"
         );
+    }
+
+    #[test]
+    fn a_picture_that_arrives_late_draws_under_its_own_reference() {
+        // `splice_pictures` anchors each picture at the first row at or past the one before it,
+        // so a late picture APPENDED to the list the view holds lands after every row already
+        // placed - at the end of the document rather than under its own markup.
+        let d = temp_dir("late");
+        write_png(&d.0, "local.png", 8, 8);
+        const DOC: &str =
+            "![moon](https://example.test/moon.png)\n\nsome prose\n\n![local](local.png)\n";
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, Arc::new(Stub::default()), &[("example.test", true)]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        let before = rows(&ed);
+        assert_eq!(
+            picture_blocks(&ed),
+            vec![(row_of(&before, "local") + 1, walk_ids(&mut ed, DOC)[0])],
+            "the file beside the document draws while the address is still coming: {before:?}"
+        );
+        drain(&mut ed);
+        let after = rows(&ed);
+        let (moon, local) = (row_of(&after, "moon"), row_of(&after, "local"));
+        let ids = walk_ids(&mut ed, DOC);
+        assert_eq!(ids.len(), 2, "the walk has both by now");
+        assert_eq!(
+            picture_blocks(&ed),
+            vec![(moon + 1, ids[0]), (local + 1, ids[1])],
+            "each picture under its own reference, in the order the document names them: {after:?}"
+        );
+    }
+
+    #[test]
+    fn fetched_pictures_keep_the_order_the_document_named_them_in() {
+        // The mixed case: the middle reference is a file and the two around it are addresses,
+        // so a late arrival is the only thing that can move a picture out of order.
+        let d = temp_dir("mixed");
+        write_png(&d.0, "mid.png", 8, 8);
+        const DOC: &str = "![one](https://example.test/one.png)\n\n![mid](mid.png)\n\n![three](https://example.test/three.png)\n";
+        let stub = Arc::new(Stub::default());
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, stub.clone(), &[("example.test", true)]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        drain(&mut ed);
+        let rows = rows(&ed);
+        let (one, mid, three) = (
+            row_of(&rows, "one"),
+            row_of(&rows, "mid"),
+            row_of(&rows, "three"),
+        );
+        let ids = walk_ids(&mut ed, DOC);
+        assert_eq!(
+            picture_blocks(&ed),
+            vec![(one + 1, ids[0]), (mid + 1, ids[1]), (three + 1, ids[2])],
+            "the two fetched pictures sit where their own markup is, not after the local one: {rows:?}"
+        );
+        assert_eq!(
+            stub.asked.lock().unwrap().len(),
+            2,
+            "each address asked once, whatever the redraws"
+        );
+    }
+
+    #[test]
+    fn a_fetch_in_flight_leaves_the_frame_go_on() {
+        // The whole reason the fetcher is polled rather than awaited: a socket must not hold a
+        // frame open. The pull parks, and the preview goes on showing what it has.
+        let d = temp_dir("inflight");
+        write_png(&d.0, "local.png", 8, 8);
+        const DOC: &str =
+            "![moon](https://example.test/moon.png)\n\nsome prose\n\n![local](local.png)\n";
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let stub = Arc::new(Stub {
+            entered: Some(entered_tx),
+            gate: Mutex::new(Some(release_rx)),
+            ..Stub::default()
+        });
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, stub.clone(), &[("example.test", true)]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        ed.image_fetch_poll();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the fetch has begun");
+        assert!(ed.image_fetch.busy(), "the round trip is still going");
+        let rows = rows(&ed);
+        let blocks = picture_blocks(&ed);
+        assert_eq!(
+            blocks.len(),
+            1,
+            "the address draws nothing while it is coming: {rows:?}"
+        );
+        assert_eq!(blocks[0].0, row_of(&rows, "local") + 1);
+        let cache = crate::image::fetch::cache_dir_under(&d.0);
+        let landed = std::fs::read_dir(&cache).map(|rd| rd.count()).unwrap_or(0);
+        assert_eq!(
+            landed, 0,
+            "no byte of it has arrived while the pull is parked"
+        );
+        drop(release_tx);
+        drain(&mut ed);
+        assert_eq!(
+            picture_blocks(&ed).len(),
+            2,
+            "and the picture arrives on a later tick, unasked"
+        );
+    }
+
+    #[test]
+    fn a_refused_host_draws_nothing_and_says_why() {
+        let d = temp_dir("denied");
+        const DOC: &str = "# Title\n\n![nope](https://evil.test/nope.png)\n";
+        let stub = Arc::new(Stub::default());
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, stub.clone(), &[("evil.test", false)]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        ed.image_fetch_poll();
+        let rows = rows(&ed);
+        assert!(
+            rows.iter().all(|r| !r.contains('\u{10EEEE}')),
+            "a host the reader refused draws nothing: {rows:?}"
+        );
+        let said = ed.status_text().unwrap_or_default();
+        assert!(
+            said.contains("evil.test"),
+            "the reader is told which host: {said:?}"
+        );
+        assert!(
+            said.contains("you said no"),
+            "and that the answer was their own: {said:?}"
+        );
+        assert!(!ed.image_fetch.busy(), "a refusal owes nothing");
+        assert!(
+            stub.asked.lock().unwrap().is_empty(),
+            "a refused host is ended before any request is made"
+        );
+    }
+
+    #[test]
+    fn a_fetch_that_failed_says_so_and_draws_nothing() {
+        let d = temp_dir("failed");
+        const DOC: &str = "![moon](https://example.test/moon.png)\n";
+        let stub = Arc::new(Stub {
+            fail: Some("HTTP 404: no picture there".to_string()),
+            ..Stub::default()
+        });
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, stub.clone(), &[("example.test", true)]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        drain(&mut ed);
+        let rows = rows(&ed);
+        assert!(
+            rows.iter().all(|r| !r.contains('\u{10EEEE}')),
+            "nothing arrived, so nothing draws: {rows:?}"
+        );
+        let said = ed.status_text().unwrap_or_default();
+        assert!(
+            said.contains("404"),
+            "the reader is told what came back: {said:?}"
+        );
+    }
+
+    #[test]
+    fn the_question_names_its_host_and_is_asked_once() {
+        let d = temp_dir("ask");
+        const DOC: &str = "![a](https://example.test/a.png)\n\n![b](https://example.test/b.png)\n";
+        let stub = Arc::new(Stub::default());
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.image_fetch = wired(&d.0, stub.clone(), &[]);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        ed.image_fetch_poll();
+        let kind = ed
+            .prompt
+            .as_ref()
+            .expect("a host nobody has answered about puts its question on the row")
+            .kind;
+        assert_eq!(kind, crate::prompt::PromptKind::ConfirmImageHost);
+        let label = ed.prompt_label(kind);
+        assert!(
+            label.contains("example.test"),
+            "the row says which host it is asking about: {label:?}"
+        );
+        assert!(
+            stub.asked.lock().unwrap().is_empty(),
+            "nothing is fetched before the reader answers"
+        );
+        let p = ed.prompt.take().expect("the question on the row");
+        ed.handle_prompt_key(p, KeyEvent::new(KeyCode::Char('y'), Mods::NONE));
+        let file = std::fs::read_to_string(ed.image_fetch.hosts().path()).expect("the answer file");
+        assert_eq!(
+            file.lines()
+                .filter(|l| l.trim() == "allow example.test")
+                .count(),
+            1,
+            "one line for the host, however many pictures named it: {file:?}"
+        );
+        drain(&mut ed);
+        assert_eq!(
+            picture_blocks(&ed).len(),
+            2,
+            "one answer covers every picture on that host"
+        );
+        assert!(ed.prompt.is_none(), "the question is not put again");
+        assert_eq!(stub.asked.lock().unwrap().len(), 2);
     }
 }

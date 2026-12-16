@@ -41,6 +41,9 @@ pub const ALLOWED_HOSTS: &[&str] = &[
     "avatars.githubusercontent.com",
     "gist.githubusercontent.com",
     "objects.githubusercontent.com",
+    // Git LFS media: a repository that stores its pictures in LFS serves every one of them
+    // from here, so a github README's screenshots arrive on this host and nowhere else.
+    "media.githubusercontent.com",
 ];
 
 /// The most one fetched picture may be. Half the 16 MiB the disk reader allows a file it is
@@ -241,9 +244,13 @@ pub fn check_written(url: &str, written: &str) -> Result<(), String> {
         .parse()
         .map_err(|_| format!("curl answered {written:?}, which is not a status"))?;
     if !(200..300).contains(&code) {
-        return Err(format!(
-            "HTTP {code}: no picture there (a redirect is not followed)"
-        ));
+        // Only a 3xx is a redirect, and a 404 told in redirect's words sends the reader to
+        // fix a link that was never the problem.
+        return Err(if (300..400).contains(&code) {
+            format!("HTTP {code}: no picture there (a redirect is not followed)")
+        } else {
+            format!("HTTP {code}: no picture there")
+        });
     }
     match (host_of(effective), host_of(url)) {
         (Ok(got), Ok(asked)) if got == asked => Ok(()),
@@ -1100,6 +1107,53 @@ mod tests {
         assert!(check_written("https://x.test/a.png", "500 https://x.test/a.png").is_err());
         assert!(check_written("https://x.test/a.png", "").is_err());
         assert!(check_written("https://x.test/a.png", "not a status https://x.test").is_err());
+    }
+
+    /// A missing picture and a moved one are different news, and the reader cannot act on the
+    /// wrong one: a 404 is a link to fix, a 302 is a link that was never fetched.
+    #[test]
+    fn a_404_and_a_redirect_are_said_differently() {
+        let e = check_written("https://x.test/a.png", "404 https://x.test/a.png").unwrap_err();
+        assert!(e.contains("HTTP 404"), "{e}");
+        assert!(!e.contains("redirect"), "a 404 is not a redirect: {e}");
+        let e = check_written("https://x.test/a.png", "500 https://x.test/a.png").unwrap_err();
+        assert!(
+            !e.contains("redirect"),
+            "a 500 is not a redirect either: {e}"
+        );
+        // The 3xx keeps the sentence that explains it, because there the reader's address
+        // really did hold a pointer instead of a picture.
+        let e = check_written("https://x.test/a.png", "302 https://other.test/a.png").unwrap_err();
+        assert!(e.contains("HTTP 302"), "{e}");
+        assert!(e.contains("a redirect is not followed"), "{e}");
+    }
+
+    /// Git LFS media, in the whole layer: a repository that keeps its pictures in LFS answers
+    /// every raw reference from this host, so an LFS README would be asked about once per
+    /// repository without the entry - and asked about at all is what an allowlisted host is
+    /// never.
+    #[test]
+    fn the_lfs_media_host_needs_no_question() {
+        let url = "https://media.githubusercontent.com/media/o/r/main/docs/shot.png";
+        assert_eq!(
+            classify(url),
+            Target::Allowed {
+                url: url.to_string(),
+                host: "media.githubusercontent.com".to_string()
+            }
+        );
+        let stub = Arc::new(Stub::default());
+        let (mut f, _d) = fetcher(Arc::clone(&stub));
+        f.request(url);
+        assert!(f.ask().is_none(), "an allowlisted host owes no question");
+        for _ in 0..500 {
+            if f.poll() && f.ready(url).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(f.ready(url).is_some(), "fetched without being asked");
+        assert_eq!(stub.asked.lock().unwrap().len(), 1, "{:?}", stub.asked);
     }
 
     #[test]

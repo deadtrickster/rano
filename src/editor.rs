@@ -268,6 +268,9 @@ pub struct Editor {
     pub(crate) clipboard_out: Option<String>,
     /// The pictures the terminal is holding, so an unchanged frame sends nothing.
     pub(crate) images_held: std::collections::HashMap<u32, (u32, u32)>,
+    /// The pictures a document named by URL: queued by the render, collected by the tick, kept
+    /// in the reader's own cache. See [`crate::image::fetch`].
+    pub(crate) image_fetch: crate::image::fetch::Fetcher,
     pub(crate) mouse_arm: bool,
     pub on_send: Option<crate::send_ctrl::OnSend>,
     /// `M-k`: a quick ask about the selection, preset and answer mode included. A
@@ -460,6 +463,7 @@ impl Editor {
             graphics_out: Vec::new(),
             clipboard_out: None,
             images_held: std::collections::HashMap::new(),
+            image_fetch: crate::image::fetch::Fetcher::default(),
             mouse_arm: false,
             on_send: None,
             on_ask: None,

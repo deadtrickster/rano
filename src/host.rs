@@ -38,6 +38,9 @@ impl Editor {
         dirty |= self.definition_poll();
         dirty |= self.exec_poll();
         dirty |= self.update_poll();
+        // A preview's remote pictures arrive on their own threads: this collects them, says the
+        // refusals and puts the host question. It never holds the frame for a round trip.
+        dirty |= self.image_fetch_poll();
         // The bottom terminal's ptys: drained on every tick, so `ls` answers even when the operator
         // is not pressing keys. Feeding only on a draw is what made it look hung.
         dirty |= self.bottom.feed();

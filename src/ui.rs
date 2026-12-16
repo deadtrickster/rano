@@ -1,7 +1,7 @@
 use crate::buffer::Pos;
 use crate::editor::{Editor, Focus};
 use crate::lsp;
-use crate::prompt::{Prompt, prompt_label};
+use crate::prompt::Prompt;
 use crate::render::{Buffer, Line, Paragraph, Rect, Span, Style, Widget};
 use crate::style::Role;
 use crate::width;
@@ -848,11 +848,7 @@ fn draw_in_alone(buf: &mut Buffer, area: Rect, ed: &Editor, foot_only: bool) -> 
                     }
                 }
             }
-            let (text, _) = prompt_text(
-                p,
-                width as usize,
-                &prompt_label(p.kind, ed.search_case_sensitive, ed.search_regex),
-            );
+            let (text, _) = prompt_text(p, width as usize, &ed.prompt_label(p.kind));
             let mut s: Vec<char> = text.chars().collect();
             s.resize(width as usize, ' ');
             put(
@@ -949,11 +945,7 @@ fn draw_in_alone(buf: &mut Buffer, area: Rect, ed: &Editor, foot_only: bool) -> 
             cursor_at((col as u16).min(width.saturating_sub(1)), status_row);
         } else if ed.info.is_none() && ed.picker.is_none() && ed.diff_view.is_none() {
             if let Some(p) = &ed.prompt {
-                let (_, col) = prompt_text(
-                    p,
-                    width as usize,
-                    &prompt_label(p.kind, ed.search_case_sensitive, ed.search_regex),
-                );
+                let (_, col) = prompt_text(p, width as usize, &ed.prompt_label(p.kind));
                 cursor_at((col as u16).min(width.saturating_sub(1)), status_row);
             } else {
                 let cy = if ed.wrap {

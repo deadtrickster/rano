@@ -13,6 +13,10 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Added
 
+- A markdown preview fetches the pictures its document names. A GitHub host or a file beside
+  the document needs no word; any other host is asked about once and the answer is kept per
+  host in `$XDG_STATE_HOME/rano/image-hosts` (`deny` is an answer like `allow`). Nothing is
+  fetched inside a frame, so a picture arrives on the tick it lands, under its own reference.
 - `M-x plugin-reload` reads the loaded plugin's `.wasm` again and swaps it in only when it
   compiles and survives the load probe. A reload that fails keeps the module that was
   working, and one line says which plugin and why.

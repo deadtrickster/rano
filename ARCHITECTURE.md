@@ -121,7 +121,7 @@ so a server that has stopped costs no rebuild.
 
 | Module | Owns |
 |---|---|
-| `src/diffview.rs` | the view drawn over the text: `Source` (`src/diffview.rs:16`), `DiffKind` (`src/diffview.rs:910`), the one routing decision in `rendered_kind` (`src/diffview.rs:75`) |
+| `src/diffview.rs` | the view drawn over the text: `Source` (`src/diffview.rs:16`), `DiffKind` (`src/diffview.rs:1025`), the one routing decision in `rendered_kind` (`src/diffview.rs:75`) |
 | `src/diff.rs` | Myers with a cap, and `Diff::degraded` for when the cap was hit |
 | `src/sidediff.rs` | the two-panel diff, before left and after right |
 | `src/patch.rs` | a unified diff read back in: files and hunks |
@@ -129,6 +129,7 @@ so a server that has stopped costs no rebuild.
 | `src/review.rs` | a change a host hands the editor to review |
 | `src/marks.rs` | a host's line-addressed marks riding the diagnostic list, and the accept/reject only the editor can carry out |
 | `src/image.rs` | a picture off the disk: the bytes kitty carries, the cell box, the converter's time and memory caps |
+| `src/image/fetch.rs` | a picture a document names over HTTPS: the host policy, one question per host kept in the state dir, the cache outside the tree, and a poll that never holds a frame |
 | `src/pdf.rs` | a PDF page, rasterized by a tool on the machine, every cap an error rather than a truncation |
 | `src/export.rs` | a buffer as HTML, ANSI, a markdown fence or text; the only path that highlights without drawing |
 | `src/logtail.rs` | a tailed file's bookkeeping: a sparse index and no rows; reads on the calling thread (`poll` `src/logtail.rs:79`) |
@@ -171,7 +172,7 @@ a frame, or names a colour (`src/agent/mod.rs:1`).
 | Module | Owns | Must not reach into |
 |---|---|---|
 | `src/main.rs` | arguments, the terminal, the loop, `layout` (`src/main.rs:1010`), `draw_frame` (`src/main.rs:1090`), the panel's socket (`pump` `src/main.rs:772`), the host key map (`host_map` `src/main.rs:1258`) | the conversation and the buffer: they are the editor's |
-| `src/host.rs` | `tick`, `next_wakeup`, and `key`, the routing the binary and an embedder agree on (`src/host.rs:147`) | policy; it is the door, not the decision |
+| `src/host.rs` | `tick`, `next_wakeup`, and `key`, the routing the binary and an embedder agree on (`src/host.rs:150`) | policy; it is the door, not the decision |
 | `src/bottomterm.rs` | a tab as a pty plus a `vt100::Parser`, drained on a 256 KiB `FEED_BUDGET` per tick (`src/bottomterm.rs:16`), and the FIFO a shell's `rano` writes | the plugin ABI; this is native code by design |
 | `src/server.rs` | the opt-in `--server` socket and its client; the wire is `path:line:col` | the editor; a `Request` comes back on a channel |
 | `src/update.rs`, `src/update_ctrl.rs` | the version check and the install behind a prompt; the controller is the poller pair | the network from anywhere else |
@@ -211,15 +212,15 @@ timeout.
 
 What is polled is `Editor::tick` (`src/host.rs:20`), in this order: `load_poll`, the gutter's column
 count, `line_count_poll`, `diag_flush`, `tick_status`, `panel.tick_turn`, `lsp_poll`, `lsp_flush`,
-`completion_retry_poll`, `exec_poll`, `update_poll`, `bottom.feed`, the open FIFO,
+`completion_retry_poll`, `exec_poll`, `update_poll`, `image_fetch_poll`, `bottom.feed`, the open FIFO,
 `start_pending_load`, the path and prompt hints, the diff and info views, `panel_watch_folder`, the
 text height, the prefix card, then `apply_startup_pos`, `adjust_scroll`, `adjust_scroll_x` and
 `ensure_highlight`. Every one is a `try_recv` or a non-blocking read.
 
-The wakeup deadline is `Editor::next_wakeup` (`src/host.rs:124`) and nothing else shortens it: zero
+The wakeup deadline is `Editor::next_wakeup` (`src/host.rs:127`) and nothing else shortens it: zero
 while the loader is saturated, 8 ms while a file arrives or is counted (`src/host.rs:15`), 200 ms
 idle (`src/host.rs:11`), clamped to a pending prefix card's due moment plus one millisecond
-(`src/host.rs:135-140`). `poll_inputs` applies it with `libc::poll` over the tty's raw fd plus
+(`src/host.rs:138-143`). `poll_inputs` applies it with `libc::poll` over the tty's raw fd plus
 `ed.bottom.master_fds()` (`src/main.rs:689-697`).
 
 Drawing happens once per pass and only when something dirtied it. The picture bytes go out first,
@@ -229,7 +230,7 @@ because a placeholder row is only filled from a terminal that already holds the 
 (`src/main.rs:582`). The panel's read mark is acked after the rows are on the glass, never on
 receipt (`src/main.rs:595-600`).
 
-The same block names the tab: `Editor::tab_title` (`src/editor.rs:3355`) is the buffer on screen -
+The same block names the tab: `Editor::tab_title` (`src/editor.rs:3359`) is the buffer on screen -
 the file's basename, the folder's own name for a folder, `untitled` for a scratch buffer - and
 `set_title` writes it only when that text changed, because an OSC 2 per frame is an escape sequence
 per frame and some terminals redraw the tab bar for one.
@@ -244,7 +245,7 @@ attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:8
 ## One keystroke, down and back
 
 1. `Terminal::events()` yields `Event::Key` (`src/main.rs:637`) and the host calls `rano::host::key`
-   (`src/host.rs:147`), which gives the focused bottom terminal first refusal (`bottom_key`
+   (`src/host.rs:150`), which gives the focused bottom terminal first refusal (`bottom_key`
    `src/keys.rs:201`) and otherwise calls `Editor::handle_key` (`src/keys.rs:104`).
 2. `handle_key` refreshes the soft-wrap table, asks a plugin `on_key` when the buffer is one a
    provider drew (`src/keys.rs:110`), then the panel's map, the completion popup, a host's chord
@@ -254,16 +255,16 @@ attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:8
    over the global one. A `Command` runs (`run_command` `src/commands.rs:1754`, which calls
    `(c.run)(self)`), a `Prefix` waits for its next key, and an unbound printable character is
    typed - only when the innermost editor map is `global` (`src/commands.rs:1576-1586`).
-4. Typing: `insert_char` (`src/editor.rs:2508`) refuses a read-only view, takes the marked span,
-   `begin_action(Insert, ...)` (`src/editor.rs:1274`) snapshots the pre-edit rows into
+4. Typing: `insert_char` (`src/editor.rs:2512`) refuses a read-only view, takes the marked span,
+   `begin_action(Insert, ...)` (`src/editor.rs:1278`) snapshots the pre-edit rows into
    `BufferState::pending`, the selection goes, `Buffer::insert_char` (`src/buffer.rs:374`) writes
-   through `Rows`, the cursor moves, and `finish_step` (`src/editor.rs:1303`) records the post-edit
+   through `Rows`, the cursor moves, and `finish_step` (`src/editor.rs:1307`) records the post-edit
    rows, coalesces a run of typing into one step, and pushes onto `BufferState::undo`.
-5. `edit_invalidate_row` (`src/editor.rs:1161`) bumps `edit_gen`, marks the wrap table, the
+5. `edit_invalidate_row` (`src/editor.rs:1165`) bumps `edit_gen`, marks the wrap table, the
    highlight and the diagnostics dirty, flags the LSP document, and cancels a load still arriving so
    it cannot land underneath.
 6. The loop marks the frame dirty; the next pass runs `tick` (scroll, then the viewport's highlight
-   only - `ensure_highlight` `src/editor.rs:1107` over `Highlighter::refresh_window`), then
+   only - `ensure_highlight` `src/editor.rs:1111` over `Highlighter::refresh_window`), then
    `draw_frame` → `ui::draw_in` (`src/ui.rs:452`) lays the viewport out as `Line`s into the cell
    buffer, and `Terminal::draw_buffer` writes the rows that changed. The keystroke itself never
    writes to the terminal.
@@ -304,7 +305,7 @@ are non-blocking, the host puts their fds in the poll set, and `BottomTerm::feed
 (`src/bottomterm.rs:591`) drains them in `tick` so `yes` cannot freeze the frame. `LogTail::poll`
 (`src/logtail.rs:79`) and `logsearch::scan` (`src/logsearch.rs:68`) read on the calling thread. And
 `exec_ctrl::run_filter` (`src/exec_ctrl.rs:319`) blocks on purpose: it is gofmt-before-save with a
-5 s bound (`FORMAT_TIMEOUT` `src/editor.rs:5009`), not a keystroke path.
+5 s bound (`FORMAT_TIMEOUT` `src/editor.rs:5013`), not a keystroke path.
 
 ## Cargo features
 
@@ -339,10 +340,10 @@ Add a key binding: the same map in `Keymaps::standard()`, or the mode's own map 
 line lands in, applied by `apply_key_config` `src/commands.rs:1684`). A chord that must mean the
 same thing in letibot belongs in `src/agent/keys.rs`.
 
-Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:910`), the
+Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:1025`), the
 routing in `rendered_kind` (`src/diffview.rs:75`), the rows in `render` (`src/diffview.rs:167`), a
 mode map wired into `editor_keymaps` (`src/commands.rs:1481`), and `refresh_diff_view`
-(`src/diffview.rs:812`) if it must re-render on a width or a change.
+(`src/diffview.rs:927`) if it must re-render on a width or a change.
 
 Add a plugin hook: a name the host recognises by prefix - `on_*` is text in and text out,
 `provider_*` also gets the viewport - a wrapper in `src/plugin.rs` beside `on_open`

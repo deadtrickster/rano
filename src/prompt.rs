@@ -32,6 +32,9 @@ pub enum PromptKind {
     /// The save's directory does not exist; `pending_write` and `pending_dir` hold
     /// the write and the directory to make.
     ConfirmMkdir,
+    /// A document named pictures on a host the reader has never answered about. The fetcher
+    /// holds the question - and every reference behind it - until this is answered.
+    ConfirmImageHost,
     ReplaceAsk,
 }
 
@@ -64,6 +67,9 @@ fn label_text(kind: PromptKind) -> &'static str {
             "File changed on disk since it was read. Overwrite? (y, n, d for diff) "
         }
         PromptKind::ConfirmMkdir => "Directory does not exist; create it? (y or n) ",
+        // The fallback for the one prompt whose label is not a constant; the host the question
+        // is about comes from the fetcher - see [`Editor::prompt_label`].
+        PromptKind::ConfirmImageHost => "Fetch pictures from this host? (y or n, remembered) ",
         PromptKind::ReplaceAsk => "Replace? (y, n, a, q) ",
     }
 }
@@ -96,6 +102,17 @@ pub(crate) fn prompt_label(kind: PromptKind, case_sensitive: bool, regex: bool) 
 }
 
 impl Editor {
+    /// The label for the row, with the one label that is not fixed: the fetch question names
+    /// the host it is asking about, and only the fetcher knows which that is.
+    pub(crate) fn prompt_label(&self, kind: PromptKind) -> String {
+        if kind == PromptKind::ConfirmImageHost
+            && let Some(ask) = self.image_fetch.ask()
+        {
+            return ask.label();
+        }
+        prompt_label(kind, self.search_case_sensitive, self.search_regex)
+    }
+
     // ---------- prompt history ----------
 
     /// The history list recorded for a prompt kind: search queries, exec commands,
@@ -207,6 +224,25 @@ impl Editor {
                 }
                 if let KeyCode::Char(c) = key.code {
                     self.answer_mkdir(c);
+                    return;
+                }
+                self.prompt = Some(p);
+                return;
+            }
+            PromptKind::ConfirmImageHost => {
+                // `^G` is a no rather than a walk-away: the answer is written down either way,
+                // and a question nobody answered would be put again on the next tick.
+                if cancel {
+                    self.image_fetch.answer(false);
+                    return;
+                }
+                if let KeyCode::Char(c) = key.code {
+                    match c {
+                        'y' | 'Y' => self.image_fetch.answer(true),
+                        'n' | 'N' => self.image_fetch.answer(false),
+                        // A letter that is neither is not an answer: the question stays up.
+                        _ => self.prompt = Some(p),
+                    }
                     return;
                 }
                 self.prompt = Some(p);
@@ -336,13 +372,14 @@ impl Editor {
                     PromptKind::Exec => self.do_exec(&p.text),
                     PromptKind::FilterCmd => self.do_filter(&p.text),
                     PromptKind::BackupName => self.do_backup(p.text),
-                    // Answered by the table above, which returns first: the five confirms
+                    // Answered by the table above, which returns first: the six confirms
                     // read a letter, and the ask reads Enter as `n` there.
                     PromptKind::ConfirmSave
                     | PromptKind::ConfirmClose
                     | PromptKind::ConfirmOverwrite
                     | PromptKind::ConfirmExternal
                     | PromptKind::ConfirmMkdir
+                    | PromptKind::ConfirmImageHost
                     | PromptKind::ReplaceAsk => {}
                 }
             }

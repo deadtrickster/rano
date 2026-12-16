@@ -210,6 +210,10 @@ pub fn fetch_args(url: &str, out: &Path) -> Vec<String> {
         FETCH_TIMEOUT.as_secs().to_string(),
         "--max-filesize".to_string(),
         MAX_BYTES.to_string(),
+        // curl globs `{}` and `[]` into a fan-out of transfers and writes one `-w` line per
+        // transfer; `check_written` reads the first status while `-o` holds the last body, so a
+        // glob in a URL is a picture from the right host that nobody asked for. `-g` turns it off.
+        "-g".to_string(),
         "-o".to_string(),
         out.display().to_string(),
         "-w".to_string(),
@@ -289,7 +293,9 @@ pub fn host_file() -> PathBuf {
 
 fn base_dir(env: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(env) {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
+        // The XDG spec says a relative base dir is ignored, and a relative one would put the
+        // cache or the answer file under whatever the process's cwd happens to be.
+        Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
         _ => std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(fallback))
             .unwrap_or_else(|| PathBuf::from(fallback)),
@@ -378,14 +384,18 @@ impl Hosts {
         let word = if yes { "allow" } else { "deny" };
         let line = format!("{word} {host}");
         let mut text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        // A hand-kept file may be CRLF and `lines()`/`join("\n")` would rewrite every line of
+        // it: the terminator the file already uses is the one put back.
+        let eol = if text.contains("\r\n") { "\r" } else { "" };
         let mut replaced = false;
         if !text.is_empty() {
             let kept: Vec<String> = text
-                .lines()
+                .split('\n')
                 .map(|l| {
-                    if host_line(l).map(|(h, _)| h == host).unwrap_or(false) {
+                    let bare = l.strip_suffix('\r').unwrap_or(l);
+                    if host_line(bare).map(|(h, _)| h == host).unwrap_or(false) {
                         replaced = true;
-                        line.clone()
+                        format!("{line}{eol}")
                     } else {
                         l.to_string()
                     }
@@ -393,6 +403,7 @@ impl Hosts {
                 .collect();
             text = kept.join("\n");
             if !text.ends_with('\n') {
+                text.push_str(eol);
                 text.push('\n');
             }
         }
@@ -404,6 +415,7 @@ impl Hosts {
                 );
             }
             text.push_str(&line);
+            text.push_str(eol);
             text.push('\n');
         }
         if let Some(parent) = self.path.parent() {
@@ -457,11 +469,73 @@ pub trait Fetch: Send + Sync {
 /// [`fetch_args`] builds.
 pub struct Curl;
 
+/// Whether an address is one the policy will not fetch from. A host on the allowlist is a
+/// name, not an address: a name that points at loopback, the local network or the cloud
+/// metadata endpoint is still a name on that list, and the fetch would leave the machine.
+pub fn address_refused(ip: std::net::IpAddr) -> Option<&'static str> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                Some("loopback")
+            } else if v4.is_private() {
+                Some("a private address")
+            } else if v4.is_link_local() {
+                Some("link-local")
+            } else if v4.is_unspecified() || v4.is_broadcast() {
+                Some("not a host")
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if v6.is_loopback() {
+                Some("loopback")
+            } else if v6.is_unspecified() {
+                Some("not a host")
+            } else if seg[0] & 0xfe00 == 0xfc00 {
+                Some("a private address")
+            } else if seg[0] & 0xffc0 == 0xfe80 {
+                Some("link-local")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The address `host` resolves to, refused if any answer it gives is one the policy will not
+/// fetch: a name that answers both a public and a loopback address is a name to leave alone.
+fn checked_address(host: &str) -> Result<std::net::IpAddr, String> {
+    use std::net::ToSocketAddrs;
+    let all: Vec<std::net::SocketAddr> = (host, 443u16)
+        .to_socket_addrs()
+        .map_err(|e| format!("{host}: {e}"))?
+        .collect();
+    let Some(first) = all.first() else {
+        return Err(format!("{host} answered no address"));
+    };
+    for a in &all {
+        if let Some(why) = address_refused(a.ip()) {
+            return Err(format!("{host} resolves to {} ({why})", a.ip()));
+        }
+    }
+    Ok(first.ip())
+}
+
 impl Fetch for Curl {
     fn fetch(&self, url: &str, out: &Path) -> Result<(), String> {
         crate::update::require_https(url)?;
+        let host = host_of(url)?;
+        let addr = checked_address(&host)?;
         let tmp = partial_path(out);
-        let args = fetch_args(url, &tmp);
+        let mut args = fetch_args(url, &tmp);
+        // Pin the connection to the address that was checked: without it curl resolves the name
+        // again and a second answer could be one the policy refused a moment ago.
+        if let Some(at) = args.len().checked_sub(1) {
+            args.insert(at, format!("{host}:443:{addr}"));
+            args.insert(at, "--resolve".to_string());
+        }
         let run = std::process::Command::new("curl")
             .args(&args)
             .output()
@@ -742,6 +816,11 @@ impl Fetcher {
     /// Whether this target is somewhere between `request` and an answer: queued, in flight,
     /// or waiting on the reader. A reference still on its way is not one this machine cannot
     /// decode, and only that difference decides whether a `<picture>` should fall back.
+    ///
+    /// Written as `seen && !ready && !failed` rather than reading the queue: every state a
+    /// `seen` url can end in today is `ready` or `failed`, so a new state that parks a
+    /// reference must end it in one of those, or it reads as pending for ever and silently
+    /// suppresses the fallback.
     pub fn pending(&self, target: &str) -> bool {
         let url = match classify(target) {
             Target::Allowed { url, .. } | Target::Other { url, .. } => url,
@@ -785,20 +864,29 @@ impl Fetcher {
         let out = cache_path(&self.cache, &url);
         let fetcher = Arc::clone(&self.fetcher);
         let tx = self.tx.clone();
+        let asked = url.clone();
         self.in_flight += 1;
-        std::thread::spawn(move || {
+        // `Builder::spawn` returns a Result where `thread::spawn` panics: a thread that cannot
+        // start would otherwise leave its slot counted for ever and wedge the cap of three.
+        let spawned = std::thread::Builder::new().spawn(move || {
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fetcher.fetch(&url, &out)
+                fetcher.fetch(&asked, &out)
             }));
             let _ = tx.send(match ended {
-                Ok(Ok(())) => Done::Ok { url },
-                Ok(Err(why)) => Done::Failed { url, why },
+                Ok(Ok(())) => Done::Ok { url: asked },
+                Ok(Err(why)) => Done::Failed { url: asked, why },
                 Err(_) => Done::Failed {
-                    url,
+                    url: asked,
                     why: "the fetch thread panicked".to_string(),
                 },
             });
         });
+        if let Err(e) = spawned {
+            self.in_flight -= 1;
+            let why = format!("{url}: the fetch thread could not start: {e}");
+            self.failed.insert(url, why.clone());
+            self.say.push(why);
+        }
     }
 
     /// What the cache holds is only a picture if it is there, a file, not empty, and inside
@@ -1072,6 +1160,8 @@ mod tests {
             &["--max-redirs", "0"][..],
             &["--max-time", "10"][..],
             &["--max-filesize", "8388608"][..],
+            // A glob in a URL is a fan-out of transfers under one write-out; see fetch_args.
+            &["-g"][..],
         ] {
             assert!(has(pair), "{pair:?} missing from {args:?}");
         }
@@ -1194,6 +1284,53 @@ mod tests {
         assert_eq!(host_line("# deny example.com"), None);
         assert_eq!(host_line("allow"), None);
         assert_eq!(Hosts::at(&d.0.join("nowhere")).answer("x.test"), None);
+    }
+
+    /// A hand-kept answer file is not rewritten into another line ending: editing one host
+    /// leaves every other line's terminator where it was.
+    #[test]
+    fn the_answer_file_keeps_a_crlf_line_ending() {
+        let d = temp_dir("crlf");
+        let file = d.0.join("image-hosts");
+        std::fs::write(&file, "# note\r\nallow kept.test\r\n").unwrap();
+        let mut hosts = Hosts::at(&file);
+        hosts.set("new.test", false).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text, "# note\r\nallow kept.test\r\ndeny new.test\r\n",
+            "a CRLF file was rewritten with LF: {text:?}"
+        );
+        hosts.set("kept.test", false).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text, "# note\r\ndeny kept.test\r\ndeny new.test\r\n",
+            "{text:?}"
+        );
+    }
+
+    /// The policy is on a name, but the fetch leaves by an address: a name resolving to
+    /// loopback, the local network or the cloud metadata endpoint is refused before curl runs.
+    #[test]
+    fn a_name_pointing_off_the_public_internet_is_refused() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for addr in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "::",
+        ] {
+            assert!(address_refused(ip(addr)).is_some(), "{addr} was allowed");
+        }
+        for addr in ["140.82.121.3", "2606:50c0:8000::153"] {
+            assert_eq!(address_refused(ip(addr)), None, "{addr} was refused");
+        }
     }
 
     /// The cache is the reader's, outside the project tree, and a URL cannot name its way out

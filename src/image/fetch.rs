@@ -289,7 +289,9 @@ pub fn host_file() -> PathBuf {
 
 fn base_dir(env: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(env) {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
+        // The XDG spec says a relative base dir is ignored, and a relative one would put the
+        // cache or the answer file under whatever the process's cwd happens to be.
+        Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
         _ => std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(fallback))
             .unwrap_or_else(|| PathBuf::from(fallback)),
@@ -378,14 +380,18 @@ impl Hosts {
         let word = if yes { "allow" } else { "deny" };
         let line = format!("{word} {host}");
         let mut text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        // A hand-kept file may be CRLF and `lines()`/`join("\n")` would rewrite every line of
+        // it: the terminator the file already uses is the one put back.
+        let eol = if text.contains("\r\n") { "\r" } else { "" };
         let mut replaced = false;
         if !text.is_empty() {
             let kept: Vec<String> = text
-                .lines()
+                .split('\n')
                 .map(|l| {
-                    if host_line(l).map(|(h, _)| h == host).unwrap_or(false) {
+                    let bare = l.strip_suffix('\r').unwrap_or(l);
+                    if host_line(bare).map(|(h, _)| h == host).unwrap_or(false) {
                         replaced = true;
-                        line.clone()
+                        format!("{line}{eol}")
                     } else {
                         l.to_string()
                     }
@@ -393,6 +399,7 @@ impl Hosts {
                 .collect();
             text = kept.join("\n");
             if !text.ends_with('\n') {
+                text.push_str(eol);
                 text.push('\n');
             }
         }
@@ -404,6 +411,7 @@ impl Hosts {
                 );
             }
             text.push_str(&line);
+            text.push_str(eol);
             text.push('\n');
         }
         if let Some(parent) = self.path.parent() {
@@ -742,6 +750,11 @@ impl Fetcher {
     /// Whether this target is somewhere between `request` and an answer: queued, in flight,
     /// or waiting on the reader. A reference still on its way is not one this machine cannot
     /// decode, and only that difference decides whether a `<picture>` should fall back.
+    ///
+    /// Written as `seen && !ready && !failed` rather than reading the queue: every state a
+    /// `seen` url can end in today is `ready` or `failed`, so a new state that parks a
+    /// reference must end it in one of those, or it reads as pending for ever and silently
+    /// suppresses the fallback.
     pub fn pending(&self, target: &str) -> bool {
         let url = match classify(target) {
             Target::Allowed { url, .. } | Target::Other { url, .. } => url,
@@ -785,20 +798,29 @@ impl Fetcher {
         let out = cache_path(&self.cache, &url);
         let fetcher = Arc::clone(&self.fetcher);
         let tx = self.tx.clone();
+        let asked = url.clone();
         self.in_flight += 1;
-        std::thread::spawn(move || {
+        // `Builder::spawn` returns a Result where `thread::spawn` panics: a thread that cannot
+        // start would otherwise leave its slot counted for ever and wedge the cap of three.
+        let spawned = std::thread::Builder::new().spawn(move || {
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fetcher.fetch(&url, &out)
+                fetcher.fetch(&asked, &out)
             }));
             let _ = tx.send(match ended {
-                Ok(Ok(())) => Done::Ok { url },
-                Ok(Err(why)) => Done::Failed { url, why },
+                Ok(Ok(())) => Done::Ok { url: asked },
+                Ok(Err(why)) => Done::Failed { url: asked, why },
                 Err(_) => Done::Failed {
-                    url,
+                    url: asked,
                     why: "the fetch thread panicked".to_string(),
                 },
             });
         });
+        if let Err(e) = spawned {
+            self.in_flight -= 1;
+            let why = format!("{url}: the fetch thread could not start: {e}");
+            self.failed.insert(url, why.clone());
+            self.say.push(why);
+        }
     }
 
     /// What the cache holds is only a picture if it is there, a file, not empty, and inside
@@ -1194,6 +1216,28 @@ mod tests {
         assert_eq!(host_line("# deny example.com"), None);
         assert_eq!(host_line("allow"), None);
         assert_eq!(Hosts::at(&d.0.join("nowhere")).answer("x.test"), None);
+    }
+
+    /// A hand-kept answer file is not rewritten into another line ending: editing one host
+    /// leaves every other line's terminator where it was.
+    #[test]
+    fn the_answer_file_keeps_a_crlf_line_ending() {
+        let d = temp_dir("crlf");
+        let file = d.0.join("image-hosts");
+        std::fs::write(&file, "# note\r\nallow kept.test\r\n").unwrap();
+        let mut hosts = Hosts::at(&file);
+        hosts.set("new.test", false).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text, "# note\r\nallow kept.test\r\ndeny new.test\r\n",
+            "a CRLF file was rewritten with LF: {text:?}"
+        );
+        hosts.set("kept.test", false).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text, "# note\r\ndeny kept.test\r\ndeny new.test\r\n",
+            "{text:?}"
+        );
     }
 
     /// The cache is the reader's, outside the project tree, and a URL cannot name its way out

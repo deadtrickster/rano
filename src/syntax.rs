@@ -3868,6 +3868,7 @@ mod name_tests {
             Lang::Scheme,
             Lang::Sql,
             Lang::Clojure,
+            Lang::Aql,
         ] {
             let name = lang.name();
             assert_eq!(

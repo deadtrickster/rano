@@ -111,7 +111,7 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   current while wrap is off. Reconciled the row's "1.7 ms at 2.6M rows" with `bench::wrap_table_cost`:
   15.1 ms from the middle of the file, where the loop actually ran from.
 - Windowed highlight edges are approximate: a construct opening above the window is coloured as
-  if it opened inside it (`src/syntax.rs:1189`). Margins 200 rows / 4,000 cols
+  if it opened inside it (`refresh_window` `src/syntax.rs:1210`). Margins 200 rows / 4,000 cols
   (`src/editor.rs:1029-1033`). Undecided: accept with a status note, widen backwards until the
   first row parses without `ERROR`, or seed from a real parse once every mutation goes through
   `Buffer`.

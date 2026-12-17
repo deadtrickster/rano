@@ -67,6 +67,11 @@ pub enum Lang {
     Sql,
     Clojure,
     Aql,
+    Zig,
+    R,
+    Dart,
+    Ocaml,
+    Objc,
 }
 
 impl Lang {
@@ -113,6 +118,11 @@ impl Lang {
             "sql" | "psql" | "mysql" | "plpgsql" => Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" | "clojure" => Some(Lang::Clojure),
             "aql" => Some(Lang::Aql),
+            "zig" => Some(Lang::Zig),
+            "r" => Some(Lang::R),
+            "dart" => Some(Lang::Dart),
+            "ocaml" | "ml" | "mli" => Some(Lang::Ocaml),
+            "objc" | "objective-c" | "objectivec" => Some(Lang::Objc),
             _ => None,
         }
     }
@@ -152,6 +162,11 @@ impl Lang {
             Lang::Sql => "sql",
             Lang::Clojure => "clojure",
             Lang::Aql => "aql",
+            Lang::Zig => "zig",
+            Lang::R => "r",
+            Lang::Dart => "dart",
+            Lang::Ocaml => "ocaml",
+            Lang::Objc => "objc",
         }
     }
 
@@ -192,6 +207,11 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Lang::Clojure => tree_sitter_clojure_orchard::LANGUAGE.into(),
             Lang::Aql => unsafe { Language::new(LanguageFn::from_raw(tree_sitter_aql)) },
+            Lang::Zig => tree_sitter_zig::LANGUAGE.into(),
+            Lang::R => tree_sitter_r::LANGUAGE.into(),
+            Lang::Dart => tree_sitter_dart::LANGUAGE.into(),
+            Lang::Ocaml => tree_sitter_ocaml::LANGUAGE_OCAML.into(),
+            Lang::Objc => tree_sitter_objc::LANGUAGE.into(),
         }
     }
 }
@@ -251,6 +271,11 @@ impl Lang {
         Lang::Sql,
         Lang::Clojure,
         Lang::Aql,
+        Lang::Zig,
+        Lang::R,
+        Lang::Dart,
+        Lang::Ocaml,
+        Lang::Objc,
     ];
 
     /// The language a person typed — `rust`, `ini`, `fstab` — or `None`.
@@ -294,6 +319,11 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY,
             Lang::Clojure => CLOJURE_HIGHLIGHTS_QUERY.as_str(),
             Lang::Aql => AQL_HIGHLIGHTS_QUERY,
+            Lang::Zig => tree_sitter_zig::HIGHLIGHTS_QUERY,
+            Lang::R => tree_sitter_r::HIGHLIGHTS_QUERY,
+            Lang::Dart => tree_sitter_dart::HIGHLIGHTS_QUERY,
+            Lang::Ocaml => tree_sitter_ocaml::HIGHLIGHTS_QUERY,
+            Lang::Objc => tree_sitter_objc::HIGHLIGHTS_QUERY,
         }
     }
 }
@@ -750,6 +780,11 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "sql" => return Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" => return Some(Lang::Clojure),
             "aql" => return Some(Lang::Aql),
+            "zig" => return Some(Lang::Zig),
+            "r" => return Some(Lang::R),
+            "dart" => return Some(Lang::Dart),
+            "ml" | "mli" => return Some(Lang::Ocaml),
+            "m" | "mm" => return Some(Lang::Objc),
             _ => {}
         }
         // The long tail of extensions comes from linguist; the match above
@@ -2111,6 +2146,23 @@ mod tests {
             );
         }
         assert_eq!(detect(Some(Path::new("q.aql")), None), Some(Lang::Aql));
+        assert_eq!(detect(Some(Path::new("x.zig")), None), Some(Lang::Zig));
+        assert_eq!(detect(Some(Path::new("x.r")), None), Some(Lang::R));
+        assert_eq!(detect(Some(Path::new("x.dart")), None), Some(Lang::Dart));
+        for ext in ["ml", "mli"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Ocaml),
+                "{ext}"
+            );
+        }
+        for ext in ["m", "mm"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Objc),
+                "{ext}"
+            );
+        }
         assert_eq!(detect(Some(Path::new("x.json")), None), Some(Lang::Json));
         assert_eq!(
             detect(Some(Path::new("x.lisp")), None),
@@ -3590,6 +3642,19 @@ mod token_tests {
         }
         assert_eq!(Lang::from_token("aql"), Some(Lang::Aql));
         assert_eq!(Lang::from_token("AQL"), Some(Lang::Aql));
+        for token in ["zig", "ZIG"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Zig), "{token:?}");
+        }
+        for token in ["r", "R"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::R), "{token:?}");
+        }
+        assert_eq!(Lang::from_token("dart"), Some(Lang::Dart));
+        for token in ["ocaml", "ml", "mli"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Ocaml), "{token:?}");
+        }
+        for token in ["objc", "objective-c", "objectivec"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Objc), "{token:?}");
+        }
         assert_eq!(Lang::from_token("c"), Some(Lang::C));
         assert_eq!(Lang::from_token("diff"), Some(Lang::Diff));
         assert_eq!(Lang::from_token("elisp"), Some(Lang::Elisp));
@@ -3708,6 +3773,11 @@ mod stream_spans_tests {
             ("c", "int"),
             ("cpp", "class"),
             ("aql", "FOR"),
+            ("zig", "const"),
+            ("r", "<-"),
+            ("dart", "class"),
+            ("ocaml", "let"),
+            ("objc", "@interface"),
             ("bash", "echo"),
             ("json", "a"),
             ("yaml", "a"),
@@ -3730,6 +3800,11 @@ mod stream_spans_tests {
                 "c" | "java" => "int main() {}\n",
                 "cpp" => "class A {};\n",
                 "aql" => "FOR x IN coll RETURN x\n",
+                "zig" => "const x = 1;\n",
+                "r" => "x <- 1\n",
+                "dart" => "class A {}\n",
+                "ocaml" => "let x = 1\n",
+                "objc" => "@interface A\n@end\n",
                 "bash" => "echo hi\n",
                 "json" => "{\"a\": 1}\n",
                 "yaml" => "a: 1\n",
@@ -3869,6 +3944,11 @@ mod name_tests {
             Lang::Sql,
             Lang::Clojure,
             Lang::Aql,
+            Lang::Zig,
+            Lang::R,
+            Lang::Dart,
+            Lang::Ocaml,
+            Lang::Objc,
         ] {
             let name = lang.name();
             assert_eq!(

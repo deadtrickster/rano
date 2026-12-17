@@ -77,8 +77,8 @@ lines. `src/width.rs` is every text measurement (`char_width`, clusters, soft wr
 and `src/width/text.rs` walks the same tables over a `&str` that may carry escapes.
 `src/highlight.rs` maps tree-sitter capture names onto the six syntax roles, one table for the
 whole program. `src/syntax.rs` is the parser: `Highlighter`, `refresh_window`
-(`src/syntax.rs:1513`) for a viewport, `Stream` for a document that only grows
-(`src/syntax.rs:2014`), `Lang`; `src/syntax/columns.rs` colours the columnar system databases
+(`src/syntax.rs:1530`) for a viewport, `Stream` for a document that only grows
+(`src/syntax.rs:2031`), `Lang`; `src/syntax/columns.rs` colours the columnar system databases
 (`fstab`, `passwd`, `hosts`) that have no grammar, and `src/syntax/linguist.rs` is the generated
 name table (`scripts/linguist-table.py`, not hand-edited).
 

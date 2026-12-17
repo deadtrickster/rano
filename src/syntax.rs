@@ -426,7 +426,7 @@ impl Lang {
             Lang::Cmake => tree_sitter_cmake::HIGHLIGHTS_QUERY,
             Lang::Regex => tree_sitter_regex::HIGHLIGHTS_QUERY,
             Lang::Julia => JULIA_HIGHLIGHTS_QUERY,
-            Lang::Erlang => tree_sitter_erlang::HIGHLIGHTS_QUERY,
+            Lang::Erlang => ERLANG_HIGHLIGHTS_QUERY.as_str(),
             Lang::Graphql => GRAPHQL_HIGHLIGHTS_QUERY,
         }
     }
@@ -548,6 +548,20 @@ static ELISP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 ; does not list as keywords; colour the head of the list as a function.
 ((list . (symbol) @function)
  (#match? @function "^define-"))
+"##
+    )
+});
+
+/// Erlang = the crate's query plus rano's own. `?MODULE` and `??X` capture
+/// the macro name but leave the `?` an anonymous token the crate's query
+/// never reaches.
+static ERLANG_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        tree_sitter_erlang::HIGHLIGHTS_QUERY,
+        r##"
+(macro_call_expr "?" @keyword)
+(macro_string "?" @keyword)
 "##
     )
 });
@@ -803,6 +817,9 @@ const COMMONLISP_HIGHLIGHTS_QUERY: &str = r##"
 (char_lit) @constant
 (nil_lit) @constant.builtin
 (kwd_lit) @constant
+
+; The `#` of `#:symbol` / `#:cl` is an anonymous token beside `kwd_lit`.
+"#" @constant
 
 ((sym_lit) @constant
   (#any-of? @constant "t" "T" "nil" "NIL"))
@@ -2835,6 +2852,26 @@ mod tests {
             row[src.find("(x)").unwrap() + 1].as_deref(),
             Some("variable")
         );
+    }
+
+    #[test]
+    fn highlights_commonlisp_keyword_marker_hash() {
+        let b = buf_named("t.lisp", "#:foo\n");
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        assert_eq!(style_at(&hl, 0, 0).map(|s| s.top()), Some(Role::NumberLit)); // "#"
+        assert!(style_at(&hl, 0, 1).is_some()); // foo
+    }
+
+    #[test]
+    fn highlights_erlang_macro_question_mark() {
+        let src = "-module(m).\n-define(X, ?MODULE).\n";
+        let b = buf_named("t.erl", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        let at = |row: usize, col: usize| style_at(&hl, row, col).map(|s| s.top());
+        assert_eq!(at(1, 11), Some(Role::Keyword)); // "?" of ?MODULE
+        assert!(at(1, 12).is_some(), "MODULE");
     }
 
     #[test]

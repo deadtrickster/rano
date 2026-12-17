@@ -303,7 +303,12 @@ pub(crate) fn command_for(lang: Lang) -> Option<(String, Vec<String>)> {
         | Lang::Elisp
         | Lang::Scheme
         | Lang::MarkdownInline
-        | Lang::Aql => {
+        | Lang::Aql
+        | Lang::Kotlin
+        | Lang::Haskell
+        | Lang::Hcl
+        | Lang::Nix
+        | Lang::Solidity => {
             return None;
         }
     };
@@ -344,8 +349,14 @@ fn language_id(lang: Lang) -> &'static str {
         Lang::Scheme => "scheme",
         Lang::Sql => "sql",
         Lang::Clojure => "clojure",
-        // Never spawned: no AQL server is spawned; the id keeps the match total.
+        // Never spawned: no AQL, Kotlin, Haskell, HCL, Nix or Solidity server is
+        // spawned; the ids keep the match total.
         Lang::Aql => "aql",
+        Lang::Kotlin => "kotlin",
+        Lang::Haskell => "haskell",
+        Lang::Hcl => "hcl",
+        Lang::Nix => "nix",
+        Lang::Solidity => "solidity",
     }
 }
 

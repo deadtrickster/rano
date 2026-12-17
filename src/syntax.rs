@@ -67,6 +67,11 @@ pub enum Lang {
     Sql,
     Clojure,
     Aql,
+    Kotlin,
+    Haskell,
+    Hcl,
+    Nix,
+    Solidity,
 }
 
 impl Lang {
@@ -113,6 +118,11 @@ impl Lang {
             "sql" | "psql" | "mysql" | "plpgsql" => Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" | "clojure" => Some(Lang::Clojure),
             "aql" => Some(Lang::Aql),
+            "kotlin" | "kt" | "kts" => Some(Lang::Kotlin),
+            "haskell" | "hs" => Some(Lang::Haskell),
+            "hcl" | "terraform" | "tf" => Some(Lang::Hcl),
+            "nix" => Some(Lang::Nix),
+            "solidity" | "sol" => Some(Lang::Solidity),
             _ => None,
         }
     }
@@ -152,6 +162,11 @@ impl Lang {
             Lang::Sql => "sql",
             Lang::Clojure => "clojure",
             Lang::Aql => "aql",
+            Lang::Kotlin => "kotlin",
+            Lang::Haskell => "haskell",
+            Lang::Hcl => "hcl",
+            Lang::Nix => "nix",
+            Lang::Solidity => "solidity",
         }
     }
 
@@ -192,6 +207,11 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Lang::Clojure => tree_sitter_clojure_orchard::LANGUAGE.into(),
             Lang::Aql => unsafe { Language::new(LanguageFn::from_raw(tree_sitter_aql)) },
+            Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+            Lang::Haskell => tree_sitter_haskell::LANGUAGE.into(),
+            Lang::Hcl => tree_sitter_hcl::LANGUAGE.into(),
+            Lang::Nix => tree_sitter_nix::LANGUAGE.into(),
+            Lang::Solidity => tree_sitter_solidity::LANGUAGE.into(),
         }
     }
 }
@@ -251,6 +271,11 @@ impl Lang {
         Lang::Sql,
         Lang::Clojure,
         Lang::Aql,
+        Lang::Kotlin,
+        Lang::Haskell,
+        Lang::Hcl,
+        Lang::Nix,
+        Lang::Solidity,
     ];
 
     /// The language a person typed — `rust`, `ini`, `fstab` — or `None`.
@@ -294,6 +319,11 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY,
             Lang::Clojure => CLOJURE_HIGHLIGHTS_QUERY.as_str(),
             Lang::Aql => AQL_HIGHLIGHTS_QUERY,
+            Lang::Kotlin => KOTLIN_HIGHLIGHTS_QUERY,
+            Lang::Haskell => tree_sitter_haskell::HIGHLIGHTS_QUERY,
+            Lang::Hcl => HCL_HIGHLIGHTS_QUERY,
+            Lang::Nix => tree_sitter_nix::HIGHLIGHTS_QUERY,
+            Lang::Solidity => SOLIDITY_HIGHLIGHTS_QUERY.as_str(),
         }
     }
 }
@@ -364,6 +394,24 @@ static CLOJURE_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 /// AQL highlights: the query vendored beside the grammar, read from the file so a
 /// re-vendor carries its query with it.
 const AQL_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/tree-sitter-aql/highlights.scm");
+
+/// Kotlin highlights: the grammar crate ships no query, so nvim-treesitter's is
+/// vendored beside the README naming its source.
+const KOTLIN_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/kotlin.scm");
+
+/// HCL highlights: same, the grammar crate ships no query const.
+const HCL_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/hcl.scm");
+
+/// Solidity highlights: the crate's `HIGHLIGHT_QUERY` with its one unparseable line
+/// dropped (an anchor after a capture inside `struct_expression type: ...`, which
+/// tree-sitter 0.27's query parser rejects); without it the whole query is dead.
+static SOLIDITY_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    tree_sitter_solidity::HIGHLIGHT_QUERY
+        .lines()
+        .filter(|line| !line.starts_with("(struct_expression type:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+});
 
 /// Dockerfile highlights, vendored verbatim from the grammar crate (it
 /// ships the file but exports no const for it).
@@ -750,6 +798,11 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "sql" => return Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" => return Some(Lang::Clojure),
             "aql" => return Some(Lang::Aql),
+            "kt" | "kts" => return Some(Lang::Kotlin),
+            "hs" => return Some(Lang::Haskell),
+            "hcl" | "tf" | "tfvars" => return Some(Lang::Hcl),
+            "nix" => return Some(Lang::Nix),
+            "sol" => return Some(Lang::Solidity),
             _ => {}
         }
         // The long tail of extensions comes from linguist; the match above
@@ -2111,6 +2164,23 @@ mod tests {
             );
         }
         assert_eq!(detect(Some(Path::new("q.aql")), None), Some(Lang::Aql));
+        for ext in ["kt", "kts"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Kotlin),
+                "{ext}"
+            );
+        }
+        assert_eq!(detect(Some(Path::new("x.hs")), None), Some(Lang::Haskell));
+        for ext in ["hcl", "tf", "tfvars"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Hcl),
+                "{ext}"
+            );
+        }
+        assert_eq!(detect(Some(Path::new("x.nix")), None), Some(Lang::Nix));
+        assert_eq!(detect(Some(Path::new("x.sol")), None), Some(Lang::Solidity));
         assert_eq!(detect(Some(Path::new("x.json")), None), Some(Lang::Json));
         assert_eq!(
             detect(Some(Path::new("x.lisp")), None),
@@ -3590,6 +3660,19 @@ mod token_tests {
         }
         assert_eq!(Lang::from_token("aql"), Some(Lang::Aql));
         assert_eq!(Lang::from_token("AQL"), Some(Lang::Aql));
+        for token in ["kotlin", "kt", "kts"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Kotlin), "{token:?}");
+        }
+        for token in ["haskell", "hs"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Haskell), "{token:?}");
+        }
+        for token in ["hcl", "terraform", "tf"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Hcl), "{token:?}");
+        }
+        assert_eq!(Lang::from_token("nix"), Some(Lang::Nix));
+        for token in ["solidity", "sol"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Solidity), "{token:?}");
+        }
         assert_eq!(Lang::from_token("c"), Some(Lang::C));
         assert_eq!(Lang::from_token("diff"), Some(Lang::Diff));
         assert_eq!(Lang::from_token("elisp"), Some(Lang::Elisp));
@@ -3598,7 +3681,7 @@ mod token_tests {
         assert_eq!(Lang::from_token("python title=\"x\""), Some(Lang::Python));
         assert_eq!(Lang::from_token("  yaml  "), Some(Lang::Yaml));
         // A language rano has no grammar for is not guessed at.
-        for miss in ["text", "console", "output", "", "  ", "brainfuck", "nix"] {
+        for miss in ["text", "console", "output", "", "  ", "brainfuck"] {
             assert_eq!(Lang::from_token(miss), None, "{miss:?}");
         }
     }
@@ -3708,6 +3791,11 @@ mod stream_spans_tests {
             ("c", "int"),
             ("cpp", "class"),
             ("aql", "FOR"),
+            ("kotlin", "fun"),
+            ("haskell", "main"),
+            ("hcl", "resource"),
+            ("nix", "let"),
+            ("solidity", "contract"),
             ("bash", "echo"),
             ("json", "a"),
             ("yaml", "a"),
@@ -3730,6 +3818,11 @@ mod stream_spans_tests {
                 "c" | "java" => "int main() {}\n",
                 "cpp" => "class A {};\n",
                 "aql" => "FOR x IN coll RETURN x\n",
+                "kotlin" => "fun main() {}\n",
+                "haskell" => "main = putStrLn \"hi\"\n",
+                "hcl" => "resource \"a\" \"b\" {}\n",
+                "nix" => "let a = 1; in a\n",
+                "solidity" => "contract A {}\n",
                 "bash" => "echo hi\n",
                 "json" => "{\"a\": 1}\n",
                 "yaml" => "a: 1\n",
@@ -3869,6 +3962,11 @@ mod name_tests {
             Lang::Sql,
             Lang::Clojure,
             Lang::Aql,
+            Lang::Kotlin,
+            Lang::Haskell,
+            Lang::Hcl,
+            Lang::Nix,
+            Lang::Solidity,
         ] {
             let name = lang.name();
             assert_eq!(

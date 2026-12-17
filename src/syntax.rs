@@ -18,8 +18,11 @@ use crate::style::Role;
 // tree-sitter-dockerfile is vendored and binds tree-sitter 0.20; pulling the
 // crate in would link the 0.20 C runtime alongside 0.27's. The grammar is
 // ABI-14, so the symbol is declared here against the 0.27 runtime.
+// tree-sitter-aql is vendored for a different reason: it is not on crates.io and
+// `deny.toml` admits no git source. Its parser is ABI-15.
 unsafe extern "C" {
     fn tree_sitter_dockerfile() -> *const ();
+    fn tree_sitter_aql() -> *const ();
 }
 
 /// The columnar system databases, styled without a grammar.
@@ -63,6 +66,7 @@ pub enum Lang {
     Scheme,
     Sql,
     Clojure,
+    Aql,
 }
 
 impl Lang {
@@ -108,6 +112,7 @@ impl Lang {
             "scm" | "scheme" | "ss" | "rkt" => Some(Lang::Scheme),
             "sql" | "psql" | "mysql" | "plpgsql" => Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" | "clojure" => Some(Lang::Clojure),
+            "aql" => Some(Lang::Aql),
             _ => None,
         }
     }
@@ -146,6 +151,7 @@ impl Lang {
             Lang::Scheme => "scheme",
             Lang::Sql => "sql",
             Lang::Clojure => "clojure",
+            Lang::Aql => "aql",
         }
     }
 
@@ -185,6 +191,7 @@ impl Lang {
             Lang::Scheme => tree_sitter_scheme::LANGUAGE.into(),
             Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Lang::Clojure => tree_sitter_clojure_orchard::LANGUAGE.into(),
+            Lang::Aql => unsafe { Language::new(LanguageFn::from_raw(tree_sitter_aql)) },
         }
     }
 }
@@ -243,6 +250,7 @@ impl Lang {
         Lang::Scheme,
         Lang::Sql,
         Lang::Clojure,
+        Lang::Aql,
     ];
 
     /// The language a person typed — `rust`, `ini`, `fstab` — or `None`.
@@ -285,6 +293,7 @@ impl Lang {
             Lang::Scheme => tree_sitter_scheme::HIGHLIGHTS_QUERY,
             Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY,
             Lang::Clojure => CLOJURE_HIGHLIGHTS_QUERY.as_str(),
+            Lang::Aql => AQL_HIGHLIGHTS_QUERY,
         }
     }
 }
@@ -351,6 +360,10 @@ static CLOJURE_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 "##
     )
 });
+
+/// AQL highlights: the query vendored beside the grammar, read from the file so a
+/// re-vendor carries its query with it.
+const AQL_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/tree-sitter-aql/highlights.scm");
 
 /// Dockerfile highlights, vendored verbatim from the grammar crate (it
 /// ships the file but exports no const for it).
@@ -736,6 +749,7 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "scm" | "ss" => return Some(Lang::Scheme),
             "sql" => return Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" => return Some(Lang::Clojure),
+            "aql" => return Some(Lang::Aql),
             _ => {}
         }
         // The long tail of extensions comes from linguist; the match above
@@ -2096,6 +2110,7 @@ mod tests {
                 "{ext}"
             );
         }
+        assert_eq!(detect(Some(Path::new("q.aql")), None), Some(Lang::Aql));
         assert_eq!(detect(Some(Path::new("x.json")), None), Some(Lang::Json));
         assert_eq!(
             detect(Some(Path::new("x.lisp")), None),
@@ -3573,6 +3588,8 @@ mod token_tests {
         for token in ["cpp", "c++", "C++", "cc", "cxx", "hpp", "hh", "hxx"] {
             assert_eq!(Lang::from_token(token), Some(Lang::Cpp), "{token:?}");
         }
+        assert_eq!(Lang::from_token("aql"), Some(Lang::Aql));
+        assert_eq!(Lang::from_token("AQL"), Some(Lang::Aql));
         assert_eq!(Lang::from_token("c"), Some(Lang::C));
         assert_eq!(Lang::from_token("diff"), Some(Lang::Diff));
         assert_eq!(Lang::from_token("elisp"), Some(Lang::Elisp));
@@ -3690,6 +3707,7 @@ mod stream_spans_tests {
             ("go", "func"),
             ("c", "int"),
             ("cpp", "class"),
+            ("aql", "FOR"),
             ("bash", "echo"),
             ("json", "a"),
             ("yaml", "a"),
@@ -3711,6 +3729,7 @@ mod stream_spans_tests {
                 "go" => "func main() {}\n",
                 "c" | "java" => "int main() {}\n",
                 "cpp" => "class A {};\n",
+                "aql" => "FOR x IN coll RETURN x\n",
                 "bash" => "echo hi\n",
                 "json" => "{\"a\": 1}\n",
                 "yaml" => "a: 1\n",

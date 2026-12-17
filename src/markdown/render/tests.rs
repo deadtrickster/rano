@@ -861,6 +861,11 @@ mod a_fence_is_coloured_only_if_it_names_a_language {
             );
         }
 
+        // AQL has a vendored grammar of its own, and a ```aql fence is coloured by it.
+        let aql = render("```aql\nFOR x IN coll RETURN x\n```\n", 60);
+        assert!(joined(&aql).contains("┌─ aql"), "{aql:?}");
+        assert!(has_role(&aql, Role::Keyword), "{aql:?}");
+
         let bare = render("```\nfn main() {}\n```\n", 60);
         let out = joined(&bare);
         assert!(!out.contains("┌─ code"), "invented a label: {out:?}");

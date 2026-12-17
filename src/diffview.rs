@@ -473,21 +473,21 @@ fn splice_pictures(rows: &mut Vec<Line>, images: &mut [Img], width: usize) {
 /// Where a picture goes: at the first row at or past `from` that shows its reference
 /// — markdown link, alt text, or bare target. The span says what replaces what: a
 /// markdown image keeps the row it was rendered to (its alt text) and the picture
-/// hangs under it, while an HTML element is taken whole. Inside a code frame the
-/// picture hangs under the frame.
+/// hangs under it, while an HTML element standing alone on its rows is replaced by its
+/// picture. Inside a code frame the picture hangs under the frame.
 fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Option<(usize, usize)> {
     let reference = format!("]({target}");
     let on = |needle: &str| {
         rows.iter()
             .enumerate()
             .skip(from)
-            .find(|(_, l)| l.contains(needle))
+            .find_map(|(i, l)| l.find(needle).map(|c| (i, c)))
     };
     on(&reference)
         .or_else(|| (!alt.is_empty()).then(|| on(alt)).flatten())
         .or_else(|| on(target))
-        .map(|(i, _)| {
-            let (start, mut at) = markup_span(rows, i);
+        .map(|(i, col)| {
+            let (start, mut at) = markup_span(rows, i, col);
             while at < rows.len() && rows[at].trim_start().starts_with('│') {
                 at += 1;
             }
@@ -498,70 +498,97 @@ fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Opti
         })
 }
 
-/// The rows the markup the matched row belongs to occupies, `start..end`. A tag too
-/// long for the column is wrapped over several rows, so the row that names the
-/// reference can be one row of a tag rather than the whole of it, and a `<picture>`
-/// ends at its closing tag rather than at the `<img>` inside it. A row that is not a
-/// piece of markup of its own returns `at..at`, so the picture is put after it.
-fn markup_span(rows: &[String], matched: usize) -> (usize, usize) {
-    let mut start = matched + 1;
-    let mut at = matched + 1;
-    let mut spans = false;
-    // A `<` with no `>` after it in a tag-shaped spot: the matched row is inside a tag
-    // a line wrap split. Walk back to the row that opened it and forward to its `>`.
-    let back = matched.saturating_sub(24);
-    let mut seen = String::new();
-    let mut begins: Vec<(usize, usize)> = Vec::new();
-    for (k, row) in rows[back..at].iter().enumerate() {
-        begins.push((back + k, seen.len()));
-        seen.push_str(row);
+/// Where the markup that names the reference starts and ends, as rows: `start..end`
+/// covers the element when it is all those rows hold and the picture takes them,
+/// otherwise `end..end` and the picture goes under the row the element ends on. The
+/// element is the whole `<picture>` when one encloses it, else the tag itself, found in
+/// the joined text: a tag the column wrapped is still one element, and prose sharing
+/// its row is not part of it and is not taken.
+fn markup_span(rows: &[String], matched: usize, col: usize) -> (usize, usize) {
+    let after_matched = matched + 1;
+    let mut starts: Vec<usize> = Vec::with_capacity(rows.len() + 1);
+    let mut joined = String::new();
+    for r in rows {
+        starts.push(joined.len());
+        joined.push_str(r);
     }
-    let mut inside_tag = false;
-    if let Some(o) = seen.rfind('<') {
-        let shaped = seen[o + 1..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/');
-        if shaped && !seen[o..].contains('>') {
-            inside_tag = true;
-            let opened = begins.iter().rev().find(|(_, b)| *b <= o).map(|(k, _)| *k);
-            // Only a row that is the tag's own is taken: prose with an inline `<img>` keeps its words.
-            if let Some(k) = opened.filter(|k| rows[*k].trim_start().starts_with('<')) {
-                start = k;
-                spans = true;
+    starts.push(joined.len());
+    let pos = starts[matched].saturating_add(col);
+    let all = tags(&joined);
+    let Some(k) = all.iter().position(|(s, e, _)| *s <= pos && pos < *e) else {
+        return (after_matched, after_matched);
+    };
+    let opening = |name: &str| name == "picture";
+    let closing = |name: &str| name == "/picture";
+    let (mut start, mut end) = (all[k].0, all[k].1);
+    if opening(&all[k].2) || closing(&all[k].2) {
+        let open = if opening(&all[k].2) {
+            Some(k)
+        } else {
+            all[..k].iter().rposition(|(_, _, n)| opening(n))
+        };
+        if let Some(o) = open {
+            start = all[o].0;
+            if closing(&all[k].2) {
+                end = all[k].1;
+            } else if let Some(c) = all[k + 1..].iter().position(|(_, _, n)| closing(n)) {
+                end = all[k + 1 + c].1;
             }
         }
-    }
-    if inside_tag {
-        while at < rows.len() && !rows[at].contains('>') && !rows[at].trim().is_empty() {
-            at += 1;
-        }
-        if at < rows.len() && rows[at].contains('>') {
-            at += 1;
-        }
-    }
-    // A `<picture>` is one element: the `<img>` inside it is not the end of the element.
-    let before = &rows[..matched];
-    let opened = before.iter().rposition(|l| l.contains("<picture"));
-    let closed = before.iter().rposition(|l| l.contains("</picture>"));
-    let inside = match (opened, closed) {
-        (Some(o), Some(c)) => c < o,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    if inside {
-        if let Some(o) = opened.filter(|o| rows[*o].trim_start().starts_with("<picture")) {
-            start = o;
-            spans = true;
-        }
-        while at < rows.len() && !rows[at].contains("</picture>") && !rows[at].trim().is_empty() {
-            at += 1;
-        }
-        if at < rows.len() && rows[at].contains("</picture>") {
-            at += 1;
+    } else if let Some(o) = all[..k].iter().rposition(|(_, _, n)| opening(n)) {
+        // Any tag inside a `<picture>`: the element is the picture, not the `<img>` in it.
+        let shut = all[o + 1..k].iter().any(|(_, _, n)| closing(n));
+        if !shut && let Some(c) = all[k + 1..].iter().position(|(_, _, n)| closing(n)) {
+            start = all[o].0;
+            end = all[k + 1 + c].1;
         }
     }
-    if spans { (start, at) } else { (at, at) }
+    let row_of = |off: usize| starts.partition_point(|&s| s <= off).saturating_sub(1);
+    let first = row_of(start).min(rows.len().saturating_sub(1));
+    let last = (row_of(end.saturating_sub(1)) + 1).min(rows.len());
+    let alone = joined[starts[first]..start].trim().is_empty()
+        && joined[end..starts[last]].trim().is_empty();
+    if alone { (first, last) } else { (last, last) }
+}
+
+/// Every tag in `text` as `(start, end, name)`, `end` past its `>`, a closing tag named
+/// `/name`. A quoted value may hold a `>`; what is not a tag is skipped.
+fn tags(text: &str) -> Vec<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(rel) = text[at..].find('<') {
+        let open = at + rel;
+        let slash = bytes.get(open + 1) == Some(&b'/');
+        let mut i = open + 1 + usize::from(slash);
+        let name_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i == name_start {
+            at = open + 1;
+            continue;
+        }
+        let mut j = i;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'"' | b'\'' if quote.is_none() => quote = Some(bytes[j]),
+                q if Some(q) == quote => quote = None,
+                b'>' if quote.is_none() => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let name = text[name_start..i].to_ascii_lowercase();
+        let name = if slash { format!("/{name}") } else { name };
+        out.push((open, j + 1, name));
+        at = j + 1;
+    }
+    out
 }
 
 /// The reload's route: the shared decision minus the picture (taken by name) and
@@ -1541,6 +1568,67 @@ mod tests {
             picture < after,
             "the picture stands where the element was: {rows:?}"
         );
+    }
+
+    #[test]
+    fn a_one_row_img_is_replaced_by_its_picture_too() {
+        // The common README form, and the one this file's other tests write: a single `<img>`
+        // line that fits the column. It is markup like the wrapped one and goes the same way.
+        let d = temp_dir("one-row-img");
+        write_png(&d.0, "logo.png", 16, 9);
+        const DOC: &str = "<img src=\"logo.png\" alt=\"logo\">\n\nAfter the image.\n";
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        let view = ed.diff_view.as_ref().expect("the preview opened");
+        let rows: Vec<String> = view.lines.iter().map(|l| l.plain()).collect();
+        assert!(
+            rows.iter().any(|r| r.contains('\u{10EEEE}')),
+            "a picture row: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| !r.contains("<img")),
+            "the element is gone with the picture in its place: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn prose_sharing_the_imgs_rows_is_not_taken_with_the_markup() {
+        // A wrapped `<img>` whose last row carries prose after its `>`, and an inline one in a
+        // paragraph: neither is a row of markup and nothing else, so no word of the sentence goes.
+        let d = temp_dir("shared-rows");
+        write_png(&d.0, "logo.png", 16, 9);
+        let cases = [
+            (
+                "after",
+                "<img src=\"logo.png\" width=\"800\" height=\"167\"> Our logo\n",
+                "Our logo",
+            ),
+            (
+                "inline",
+                "<p>Logo: <img src=\"logo.png\" width=\"800\" height=\"167\"> here</p>\n",
+                "Logo:",
+            ),
+            (
+                "inline-tail",
+                "<p>Logo: <img src=\"logo.png\" width=\"800\" height=\"167\"> here</p>\n",
+                "here",
+            ),
+        ];
+        for (tag, doc, want) in cases {
+            let mut ed = editor_in(&d.0, "notes.md", doc);
+            ed.text_w = 40;
+            ed.open_markdown_view("notes.md".to_string(), doc.to_string());
+            let view = ed.diff_view.as_ref().expect("the preview opened");
+            let rows: Vec<String> = view.lines.iter().map(|l| l.plain()).collect();
+            assert!(
+                rows.iter().any(|r| r.contains('\u{10EEEE}')),
+                "{tag}: the picture is drawn: {rows:?}"
+            );
+            assert!(
+                rows.join(" ").contains(want),
+                "{tag}: {want:?} survives: {rows:?}"
+            );
+        }
     }
 
     #[test]

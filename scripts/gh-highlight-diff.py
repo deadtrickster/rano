@@ -68,7 +68,16 @@ class Spans(HTMLParser):
 
 
 def gh_cat(cls):
-    """GitHub's class as one of the coarse categories, or None for plain text."""
+    """GitHub's class as one of the coarse categories, or None for plain text.
+
+    Classes seen in the corpus: `pl-c` comment; `pl-c1` constant; `pl-k`,
+    `pl-kd`, `pl-kn`, `pl-kr`, `pl-kc`, `pl-kt`, `pl-kv`, `pl-ke`, `pl-kos`,
+    `pl-kou`, `pl-kb` keyword; `pl-s`, `pl-s1`, `pl-sr`, `pl-sd`, `pl-se`
+    string; `pl-smi` a name/variable (HCL variable names, scheme identifiers);
+    `pl-en`, `pl-enf`, `pl-enc` function; `pl-v`, `pl-vg`, `pl-vi`, `pl-vp`
+    variable; `pl-mh` a markdown heading; `pl-mi`, `pl-mo`, `pl-mf`, `pl-mi1`,
+    `pl-mdr` number.
+    """
     if not cls:
         return None
     c = cls.split()[0]
@@ -76,14 +85,20 @@ def gh_cat(cls):
         return "comment"
     if c == "pl-c1":
         return "constant"
-    if c in ("pl-k", "pl-kd", "pl-kn", "pl-kr", "pl-kc", "pl-kt", "pl-kv", "pl-ke"):
+    if c.startswith("pl-k"):
         return "keyword"
+    if c == "pl-smi":
+        # A name, not a string: check it before the `pl-s` prefix.
+        return "variable"
     if c.startswith("pl-s"):
         return "string"
     if c in ("pl-en", "pl-enf", "pl-enc"):
         return "function"
     if c in ("pl-v", "pl-vg", "pl-vi", "pl-vp"):
         return "variable"
+    if c == "pl-mh":
+        # A markdown heading: rano paints headings' markers `@keyword`.
+        return "keyword"
     if c.startswith("pl-m"):
         return "number"
     return "other"
@@ -156,6 +171,10 @@ def compare(exe, path, lang, scratch):
         g_row = gh_rows[r] if r < len(gh_rows) else []
         col = 0
         while col < len(line):
+            # A space is not a colour: whitespace is left out of every count.
+            if line[col] in " \t":
+                col += 1
+                continue
             g = g_row[col] if col < len(g_row) else None
             rn = rano_cat(idx.get(col))
             if g and rn:
@@ -165,6 +184,8 @@ def compare(exe, path, lang, scratch):
             elif g and not rn:
                 end = col
                 while end < len(line):
+                    if line[end] in " \t":
+                        break
                     g2 = g_row[end] if end < len(g_row) else None
                     if not (g2 and not rano_cat(idx.get(end))):
                         break

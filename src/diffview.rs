@@ -452,25 +452,30 @@ fn indent(rows: &mut [Line], margin: usize) {
     }
 }
 
-/// Splice each picture in under the first row that shows its reference, as
-/// placeholder rows the row-diffing painter treats as text.
+/// Splice each picture in at the first row at or past the one before that shows its
+/// reference, as placeholder rows the row-diffing painter treats as text. A markdown
+/// image is replaced by its alt text and the picture under it, so an HTML element is
+/// replaced by its picture: its markup rows go and the picture stands in their place.
 fn splice_pictures(rows: &mut Vec<Line>, images: &mut [Img], width: usize) {
     let mut from = 0;
     for img in images.iter_mut() {
         img.cells = cells_for(img.intrinsic, width);
-        let at = {
+        let (start, at) = {
             let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-            picture_anchor(&plain, from, &img.alt, &img.target).unwrap_or(rows.len())
+            picture_anchor(&plain, from, &img.alt, &img.target).unwrap_or((rows.len(), rows.len()))
         };
         let picture = crate::term::graphics::image_lines(img.id, img.cells.0, img.cells.1);
-        from = at + picture.len();
-        rows.splice(at..at, picture);
+        from = start + picture.len();
+        rows.splice(start..at, picture);
     }
 }
 
-/// Where a picture goes: after the first row at or past `from` that shows its
-/// reference — markdown link, alt text, or bare target. Inside a code frame it hangs under it.
-fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Option<usize> {
+/// Where a picture goes: at the first row at or past `from` that shows its reference
+/// — markdown link, alt text, or bare target. The span says what replaces what: a
+/// markdown image keeps the row it was rendered to (its alt text) and the picture
+/// hangs under it, while an HTML element is taken whole. Inside a code frame the
+/// picture hangs under the frame.
+fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Option<(usize, usize)> {
     let reference = format!("]({target}");
     let on = |needle: &str| {
         rows.iter()
@@ -482,37 +487,52 @@ fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Opti
         .or_else(|| (!alt.is_empty()).then(|| on(alt)).flatten())
         .or_else(|| on(target))
         .map(|(i, _)| {
-            let mut at = end_of_markup(rows, i);
+            let (start, mut at) = markup_span(rows, i);
             while at < rows.len() && rows[at].trim_start().starts_with('│') {
                 at += 1;
             }
             if at < rows.len() && rows[at].trim_start().starts_with('└') {
                 at += 1;
             }
-            at
+            (start, at)
         })
 }
 
-/// The row after the markup the matched row belongs to. A tag too long for the
-/// column is wrapped over several rows, so the row that names the reference can be
-/// one row of a tag rather than the whole of it, and a `<picture>` ends at its
-/// closing tag rather than at the `<img>` inside it.
-fn end_of_markup(rows: &[String], matched: usize) -> usize {
+/// The rows the markup the matched row belongs to occupies, `start..end`. A tag too
+/// long for the column is wrapped over several rows, so the row that names the
+/// reference can be one row of a tag rather than the whole of it, and a `<picture>`
+/// ends at its closing tag rather than at the `<img>` inside it. A row that is not a
+/// piece of markup of its own returns `at..at`, so the picture is put after it.
+fn markup_span(rows: &[String], matched: usize) -> (usize, usize) {
+    let mut start = matched + 1;
     let mut at = matched + 1;
-    // A `<` with no `>` after it in a tag-shaped spot: the row is inside a tag a wrap split.
+    let mut spans = false;
+    // A `<` with no `>` after it in a tag-shaped spot: the matched row is inside a tag
+    // a line wrap split. Walk back to the row that opened it and forward to its `>`.
     let back = matched.saturating_sub(24);
-    let seen = rows[back..at].concat();
-    let unclosed = match seen.rfind('<') {
-        Some(o) => {
-            !seen[o..].contains('>')
-                && seen[o + 1..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '/')
+    let mut seen = String::new();
+    let mut begins: Vec<(usize, usize)> = Vec::new();
+    for (k, row) in rows[back..at].iter().enumerate() {
+        begins.push((back + k, seen.len()));
+        seen.push_str(row);
+    }
+    let mut inside_tag = false;
+    if let Some(o) = seen.rfind('<') {
+        let shaped = seen[o + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/');
+        if shaped && !seen[o..].contains('>') {
+            inside_tag = true;
+            let opened = begins.iter().rev().find(|(_, b)| *b <= o).map(|(k, _)| *k);
+            // Only a row that is the tag's own is taken: prose with an inline `<img>` keeps its words.
+            if let Some(k) = opened.filter(|k| rows[*k].trim_start().starts_with('<')) {
+                start = k;
+                spans = true;
+            }
         }
-        None => false,
-    };
-    if unclosed {
+    }
+    if inside_tag {
         while at < rows.len() && !rows[at].contains('>') && !rows[at].trim().is_empty() {
             at += 1;
         }
@@ -530,6 +550,10 @@ fn end_of_markup(rows: &[String], matched: usize) -> usize {
         _ => false,
     };
     if inside {
+        if let Some(o) = opened.filter(|o| rows[*o].trim_start().starts_with("<picture")) {
+            start = o;
+            spans = true;
+        }
         while at < rows.len() && !rows[at].contains("</picture>") && !rows[at].trim().is_empty() {
             at += 1;
         }
@@ -537,7 +561,7 @@ fn end_of_markup(rows: &[String], matched: usize) -> usize {
             at += 1;
         }
     }
-    at
+    if spans { (start, at) } else { (at, at) }
 }
 
 /// The reload's route: the shared decision minus the picture (taken by name) and
@@ -1481,10 +1505,11 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_block_wider_than_the_column_hangs_below_its_closing_tag() {
+    fn a_picture_block_is_replaced_by_its_picture() {
         // The arangodb README's shape: one `<picture>`, and a `<img>` line too long for the
-        // column, so the renderer wraps it and the alt text fills a row of its own. The
-        // picture belongs under the element, not spliced through the middle of its markup.
+        // column, so the renderer wraps it. The element is markup and not text the reader
+        // asked to see: its rows go, as a markdown image's row becomes its alt text, and the
+        // picture stands where it was.
         let d = temp_dir("wrapped-picture");
         write_png(&d.0, "logo.png", 16, 9);
         const DOC: &str = concat!(
@@ -1503,13 +1528,18 @@ mod tests {
             .iter()
             .position(|r| r.contains('\u{10EEEE}'))
             .expect("a picture row");
-        let closing = rows
-            .iter()
-            .position(|r| r.contains("</picture>"))
-            .expect("the closing tag");
         assert!(
-            picture > closing,
-            "the picture hangs under the element, not inside its markup: {rows:?}"
+            rows.iter()
+                .all(|r| !r.contains("<picture") && !r.contains("<source") && !r.contains("<img")),
+            "no markup left on the page: {rows:?}"
+        );
+        let after = rows
+            .iter()
+            .position(|r| r.contains("After the block."))
+            .expect("the prose that follows");
+        assert!(
+            picture < after,
+            "the picture stands where the element was: {rows:?}"
         );
     }
 

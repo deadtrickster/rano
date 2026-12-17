@@ -121,7 +121,7 @@ so a server that has stopped costs no rebuild.
 
 | Module | Owns |
 |---|---|
-| `src/diffview.rs` | the view drawn over the text: `Source` (`src/diffview.rs:16`), `DiffKind` (`src/diffview.rs:1075`), the one routing decision in `rendered_kind` (`src/diffview.rs:75`) |
+| `src/diffview.rs` | the view drawn over the text: `Source` (`src/diffview.rs:16`), `DiffKind` (`src/diffview.rs:1099`), the one routing decision in `rendered_kind` (`src/diffview.rs:75`) |
 | `src/diff.rs` | Myers with a cap, and `Diff::degraded` for when the cap was hit |
 | `src/sidediff.rs` | the two-panel diff, before left and after right |
 | `src/patch.rs` | a unified diff read back in: files and hunks |
@@ -340,10 +340,10 @@ Add a key binding: the same map in `Keymaps::standard()`, or the mode's own map 
 line lands in, applied by `apply_key_config` `src/commands.rs:1684`). A chord that must mean the
 same thing in letibot belongs in `src/agent/keys.rs`.
 
-Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:1075`), the
+Add a preview type: `Source` (`src/diffview.rs:16`) and `DiffKind` (`src/diffview.rs:1099`), the
 routing in `rendered_kind` (`src/diffview.rs:75`), the rows in `render` (`src/diffview.rs:167`), a
 mode map wired into `editor_keymaps` (`src/commands.rs:1481`), and `refresh_diff_view`
-(`src/diffview.rs:977`) if it must re-render on a width or a change.
+(`src/diffview.rs:1001`) if it must re-render on a width or a change.
 
 Add a plugin hook: a name the host recognises by prefix - `on_*` is text in and text out,
 `provider_*` also gets the viewport - a wrapper in `src/plugin.rs` beside `on_open`

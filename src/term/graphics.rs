@@ -3,6 +3,7 @@
 //! rows of text.
 
 use crate::render::{Line, Raw, Span, Style};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The protocol's row diacritics: the combining mark after a placeholder that names its row.
 const ROW_DIACRITICS: [char; 30] = [
@@ -45,17 +46,54 @@ pub fn content_id(path: &str, png: &[u8]) -> u32 {
     (h & 0x00ff_ffff).max(1)
 }
 
-/// Cells an image takes in a box `box_cols` wide, from its aspect — a cell is ~2× taller than
-/// wide — capped and narrowed to keep its shape.
+/// The terminal's cell in pixels, packed as `width << 16 | height`, or 0 until a terminal
+/// reports one. Read by [`image_cells`] so a box is cut to the cells the terminal has rather
+/// than to an assumed shape; the fields it comes from are often zero.
+static CELL_PX: AtomicU32 = AtomicU32::new(0);
+
+/// The cell's pixel size as the terminal reported it, or 1:2 until one does.
+pub fn cell_px() -> (u32, u32) {
+    let packed = CELL_PX.load(Ordering::Relaxed);
+    if packed == 0 {
+        (1, 2)
+    } else {
+        ((packed >> 16).max(1), (packed & 0xffff).max(1))
+    }
+}
+
+/// Record the terminal's cell size, from `TIOCGWINSZ`'s pixel fields.
+pub fn set_cell_px(width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        CELL_PX.store(
+            (width.min(0xffff) << 16) | height.min(0xffff),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Cells an image takes in a box `box_cols` wide, from its aspect and the terminal's cell
+/// shape — capped and narrowed to keep its shape.
 pub fn image_cells(width: Option<u32>, height: Option<u32>, box_cols: u32) -> (u32, u32) {
+    image_cells_for(width, height, box_cols, cell_px())
+}
+
+/// The same with the cell's pixel size given rather than read: the box is the picture at the
+/// cells' own shape, so a cell taller than 1:2 takes fewer rows and leaves no gap under it.
+pub fn image_cells_for(
+    width: Option<u32>,
+    height: Option<u32>,
+    box_cols: u32,
+    cell: (u32, u32),
+) -> (u32, u32) {
+    let (cw, ch) = (cell.0.max(1) as u64, cell.1.max(1) as u64);
     let (Some(w), Some(h)) = (width.filter(|w| *w > 0), height.filter(|h| *h > 0)) else {
         return (box_cols, (box_cols * 3 / 10).clamp(1, IMAGE_MAX_ROWS));
     };
-    let rows = (box_cols as u64 * h as u64).div_ceil(2 * w as u64) as u32;
+    let rows = (box_cols as u64 * h as u64 * cw).div_ceil(w as u64 * ch) as u32;
     if rows <= IMAGE_MAX_ROWS {
         return (box_cols, rows.max(1));
     }
-    let cols = (2 * IMAGE_MAX_ROWS as u64 * w as u64).div_ceil(h as u64) as u32;
+    let cols = (IMAGE_MAX_ROWS as u64 * w as u64 * ch).div_ceil(h as u64 * cw) as u32;
     (cols.clamp(1, box_cols), IMAGE_MAX_ROWS)
 }
 
@@ -174,6 +212,19 @@ pub fn image_place(id: u32, cols: u32, rows: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taller_cell_takes_fewer_rows_for_the_same_picture() {
+        // The box is cut to the cells that exist: the 1:2 default, and a terminal reporting
+        // 10x26 px cells, which is what left a gap under the logo on a 800x167 picture.
+        assert_eq!(image_cells_for(Some(800), Some(167), 80, (1, 2)), (80, 9));
+        assert_eq!(image_cells_for(Some(800), Some(167), 80, (10, 26)), (80, 7));
+        // A picture too tall for the cap narrows at the same shape.
+        assert_eq!(
+            image_cells_for(Some(100), Some(1000), 40, (1, 2)),
+            (6, IMAGE_MAX_ROWS)
+        );
+    }
 
     #[test]
     fn an_image_keeps_its_shape_inside_the_box() {

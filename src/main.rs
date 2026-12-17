@@ -450,6 +450,7 @@ fn run(
         .map(|d| d.join("panel-sessions"));
     // The viewport before the open: a plugin asked for 0 columns answers "not mine".
     let (tw, th) = terminal.size();
+    record_cell_px(&terminal);
     ed.set_area(Area::new(
         0,
         0,
@@ -487,6 +488,7 @@ fn run(
     let mut dirty = true;
     loop {
         let (w, h) = terminal.size();
+        record_cell_px(&terminal);
         let (w, h) = (
             w.min(u16::MAX as usize) as u16,
             h.min(u16::MAX as usize) as u16,
@@ -686,6 +688,14 @@ fn run(
 struct Wake {
     terminal: bool,
     pty: bool,
+}
+
+/// Hand the terminal's own cell size to the picture box, when it reports one: its pixel
+/// fields are zero where it does not, and the 1:2 assumption stands there.
+fn record_cell_px(terminal: &Terminal) {
+    if let Some((cw, ch)) = terminal.cell_px() {
+        crate::term::graphics::set_cell_px(cw, ch);
+    }
 }
 
 fn poll_inputs(term_fd: std::os::unix::io::RawFd, ed: &Editor) -> Wake {

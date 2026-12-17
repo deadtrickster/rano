@@ -460,10 +460,17 @@ fn splice_pictures(rows: &mut Vec<Line>, images: &mut [Img], width: usize) {
     let mut from = 0;
     for img in images.iter_mut() {
         img.cells = cells_for(img.intrinsic, width);
-        let (start, at) = {
+        let (mut start, mut at) = {
             let plain: Vec<String> = rows.iter().map(Line::plain).collect();
             picture_anchor(&plain, from, &img.alt, &img.target).unwrap_or((rows.len(), rows.len()))
         };
+        // A picture that would be the document's first row gets one line of air above it: with
+        // nothing before it the box sits against the top of the frame.
+        if start == 0 {
+            rows.insert(0, Line::new(Vec::new()));
+            start = 1;
+            at += 1;
+        }
         let picture = crate::term::graphics::image_lines(img.id, img.cells.0, img.cells.1);
         from = start + picture.len();
         rows.splice(start..at, picture);
@@ -1585,6 +1592,30 @@ mod tests {
             picture < after,
             "the picture stands where the element was: {rows:?}"
         );
+    }
+
+    #[test]
+    fn a_picture_first_in_the_document_gets_one_blank_row_above_it() {
+        // Nothing precedes the element, so without a line of air the box sits against the top
+        // of the frame; one blank row is put there, and a picture that has an alt row above it
+        // is left alone.
+        let d = temp_dir("first-picture");
+        write_png(&d.0, "logo.png", 16, 9);
+        let first =
+            "<picture>\n  <source srcset=\"logo.png\">\n  <img src=\"logo.png\">\n</picture>\n";
+        let after_alt = "![the logo](logo.png)\n\nAfter.\n";
+        for (tag, doc, blank) in [("html-first", first, true), ("alt-first", after_alt, false)] {
+            let mut ed = editor_in(&d.0, "notes.md", doc);
+            ed.open_markdown_view("notes.md".to_string(), doc.to_string());
+            let view = ed.diff_view.as_ref().expect("the preview opened");
+            let rows: Vec<String> = view.lines.iter().map(|l| l.plain()).collect();
+            assert!(
+                rows.iter().any(|r| r.contains('\u{10EEEE}')),
+                "{tag}: a picture row: {rows:?}"
+            );
+            let top_blank = rows.first().is_some_and(|r| r.trim().is_empty());
+            assert_eq!(top_blank, blank, "{tag}: rows: {rows:?}");
+        }
     }
 
     #[test]

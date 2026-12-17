@@ -330,6 +330,24 @@ impl Terminal {
         }
     }
 
+    /// The cell's size in pixels, when the terminal reports one: `TIOCGWINSZ`'s pixel fields
+    /// over its column and row counts. `None` where those fields are zero - plenty of terminals
+    /// leave them so - and the caller keeps its 1:2 assumption.
+    pub fn cell_px(&self) -> Option<(u32, u32)> {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(self.fd, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+            && ws.ws_xpixel > 0
+            && ws.ws_ypixel > 0
+        {
+            let cw = (ws.ws_xpixel as u32 / ws.ws_col as u32).max(1);
+            let ch = (ws.ws_ypixel as u32 / ws.ws_row as u32).max(1);
+            return Some((cw, ch));
+        }
+        None
+    }
+
     /// Wait up to `timeout` for input, and say whether any is there to read: a host with a
     /// deadline shorter than [`Terminal::events`]'s ~100 ms polls here instead.
     /// The descriptor the poll watches: the host's own terminal input.

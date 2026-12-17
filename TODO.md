@@ -53,7 +53,7 @@ only work around it.
 
 - No decoder in the binary for machines with no converter on PATH (`image::CONVERTERS`).
   `Source::Picture` and `sync_image` take one unchanged.
-- No key for a larger picture. The box is capped by `image_box` (`src/term/graphics.rs:22`)
+- No key for a larger picture. The box is capped by `image_box` (`src/term/graphics.rs:23`)
   and 30 rows in `image_cells`. Undecided.
 - Animated pictures show their first frame (`{in}[0]`, `src/image.rs:57`).
 

@@ -67,6 +67,11 @@ pub enum Lang {
     Sql,
     Clojure,
     Aql,
+    CSharp,
+    Swift,
+    Scala,
+    PowerShell,
+    Elixir,
 }
 
 impl Lang {
@@ -113,6 +118,11 @@ impl Lang {
             "sql" | "psql" | "mysql" | "plpgsql" => Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" | "clojure" => Some(Lang::Clojure),
             "aql" => Some(Lang::Aql),
+            "cs" | "csharp" | "c#" => Some(Lang::CSharp),
+            "swift" => Some(Lang::Swift),
+            "scala" | "sc" => Some(Lang::Scala),
+            "powershell" | "pwsh" | "ps1" => Some(Lang::PowerShell),
+            "elixir" | "ex" | "exs" => Some(Lang::Elixir),
             _ => None,
         }
     }
@@ -152,6 +162,11 @@ impl Lang {
             Lang::Sql => "sql",
             Lang::Clojure => "clojure",
             Lang::Aql => "aql",
+            Lang::CSharp => "csharp",
+            Lang::Swift => "swift",
+            Lang::Scala => "scala",
+            Lang::PowerShell => "powershell",
+            Lang::Elixir => "elixir",
         }
     }
 
@@ -192,6 +207,11 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Lang::Clojure => tree_sitter_clojure_orchard::LANGUAGE.into(),
             Lang::Aql => unsafe { Language::new(LanguageFn::from_raw(tree_sitter_aql)) },
+            Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Lang::Swift => tree_sitter_swift::LANGUAGE.into(),
+            Lang::Scala => tree_sitter_scala::LANGUAGE.into(),
+            Lang::PowerShell => tree_sitter_powershell::LANGUAGE.into(),
+            Lang::Elixir => tree_sitter_elixir::LANGUAGE.into(),
         }
     }
 }
@@ -251,6 +271,11 @@ impl Lang {
         Lang::Sql,
         Lang::Clojure,
         Lang::Aql,
+        Lang::CSharp,
+        Lang::Swift,
+        Lang::Scala,
+        Lang::PowerShell,
+        Lang::Elixir,
     ];
 
     /// The language a person typed — `rust`, `ini`, `fstab` — or `None`.
@@ -294,6 +319,11 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY,
             Lang::Clojure => CLOJURE_HIGHLIGHTS_QUERY.as_str(),
             Lang::Aql => AQL_HIGHLIGHTS_QUERY,
+            Lang::CSharp => tree_sitter_c_sharp::HIGHLIGHTS_QUERY,
+            Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY,
+            Lang::Scala => tree_sitter_scala::HIGHLIGHTS_QUERY,
+            Lang::PowerShell => tree_sitter_powershell::HIGHLIGHTS_QUERY,
+            Lang::Elixir => tree_sitter_elixir::HIGHLIGHTS_QUERY,
         }
     }
 }
@@ -750,6 +780,11 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "sql" => return Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" => return Some(Lang::Clojure),
             "aql" => return Some(Lang::Aql),
+            "cs" => return Some(Lang::CSharp),
+            "swift" => return Some(Lang::Swift),
+            "scala" | "sc" => return Some(Lang::Scala),
+            "ps1" | "psm1" | "psd1" => return Some(Lang::PowerShell),
+            "ex" | "exs" => return Some(Lang::Elixir),
             _ => {}
         }
         // The long tail of extensions comes from linguist; the match above
@@ -2111,6 +2146,29 @@ mod tests {
             );
         }
         assert_eq!(detect(Some(Path::new("q.aql")), None), Some(Lang::Aql));
+        assert_eq!(detect(Some(Path::new("x.cs")), None), Some(Lang::CSharp));
+        assert_eq!(detect(Some(Path::new("x.swift")), None), Some(Lang::Swift));
+        for ext in ["scala", "sc"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Scala),
+                "{ext}"
+            );
+        }
+        for ext in ["ps1", "psm1", "psd1"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::PowerShell),
+                "{ext}"
+            );
+        }
+        for ext in ["ex", "exs"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Elixir),
+                "{ext}"
+            );
+        }
         assert_eq!(detect(Some(Path::new("x.json")), None), Some(Lang::Json));
         assert_eq!(
             detect(Some(Path::new("x.lisp")), None),
@@ -3590,6 +3648,19 @@ mod token_tests {
         }
         assert_eq!(Lang::from_token("aql"), Some(Lang::Aql));
         assert_eq!(Lang::from_token("AQL"), Some(Lang::Aql));
+        for token in ["cs", "csharp", "c#", "C#"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::CSharp), "{token:?}");
+        }
+        assert_eq!(Lang::from_token("swift"), Some(Lang::Swift));
+        for token in ["scala", "sc"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Scala), "{token:?}");
+        }
+        for token in ["powershell", "pwsh", "ps1"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::PowerShell), "{token:?}");
+        }
+        for token in ["elixir", "ex", "exs"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Elixir), "{token:?}");
+        }
         assert_eq!(Lang::from_token("c"), Some(Lang::C));
         assert_eq!(Lang::from_token("diff"), Some(Lang::Diff));
         assert_eq!(Lang::from_token("elisp"), Some(Lang::Elisp));
@@ -3708,6 +3779,11 @@ mod stream_spans_tests {
             ("c", "int"),
             ("cpp", "class"),
             ("aql", "FOR"),
+            ("csharp", "class"),
+            ("swift", "func"),
+            ("scala", "def"),
+            ("powershell", "function"),
+            ("elixir", "defmodule"),
             ("bash", "echo"),
             ("json", "a"),
             ("yaml", "a"),
@@ -3730,6 +3806,11 @@ mod stream_spans_tests {
                 "c" | "java" => "int main() {}\n",
                 "cpp" => "class A {};\n",
                 "aql" => "FOR x IN coll RETURN x\n",
+                "csharp" => "class A {}\n",
+                "swift" => "func f() {}\n",
+                "scala" => "def f = 1\n",
+                "powershell" => "function f {}\n",
+                "elixir" => "defmodule A do\nend\n",
                 "bash" => "echo hi\n",
                 "json" => "{\"a\": 1}\n",
                 "yaml" => "a: 1\n",
@@ -3869,6 +3950,11 @@ mod name_tests {
             Lang::Sql,
             Lang::Clojure,
             Lang::Aql,
+            Lang::CSharp,
+            Lang::Swift,
+            Lang::Scala,
+            Lang::PowerShell,
+            Lang::Elixir,
         ] {
             let name = lang.name();
             assert_eq!(

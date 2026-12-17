@@ -303,7 +303,12 @@ pub(crate) fn command_for(lang: Lang) -> Option<(String, Vec<String>)> {
         | Lang::Elisp
         | Lang::Scheme
         | Lang::MarkdownInline
-        | Lang::Aql => {
+        | Lang::Aql
+        | Lang::CSharp
+        | Lang::Swift
+        | Lang::Scala
+        | Lang::PowerShell
+        | Lang::Elixir => {
             return None;
         }
     };
@@ -346,6 +351,12 @@ fn language_id(lang: Lang) -> &'static str {
         Lang::Clojure => "clojure",
         // Never spawned: no AQL server is spawned; the id keeps the match total.
         Lang::Aql => "aql",
+        // Never spawned: no server for these languages; the ids keep the match total.
+        Lang::CSharp => "csharp",
+        Lang::Swift => "swift",
+        Lang::Scala => "scala",
+        Lang::PowerShell => "powershell",
+        Lang::Elixir => "elixir",
     }
 }
 

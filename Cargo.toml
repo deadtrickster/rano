@@ -44,6 +44,7 @@ tree-sitter-bash = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
+tree-sitter-c-sharp = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-commonlisp = "0.4.1"
 regex = "1"
@@ -67,6 +68,10 @@ tree-sitter-elisp = "1.7.2"
 tree-sitter-scheme = "0.24.7"
 tree-sitter-sequel = "0.3.11"
 tree-sitter-clojure-orchard = "0.2.8"
+tree-sitter-swift = "0.7"
+tree-sitter-scala = "0.26"
+tree-sitter-powershell = "0.26"
+tree-sitter-elixir = "0.3"
 wasmtime = { version = "49.0.3", default-features = false, features = ["std", "runtime", "cranelift"] }
 
 [build-dependencies]

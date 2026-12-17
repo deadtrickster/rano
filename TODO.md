@@ -111,7 +111,7 @@ Piece table dropped: the chunked store gives O(1) lookup and flat edits.
   current while wrap is off. Reconciled the row's "1.7 ms at 2.6M rows" with `bench::wrap_table_cost`:
   15.1 ms from the middle of the file, where the loop actually ran from.
 - Windowed highlight edges are approximate: a construct opening above the window is coloured as
-  if it opened inside it (`refresh_window` `src/syntax.rs:1210`). Margins 200 rows / 4,000 cols
+  if it opened inside it (`refresh_window` `src/syntax.rs:1245`). Margins 200 rows / 4,000 cols
   (`src/editor.rs:1029-1033`). Undecided: accept with a status note, widen backwards until the
   first row parses without `ERROR`, or seed from a real parse once every mutation goes through
   `Buffer`.
@@ -153,16 +153,16 @@ After the swap:
 
 ## Streaming parse engine (`syntax::Stream`)
 
-- `Stream::push` (`src/syntax.rs:1746`) is O(document) per push on markdown, so a stream is
+- `Stream::push` (`src/syntax.rs:1781`) is O(document) per push on markdown, so a stream is
   O(N²): tree-sitter does not reuse a token while markdown's external scanner is active. Parse
   only the growing tail via `set_included_ranges` and splice, or settle closed blocks out of the
-  input. `per_push_cost_stays_flat` (`src/syntax.rs:3520`, ignored) fails until then.
-- `Stream::spans` (`src/syntax.rs:1847`) walks the whole text per call. Use
+  input. `per_push_cost_stays_flat` (`src/syntax.rs:3578`, ignored) fails until then.
+- `Stream::spans` (`src/syntax.rs:1882`) walks the whole text per call. Use
   `QueryCursor::set_byte_range` over changed rows, widened to overlapping nodes, when an editor or
   a long fence needs it.
 - `` ` ```console ` `` in a paragraph gets a few cells in the literal colour (the inline grammar is
   looser than CommonMark). Decided: leave it.
-- `Lang::from_token("console")` returns `None` on purpose (`src/syntax.rs:3582`). It changes only
+- `Lang::from_token("console")` returns `None` on purpose (`src/syntax.rs:3684`). It changes only
   if letibot rules `console` is shell.
 
 ## Plugins

@@ -482,7 +482,7 @@ fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Opti
         .or_else(|| (!alt.is_empty()).then(|| on(alt)).flatten())
         .or_else(|| on(target))
         .map(|(i, _)| {
-            let mut at = i + 1;
+            let mut at = end_of_markup(rows, i);
             while at < rows.len() && rows[at].trim_start().starts_with('│') {
                 at += 1;
             }
@@ -491,6 +491,53 @@ fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Opti
             }
             at
         })
+}
+
+/// The row after the markup the matched row belongs to. A tag too long for the
+/// column is wrapped over several rows, so the row that names the reference can be
+/// one row of a tag rather than the whole of it, and a `<picture>` ends at its
+/// closing tag rather than at the `<img>` inside it.
+fn end_of_markup(rows: &[String], matched: usize) -> usize {
+    let mut at = matched + 1;
+    // A `<` with no `>` after it in a tag-shaped spot: the row is inside a tag a wrap split.
+    let back = matched.saturating_sub(24);
+    let seen = rows[back..at].concat();
+    let unclosed = match seen.rfind('<') {
+        Some(o) => {
+            !seen[o..].contains('>')
+                && seen[o + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '/')
+        }
+        None => false,
+    };
+    if unclosed {
+        while at < rows.len() && !rows[at].contains('>') && !rows[at].trim().is_empty() {
+            at += 1;
+        }
+        if at < rows.len() && rows[at].contains('>') {
+            at += 1;
+        }
+    }
+    // A `<picture>` is one element: the `<img>` inside it is not the end of the element.
+    let before = &rows[..matched];
+    let opened = before.iter().rposition(|l| l.contains("<picture"));
+    let closed = before.iter().rposition(|l| l.contains("</picture>"));
+    let inside = match (opened, closed) {
+        (Some(o), Some(c)) => c < o,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if inside {
+        while at < rows.len() && !rows[at].contains("</picture>") && !rows[at].trim().is_empty() {
+            at += 1;
+        }
+        if at < rows.len() && rows[at].contains("</picture>") {
+            at += 1;
+        }
+    }
+    at
 }
 
 /// The reload's route: the shared decision minus the picture (taken by name) and
@@ -1430,6 +1477,39 @@ mod tests {
                 "second.png".to_string(),
                 "third.png".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn a_picture_block_wider_than_the_column_hangs_below_its_closing_tag() {
+        // The arangodb README's shape: one `<picture>`, and a `<img>` line too long for the
+        // column, so the renderer wraps it and the alt text fills a row of its own. The
+        // picture belongs under the element, not spliced through the middle of its markup.
+        let d = temp_dir("wrapped-picture");
+        write_png(&d.0, "logo.png", 16, 9);
+        const DOC: &str = concat!(
+            "<picture>\n",
+            "  <source media=\"(prefers-color-scheme: dark)\" srcset=\"logo.png\" width=\"800\" height=\"167\">\n",
+            "  <img alt=\"A stylized avocado half and the company name\" src=\"logo.png\" width=\"800\" height=\"167\">\n",
+            "</picture>\n",
+            "\nAfter the block.\n",
+        );
+        let mut ed = editor_in(&d.0, "notes.md", DOC);
+        ed.text_w = 40;
+        ed.open_markdown_view("notes.md".to_string(), DOC.to_string());
+        let view = ed.diff_view.as_ref().expect("the preview opened");
+        let rows: Vec<String> = view.lines.iter().map(|l| l.plain()).collect();
+        let picture = rows
+            .iter()
+            .position(|r| r.contains('\u{10EEEE}'))
+            .expect("a picture row");
+        let closing = rows
+            .iter()
+            .position(|r| r.contains("</picture>"))
+            .expect("the closing tag");
+        assert!(
+            picture > closing,
+            "the picture hangs under the element, not inside its markup: {rows:?}"
         );
     }
 

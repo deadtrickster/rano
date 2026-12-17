@@ -1560,7 +1560,11 @@ fn cells_of(row: &Node, src: &str, spans: &[Span]) -> Vec<Vec<Run>> {
         .filter(|c| c.kind == "pipe_table_cell")
         .map(|c| {
             let (a, b) = trim_range(src, c.start, c.end);
-            single_line(src, spans, a, b)
+            // A cell keeps its newlines: a `<br>` in it is a line break, and `wrap` breaks
+            // and pads the row's other cells rather than pasting the two halves together.
+            let mut runs = runs_of(src, spans, a, b);
+            runs.retain(|r| !r.text.is_empty());
+            runs
         })
         .collect()
 }
@@ -1630,7 +1634,60 @@ fn runs_of(src: &str, spans: &[Span], a: usize, b: usize) -> Vec<Run> {
     {
         push_text(&mut out, t, InlineStyle::Plain, None);
     }
+    // `<br>` is a line break in the text around it, not four characters to show. The inline
+    // grammar hands the tag over as an `html_tag`, and the walk covers its bytes as plain
+    // text; here it becomes the break. A code span keeps its `<br>`: there it is a string.
+    for r in &mut out {
+        if r.style != InlineStyle::Code && r.text.contains('<') {
+            r.text = br_breaks(&r.text);
+        }
+    }
     out
+}
+
+/// `<br>`, `<br/>` and `<br />` as the newline they stand for, in any case. A `wrap` already
+/// breaks a line at `\n` — in a paragraph, a list item and a table cell alike.
+fn br_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        match br_tag_len(&rest[at..]) {
+            Some(n) => {
+                out.push('\n');
+                rest = &rest[at + n..];
+            }
+            None => {
+                out.push('<');
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// How many bytes a `<br>`-shaped tag at the front of `s` takes, or `None` for anything else,
+/// so text that only has a `<` in it is left alone.
+fn br_tag_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 4 || b[0] != b'<' {
+        return None;
+    }
+    if !b[1].eq_ignore_ascii_case(&b'b') || !b[2].eq_ignore_ascii_case(&b'r') {
+        return None;
+    }
+    let mut i = 3;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'/' {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'>' {
+        return Some(i + 1);
+    }
+    None
 }
 
 /// Add a run, undoing any `\`-escape in it, and coalescing it into the
@@ -2292,6 +2349,35 @@ tail
             .expect("the run for `both`");
         assert_eq!(both.style, InlineStyle::BoldItalic);
         assert_eq!(runs_text(&lines[0]), "both and bold and italic");
+    }
+
+    /// `<br>` is a line break, not four characters to show: the inline grammar hands the tag
+    /// over as an `html_tag` and the walk covers its bytes as plain text. A code span keeps its
+    /// `<br>` - there it is a string.
+    #[test]
+    fn a_br_tag_is_a_line_break_and_a_code_span_keeps_its_own() {
+        let texts = |s: &str| -> Vec<String> {
+            let b = lex(s);
+            let Block::Paragraph { lines } = &b[0] else {
+                panic!("{b:#?}")
+            };
+            lines.iter().map(|l| runs_text(l)).collect()
+        };
+        assert_eq!(
+            texts("one<br>two and <br/>three\n"),
+            ["one", "two and ", "three"]
+        );
+        // Case does not matter, and a space before the slash is still the tag.
+        assert_eq!(texts("a<BR />b\n"), ["a", "b"]);
+        // Backticked, it is a string being shown.
+        assert_eq!(texts("`<br>` stays\n"), ["<br> stays"]);
+        // In a table cell the break is kept: `wrap` breaks the cell's line and pads the row's
+        // other cells, instead of the two halves running together.
+        let b = lex("| a | b |\n|---|---|\n| one<br>two | x |\n");
+        let Block::Table { rows, .. } = &b[0] else {
+            panic!("{b:#?}")
+        };
+        assert_eq!(runs_text(&rows[0][0]), "one\ntwo");
     }
 
     #[test]

@@ -487,14 +487,21 @@ fn picture_anchor(rows: &[String], from: usize, alt: &str, target: &str) -> Opti
         .or_else(|| (!alt.is_empty()).then(|| on(alt)).flatten())
         .or_else(|| on(target))
         .map(|(i, col)| {
-            let (start, mut at) = markup_span(rows, i, col);
+            let (start, at) = markup_span(rows, i, col);
+            if start < at {
+                // The element's own rows, and nothing but them: the picture takes exactly those.
+                return (start, at);
+            }
+            let mut at = at;
             while at < rows.len() && rows[at].trim_start().starts_with('│') {
                 at += 1;
             }
             if at < rows.len() && rows[at].trim_start().starts_with('└') {
                 at += 1;
             }
-            (start, at)
+            // Nothing to replace: an insert at `at`, with `start` keeping up with it - a quote
+            // or a fenced block past the anchor row is walked over, never spliced away.
+            (at, at)
         })
 }
 
@@ -514,8 +521,19 @@ fn markup_span(rows: &[String], matched: usize, col: usize) -> (usize, usize) {
     }
     starts.push(joined.len());
     let pos = starts[matched].saturating_add(col);
+    let row_of = |off: usize| starts.partition_point(|&s| s <= off).saturating_sub(1);
     let all = tags(&joined);
-    let Some(k) = all.iter().position(|(s, e, _)| *s <= pos && pos < *e) else {
+    // A tag does not run across a blank row: rows are joined without a separator, so two
+    // lines of prose that happen to hold a `<` and a later `>` would otherwise read as one.
+    let crosses_blank = |s: usize, e: usize| {
+        let a = row_of(s);
+        let b = row_of(e.saturating_sub(1)).min(rows.len().saturating_sub(1));
+        a <= b && (a..=b).any(|r| rows[r].trim().is_empty())
+    };
+    let Some(k) = all
+        .iter()
+        .position(|(s, e, _)| *s <= pos && pos < *e && !crosses_blank(*s, *e))
+    else {
         return (after_matched, after_matched);
     };
     let opening = |name: &str| name == "picture";
@@ -543,7 +561,6 @@ fn markup_span(rows: &[String], matched: usize, col: usize) -> (usize, usize) {
             end = all[k + 1 + c].1;
         }
     }
-    let row_of = |off: usize| starts.partition_point(|&s| s <= off).saturating_sub(1);
     let first = row_of(start).min(rows.len().saturating_sub(1));
     let last = (row_of(end.saturating_sub(1)) + 1).min(rows.len());
     let alone = joined[starts[first]..start].trim().is_empty()
@@ -1628,6 +1645,41 @@ mod tests {
                 rows.join(" ").contains(want),
                 "{tag}: {want:?} survives: {rows:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_markdown_picture_in_a_quote_or_a_fence_keeps_the_rows_around_it() {
+        // Nothing there is markup to replace: the anchor walks over the quote or the frame to
+        // hang the picture under it, and that walk must not splice the rows it walked over.
+        let d = temp_dir("framed-picture");
+        write_png(&d.0, "sun.png", 16, 9);
+        let cases = [
+            (
+                "quote-fence",
+                "> ```\n> ![the sun](sun.png)\n> more code\n> ```\n",
+                vec!["more code"],
+            ),
+            (
+                "fence",
+                "```\n![the sun](sun.png)\nmore code\n```\n",
+                vec!["more code", "└"],
+            ),
+        ];
+        for (tag, doc, wants) in cases {
+            let mut ed = editor_in(&d.0, "notes.md", doc);
+            ed.text_w = 30;
+            ed.open_markdown_view("notes.md".to_string(), doc.to_string());
+            let view = ed.diff_view.as_ref().expect("the preview opened");
+            let rows: Vec<String> = view.lines.iter().map(|l| l.plain()).collect();
+            assert!(
+                rows.iter().any(|r| r.contains('\u{10EEEE}')),
+                "{tag}: the picture is drawn: {rows:?}"
+            );
+            let all = rows.join(" ");
+            for want in wants {
+                assert!(all.contains(want), "{tag}: {want:?} kept: {rows:?}");
+            }
         }
     }
 

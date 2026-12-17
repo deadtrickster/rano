@@ -67,6 +67,13 @@ tree-sitter-elisp = "1.7.2"
 tree-sitter-scheme = "0.24.7"
 tree-sitter-sequel = "0.3.11"
 tree-sitter-clojure-orchard = "0.2.8"
+tree-sitter-proto = "0.6"
+tree-sitter-xml = "0.7"
+tree-sitter-cmake = "0.7"
+tree-sitter-regex = "0.25"
+tree-sitter-julia = "0.23"
+tree-sitter-erlang = "0.23"
+tree-sitter-graphql = "0.3"
 wasmtime = { version = "49.0.3", default-features = false, features = ["std", "runtime", "cranelift"] }
 
 [build-dependencies]

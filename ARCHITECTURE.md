@@ -77,8 +77,8 @@ lines. `src/width.rs` is every text measurement (`char_width`, clusters, soft wr
 and `src/width/text.rs` walks the same tables over a `&str` that may carry escapes.
 `src/highlight.rs` maps tree-sitter capture names onto the six syntax roles, one table for the
 whole program. `src/syntax.rs` is the parser: `Highlighter`, `refresh_window`
-(`src/syntax.rs:1210`) for a viewport, `Stream` for a document that only grows
-(`src/syntax.rs:1711`), `Lang`; `src/syntax/columns.rs` colours the columnar system databases
+(`src/syntax.rs:1271`) for a viewport, `Stream` for a document that only grows
+(`src/syntax.rs:1772`), `Lang`; `src/syntax/columns.rs` colours the columnar system databases
 (`fstab`, `passwd`, `hosts`) that have no grammar, and `src/syntax/linguist.rs` is the generated
 name table (`scripts/linguist-table.py`, not hand-edited).
 
@@ -290,10 +290,10 @@ state is the `Arc<Mutex<…>>` a worker and the client that spawned it share.
 | exec stdin writer | `spawn_sh` (`src/exec.rs:83`) | the child's stdin | nothing |
 | exec pipe readers, two per job | `spawn_reader` (`src/exec.rs:153`) | stdout, stderr | byte chunks, drained by `try_finish`, which waits out `READER_GRACE` |
 | exec reaper | `impl Drop for ExecJob` (`src/exec.rs:240`) | `kill_group`, `waitpid` | nothing |
-| LSP reader | `spawn_reader` (`src/lsp.rs:857`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
-| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:501`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
-| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:1091`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
-| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1461`) | `exit`, `kill`, `wait` | nothing |
+| LSP reader | `spawn_reader` (`src/lsp.rs:871`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
+| LSP stderr pump | `spawn_stderr` (`src/lsp.rs:515`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
+| LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:1105`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
+| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1475`) | `exit`, `kill`, `wait` | nothing |
 | letibot reader | `Client::on` (`src/letibot.rs:710`), named `rano-letibot` | the daemon socket | `Frame`s drained by `try_frame` (`src/letibot.rs:926`) in `pump` |
 | server accept loop | `Server::start` (`src/server.rs:83`) | the unix socket | `Request`s applied at `src/main.rs:521` |
 | update check | `UpdateCheck::start` (`src/update_ctrl.rs:22`) | one HTTPS request | one value, polled by `update_poll` |

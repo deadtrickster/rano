@@ -422,10 +422,11 @@ impl Palette {
             // themes, and the attribute de-emphasises whatever the foreground already is.
             Role::Faint => Look::attrs(A::DIM),
             Role::Strong => Look::attrs(A::BOLD),
-            // The two levels differ by hue — cyan and blue are both theme slots — and the level is
-            // carried by the hashes too, for the monochrome reader.
-            Role::Heading => Look::fg(Slot(6)).with(A::BOLD),
-            Role::Subheading => Look::fg(Slot(4)).with(A::BOLD),
+            // Level 1 takes blue and level 2 cyan: on a dark theme cyan often sits near the
+            // foreground grey while blue stays saturated, so the top level must get the louder
+            // slot. The level is carried by the hashes too, for the monochrome reader.
+            Role::Heading => Look::fg(Slot(4)).with(A::BOLD),
+            Role::Subheading => Look::fg(Slot(6)).with(A::BOLD),
             Role::UserAccent => Look::fg(Slot(4)),
             // A band, not an inverse: reverse would paint the operator's rows as a bar of the
             // theme's foreground, the loudest thing on the screen. Slot 0 behind the text as it is,
@@ -582,14 +583,16 @@ mod tests {
     /// The port's parity check: the sequences spelled from the look are letibot's table, byte for
     /// byte, so a caller moving here sees no change — `Info` and `Warning` are the two it is about to
     /// read. The rows from `Punctuation` on are the editor's own roles, which letibot never had.
+    /// `Heading` and `Subheading` are one deliberate departure: blue for level 1 and cyan for level
+    /// 2, since on a dark theme cyan can sit near the foreground grey while blue stays saturated.
     #[test]
     fn the_spelled_sequences_are_letibots_table() {
         let table: [(Role, &str); 34] = [
             (Role::Plain, ""),
             (Role::Faint, "\x1b[2m"),
             (Role::Strong, "\x1b[1m"),
-            (Role::Heading, "\x1b[1;36m"),
-            (Role::Subheading, "\x1b[1;34m"),
+            (Role::Heading, "\x1b[1;34m"),
+            (Role::Subheading, "\x1b[1;36m"),
             (Role::UserAccent, "\x1b[34m"),
             (Role::UserBlock, "\x1b[40m"),
             (Role::Success, "\x1b[32m"),

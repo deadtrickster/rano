@@ -278,7 +278,7 @@ mod tests {
         ]);
         assert_eq!(
             row(&l, 4, Palette::Colour),
-            "\x1b[1ma\x1b[36mb\x1b[22mc\x1b[0md"
+            "\x1b[1ma\x1b[34mb\x1b[0;36mc\x1b[0md"
         );
         let l = Line::new(vec![
             Span::styled("x", Style::new().bold().dim()),

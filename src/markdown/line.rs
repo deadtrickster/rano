@@ -126,7 +126,7 @@ mod tests {
         ]);
         assert_eq!(
             line_to_ansi(&l, Palette::Colour),
-            "\x1b[1;36mH\x1b[0m\x1b[36mc\x1b[0m\x1b[1mb\x1b[0m\x1b[2mf\x1b[0mp"
+            "\x1b[1;34mH\x1b[0m\x1b[36mc\x1b[0m\x1b[1mb\x1b[0m\x1b[2mf\x1b[0mp"
         );
     }
 

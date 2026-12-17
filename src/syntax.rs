@@ -448,6 +448,8 @@ static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 (number_literal) @number
 
 [(true) (false)] @constant
+((identifier) @constant
+ (#match? @constant "^[A-Z][A-Z0-9_]+$"))
 
 (function_declarator declarator: (identifier) @function)
 (function_declarator declarator: (field_identifier) @function)
@@ -458,9 +460,29 @@ static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 (primitive_type) @type
 
 (preproc_include) @include
-(preproc_def) @preproc
-(preproc_function_def) @preproc
-(preproc_call) @preproc
+[
+  (preproc_def)
+  (preproc_function_def)
+  (preproc_call)
+  (preproc_if)
+  (preproc_ifdef)
+  (preproc_elif)
+  (preproc_elifdef)
+  (preproc_else)
+] @preproc
+
+[
+  "const" "static" "struct" "union" "enum" "typedef" "return" "if" "else"
+  "for" "while" "do" "switch" "case" "default" "break" "continue" "goto"
+  "sizeof" "operator" "new" "delete" "public" "private" "protected"
+  "class" "namespace" "using" "template" "typename" "virtual" "override"
+  "final" "explicit" "friend" "mutable" "inline" "extern" "constexpr"
+  "noexcept" "throw" "try" "catch" "register" "volatile" "unsigned"
+  "signed" "short" "long" "decltype" "co_await" "co_return" "co_yield"
+  "requires" "concept" "constinit" "consteval" "alignas" "alignof" "asm"
+  "thread_local" "static_assert" "and" "or" "not" "xor" "bitand" "bitor"
+  "compl" "and_eq" "or_eq" "xor_eq" "not_eq"
+] @keyword
 "##
     )
 });

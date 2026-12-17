@@ -104,15 +104,30 @@ pub fn classify(target: &str) -> Target {
     }
 }
 
+/// The authority an `https://` URL writes: everything between the scheme and the path, query
+/// or fragment. A backslash is refused rather than read: curl takes `\` as part of the userinfo,
+/// so `https://raw.githubusercontent.com\@example.com/` is host `raw.githubusercontent.com` to a
+/// parser that stops at the backslash and `example.com` to curl. Two grammars are not reconciled
+/// by reading harder, and this is the one place the authority is split.
+fn raw_authority(url: &str) -> Result<&str, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("{url}: only https is fetched"))?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    if auth.contains('\\') {
+        return Err(format!(
+            "{url}: a backslash in the host is not read (curl would call it userinfo)"
+        ));
+    }
+    Ok(auth)
+}
+
 /// The host an `https://` URL asks, as the policy sees it: lowercase, no userinfo, no port
 /// but 443, no trailing root dot. Every one of those is a shape in which the host the reader
 /// typed is not the host the request goes to.
 pub fn host_of(url: &str) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("{url}: only https is fetched"))?;
-    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    let auth = &rest[..auth_end];
+    let auth = raw_authority(url)?;
     if auth.is_empty() {
         return Err(format!("{url}: no host to ask"));
     }
@@ -210,6 +225,10 @@ pub fn fetch_args(url: &str, out: &Path) -> Vec<String> {
         FETCH_TIMEOUT.as_secs().to_string(),
         "--max-filesize".to_string(),
         MAX_BYTES.to_string(),
+        // curl globs `{}` and `[]` into a fan-out of transfers and writes one `-w` line per
+        // transfer; `check_written` reads the first status while `-o` holds the last body, so a
+        // glob in a URL is a picture from the right host that nobody asked for. `-g` turns it off.
+        "-g".to_string(),
         "-o".to_string(),
         out.display().to_string(),
         "-w".to_string(),
@@ -465,11 +484,115 @@ pub trait Fetch: Send + Sync {
 /// [`fetch_args`] builds.
 pub struct Curl;
 
+/// Whether an address is one the policy will not fetch from. A host on the allowlist is a
+/// name, not an address: a name that points at loopback, the local network or the cloud
+/// metadata endpoint is still a name on that list, and the fetch would leave the machine.
+pub fn address_refused(ip: std::net::IpAddr) -> Option<&'static str> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                Some("loopback")
+            } else if v4.is_private() {
+                Some("a private address")
+            } else if v4.is_link_local() {
+                Some("link-local")
+            } else if v4.is_unspecified() || v4.is_broadcast() {
+                Some("not a host")
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            // `::ffff:a.b.c.d` is an IPv4 address in a v6 coat: its first segment is 0 and it is
+            // neither loopback nor fc00::/fe80:: by the v6 tests, so it is read as the v4
+            // address it maps to rather than falling through to None.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return address_refused(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            if v6.is_loopback() {
+                Some("loopback")
+            } else if v6.is_unspecified() {
+                Some("not a host")
+            } else if seg[0] & 0xfe00 == 0xfc00 {
+                Some("a private address")
+            } else if seg[0] & 0xffc0 == 0xfe80 {
+                Some("link-local")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The address `host` resolves to, refused if any answer it gives is one the policy will not
+/// fetch: a name that answers both a public and a loopback address is a name to leave alone.
+fn checked_address(host: &str) -> Result<std::net::IpAddr, String> {
+    use std::net::ToSocketAddrs;
+    let all: Vec<std::net::SocketAddr> = (host, 443u16)
+        .to_socket_addrs()
+        .map_err(|e| format!("{host}: {e}"))?
+        .collect();
+    let Some(first) = all.first() else {
+        return Err(format!("{host} answered no address"));
+    };
+    for a in &all {
+        if let Some(why) = address_refused(a.ip()) {
+            return Err(format!("{host} resolves to {} ({why})", a.ip()));
+        }
+    }
+    Ok(first.ip())
+}
+
+/// The host exactly as the URL writes it, for `--resolve`. [`host_of`] strips a trailing dot
+/// for the policy, but curl matches a pin against the request's own host, dot and all - a pin
+/// written without the dot is ignored and curl resolves the name a second time.
+fn url_host(url: &str) -> Result<String, String> {
+    let auth = raw_authority(url)?;
+    let authority = match auth.rfind('@') {
+        Some(at) => &auth[at + 1..],
+        None => auth,
+    };
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
+        None => match authority.find(':') {
+            Some(colon) => &authority[..colon],
+            None => authority,
+        },
+    };
+    if host.is_empty() {
+        return Err(format!("{url}: no host to ask"));
+    }
+    Ok(host.to_string())
+}
+
+/// The whole curl line for one picture: [`fetch_args`] plus the `--resolve` pin for the address
+/// that was checked. Built apart from the process so a test can read the pin without curl.
+pub fn pinned_args(url: &str, addr: std::net::IpAddr, out: &Path) -> Result<Vec<String>, String> {
+    let mut args = fetch_args(url, out);
+    let host = url_host(url)?;
+    // `man curl` documents the bracketed form for a v6 address; 8.18 takes a bare one, but
+    // the pin need not be at the mercy of a curl that does not.
+    let pinned = match addr {
+        std::net::IpAddr::V6(_) => format!("[{addr}]"),
+        std::net::IpAddr::V4(_) => addr.to_string(),
+    };
+    if let Some(at) = args.len().checked_sub(1) {
+        args.insert(at, format!("{host}:443:{pinned}"));
+        args.insert(at, "--resolve".to_string());
+    }
+    Ok(args)
+}
+
 impl Fetch for Curl {
     fn fetch(&self, url: &str, out: &Path) -> Result<(), String> {
         crate::update::require_https(url)?;
+        let host = host_of(url)?;
+        let addr = checked_address(&host)?;
         let tmp = partial_path(out);
-        let args = fetch_args(url, &tmp);
+        // Pin the connection to the address that was checked: without it curl resolves the name
+        // again and a second answer could be one the policy refused a moment ago.
+        let args = pinned_args(url, addr, &tmp)?;
         let run = std::process::Command::new("curl")
             .args(&args)
             .output()
@@ -1002,6 +1125,17 @@ mod tests {
             host_of("https://user@github.com/a.png").unwrap(),
             "github.com"
         );
+        // A backslash in the authority is refused rather than read: curl takes `\` as part of
+        // the userinfo, so this URL is `example.com` to curl and would be `raw.githubusercontent.com`
+        // to a parser that stopped at the backslash - allowed, pinned, and never matched.
+        assert!(
+            host_of("https://raw.githubusercontent.com\\@example.com/a.png").is_err(),
+            "a backslash in the host was read"
+        );
+        assert!(
+            url_host("https://raw.githubusercontent.com\\@example.com/a.png").is_err(),
+            "url_host read a backslash in the host"
+        );
         // A trailing root dot is the same name; a port other than 443 is another service.
         assert_eq!(host_of("https://github.com./a.png").unwrap(), "github.com");
         assert_eq!(
@@ -1094,6 +1228,8 @@ mod tests {
             &["--max-redirs", "0"][..],
             &["--max-time", "10"][..],
             &["--max-filesize", "8388608"][..],
+            // A glob in a URL is a fan-out of transfers under one write-out; see fetch_args.
+            &["-g"][..],
         ] {
             assert!(has(pair), "{pair:?} missing from {args:?}");
         }
@@ -1238,6 +1374,105 @@ mod tests {
             text, "# note\r\ndeny kept.test\r\ndeny new.test\r\n",
             "{text:?}"
         );
+    }
+
+    /// The policy is on a name, but the fetch leaves by an address: a name resolving to
+    /// loopback, the local network or the cloud metadata endpoint is refused before curl runs.
+    #[test]
+    fn a_name_pointing_off_the_public_internet_is_refused() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for addr in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "::",
+            // IPv4-mapped IPv6: an address in a v6 coat reaches the same loopback/metadata.
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(address_refused(ip(addr)).is_some(), "{addr} was allowed");
+        }
+        for addr in ["140.82.121.3", "2606:50c0:8000::153"] {
+            assert_eq!(address_refused(ip(addr)), None, "{addr} was refused");
+        }
+    }
+
+    /// The pin curl is given is keyed by the host the URL writes, dot and all: curl matches a
+    /// `--resolve` entry against the request's own host, so a pin on the stripped name is
+    /// ignored and curl resolves the name a second time.
+    #[test]
+    fn the_pin_is_keyed_by_the_host_the_url_writes() {
+        let out = Path::new("/tmp/somewhere/a.png");
+        let addr: std::net::IpAddr = "140.82.121.3".parse().unwrap();
+        let dotted = pinned_args("https://lab2x1.h.khaprov.com./a.png", addr, out).unwrap();
+        let at = dotted.iter().position(|a| a == "--resolve").expect("a pin");
+        assert_eq!(
+            dotted.get(at + 1).map(String::as_str),
+            Some("lab2x1.h.khaprov.com.:443:140.82.121.3"),
+            "{dotted:?}"
+        );
+        let plain = pinned_args("https://lab2x1.h.khaprov.com/a.png", addr, out).unwrap();
+        let at = plain.iter().position(|a| a == "--resolve").expect("a pin");
+        assert_eq!(
+            plain.get(at + 1).map(String::as_str),
+            Some("lab2x1.h.khaprov.com:443:140.82.121.3"),
+            "{plain:?}"
+        );
+        // curl matches the pin's key case-insensitively: measured on 8.18, this pin sent an
+        // uppercase URL to the pinned address. So the pin keeps the URL's own case.
+        let shouted = pinned_args("https://LAB2X1.H.KHAPROV.COM/a.png", addr, out).unwrap();
+        let at = shouted
+            .iter()
+            .position(|a| a == "--resolve")
+            .expect("a pin");
+        assert_eq!(
+            shouted.get(at + 1).map(String::as_str),
+            Some("LAB2X1.H.KHAPROV.COM:443:140.82.121.3"),
+            "{shouted:?}"
+        );
+        // A v6 address is presented bracketed: `man curl` documents that form, and the pin
+        // need not depend on a curl that also takes a bare one.
+        let v6: std::net::IpAddr = "2606:50c0:8000::153".parse().unwrap();
+        let pin6 = pinned_args("https://lab2x1.h.khaprov.com/a.png", v6, out).unwrap();
+        let at = pin6.iter().position(|a| a == "--resolve").expect("a pin");
+        assert_eq!(
+            pin6.get(at + 1).map(String::as_str),
+            Some("lab2x1.h.khaprov.com:443:[2606:50c0:8000::153]"),
+            "{pin6:?}"
+        );
+    }
+
+    /// `url_host` is the raw authority that `host_of` normalises: the two must split every URL
+    /// the same way, or the pin is keyed on something other than the host curl will ask for.
+    #[test]
+    fn url_host_is_the_raw_form_of_host_of() {
+        for url in [
+            "https://github.com/a.png",
+            "https://GitHub.COM/a.png",
+            "https://github.com./a.png",
+            "https://github.com:443/a.png",
+            "https://user@github.com/a.png",
+            "https://github.com@evil.test/a.png",
+            "https://raw.githubusercontent.com/o/r/main/a.png?x=1",
+            "https://github.com#frag",
+            "https://github.com?q",
+        ] {
+            let host = host_of(url).unwrap();
+            let raw = url_host(url).unwrap();
+            assert_eq!(
+                raw.trim_end_matches('.').to_ascii_lowercase(),
+                host,
+                "{url}: url_host {raw:?} vs host_of {host:?}"
+            );
+        }
     }
 
     /// The cache is the reader's, outside the project tree, and a URL cannot name its way out

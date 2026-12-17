@@ -380,7 +380,7 @@ impl Lang {
             Lang::Bash => tree_sitter_bash::HIGHLIGHT_QUERY,
             Lang::Python => tree_sitter_python::HIGHLIGHTS_QUERY,
             Lang::C => tree_sitter_c::HIGHLIGHT_QUERY,
-            Lang::Cpp => tree_sitter_cpp::HIGHLIGHT_QUERY,
+            Lang::Cpp => CPP_HIGHLIGHTS_QUERY.as_str(),
             Lang::Json => tree_sitter_json::HIGHLIGHTS_QUERY,
             Lang::CommonLisp => COMMONLISP_HIGHLIGHTS_QUERY,
             Lang::JavaScript => JS_HIGHLIGHTS_QUERY.as_str(),
@@ -431,6 +431,39 @@ impl Lang {
         }
     }
 }
+
+/// C++ = the crate's query plus rano's own. The crate's carries a handful of nodes only -
+/// `new` and friends, a few keyword words, `auto`, a raw string - and its function rules
+/// need a qualified name, so comments, plain strings, numbers, ordinary calls and plain
+/// declarators all came out as plain text.
+static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        tree_sitter_cpp::HIGHLIGHT_QUERY,
+        r##"
+(comment) @comment
+(string_literal) @string
+(char_literal) @string
+(escape_sequence) @escape
+(number_literal) @number
+
+[(true) (false)] @constant
+
+(function_declarator declarator: (identifier) @function)
+(function_declarator declarator: (field_identifier) @function)
+(call_expression function: (identifier) @function)
+(call_expression function: (field_expression field: (field_identifier) @function))
+
+(type_identifier) @type
+(primitive_type) @type
+
+(preproc_include) @include
+(preproc_def) @preproc
+(preproc_function_def) @preproc
+(preproc_call) @preproc
+"##
+    )
+});
 
 /// JavaScript = the crate's main query plus its JSX addendum; the crate
 /// exports both but no combined one.
@@ -2567,6 +2600,31 @@ mod tests {
         hl.refresh(&b);
         assert!(style_at(&hl, 0, 0).is_some()); // "def" keyword
         assert!(style_at(&hl, 0, 4).is_some()); // "fn" function
+    }
+
+    #[test]
+    fn highlights_cpp() {
+        // The crate's query leaves comments, plain strings, numbers and ordinary calls
+        // uncaptured; the report that opened this had `new`, a type and a raw string
+        // coloured and nothing else.
+        let src = "// note\nvoid Flags::addOption(int n) {\n  auto s = \"text\";\n  setIntroducedIn(30906);\n}\n";
+        let b = buf_named("t.cpp", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        let on = |text: &str| {
+            let (row, col) = src
+                .lines()
+                .enumerate()
+                .find_map(|(r, l)| l.find(text).map(|c| (r, l[..c].chars().count())))
+                .unwrap_or_else(|| panic!("{text:?} is not in the fixture"));
+            style_at(&hl, row, col)
+        };
+        assert_eq!(on("// note").map(|s| s.top()), Some(Role::Comment));
+        assert!(on("void").is_some(), "a primitive type");
+        assert!(on("addOption").is_some(), "a plain declarator");
+        assert_eq!(on("\"text\"").map(|s| s.top()), Some(Role::StringLit));
+        assert!(on("30906").is_some(), "a number literal");
+        assert!(on("setIntroducedIn").is_some(), "a call");
     }
 
     #[test]

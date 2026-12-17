@@ -303,7 +303,29 @@ pub(crate) fn command_for(lang: Lang) -> Option<(String, Vec<String>)> {
         | Lang::Elisp
         | Lang::Scheme
         | Lang::MarkdownInline
-        | Lang::Aql => {
+        | Lang::Aql
+        | Lang::CSharp
+        | Lang::Swift
+        | Lang::Scala
+        | Lang::PowerShell
+        | Lang::Elixir
+        | Lang::Kotlin
+        | Lang::Haskell
+        | Lang::Hcl
+        | Lang::Nix
+        | Lang::Solidity
+        | Lang::Zig
+        | Lang::R
+        | Lang::Dart
+        | Lang::Ocaml
+        | Lang::Objc
+        | Lang::Protobuf
+        | Lang::Xml
+        | Lang::Cmake
+        | Lang::Regex
+        | Lang::Julia
+        | Lang::Erlang
+        | Lang::Graphql => {
             return None;
         }
     };
@@ -344,8 +366,33 @@ fn language_id(lang: Lang) -> &'static str {
         Lang::Scheme => "scheme",
         Lang::Sql => "sql",
         Lang::Clojure => "clojure",
-        // Never spawned: no AQL server is spawned; the id keeps the match total.
+        // Never spawned: no AQL, Kotlin, Haskell, HCL, Nix or Solidity server is
+        // spawned; the ids keep the match total.
         Lang::Aql => "aql",
+        // Never spawned: no server for these languages; the ids keep the match total.
+        Lang::CSharp => "csharp",
+        Lang::Swift => "swift",
+        Lang::Scala => "scala",
+        Lang::PowerShell => "powershell",
+        Lang::Elixir => "elixir",
+        Lang::Kotlin => "kotlin",
+        Lang::Haskell => "haskell",
+        Lang::Hcl => "hcl",
+        Lang::Nix => "nix",
+        Lang::Solidity => "solidity",
+        // Never spawned: no server in the table for these; the ids keep the match total.
+        Lang::Zig => "zig",
+        Lang::R => "r",
+        Lang::Dart => "dart",
+        Lang::Ocaml => "ocaml",
+        Lang::Objc => "objective-c",
+        Lang::Protobuf => "protobuf",
+        Lang::Xml => "xml",
+        Lang::Cmake => "cmake",
+        Lang::Regex => "regex",
+        Lang::Julia => "julia",
+        Lang::Erlang => "erlang",
+        Lang::Graphql => "graphql",
     }
 }
 

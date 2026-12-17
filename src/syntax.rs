@@ -67,6 +67,28 @@ pub enum Lang {
     Sql,
     Clojure,
     Aql,
+    CSharp,
+    Swift,
+    Scala,
+    PowerShell,
+    Elixir,
+    Kotlin,
+    Haskell,
+    Hcl,
+    Nix,
+    Solidity,
+    Zig,
+    R,
+    Dart,
+    Ocaml,
+    Objc,
+    Protobuf,
+    Xml,
+    Cmake,
+    Regex,
+    Julia,
+    Erlang,
+    Graphql,
 }
 
 impl Lang {
@@ -99,7 +121,9 @@ impl Lang {
             "md" | "markdown" | "gfm" => Some(Lang::Markdown),
             "toml" => Some(Lang::Toml),
             "yaml" | "yml" => Some(Lang::Yaml),
-            "html" | "htm" | "xhtml" | "xml" | "svg" => Some(Lang::Html),
+            // XML has a grammar of its own now; only the HTML spellings stay here.
+            "html" | "htm" | "xhtml" | "svg" => Some(Lang::Html),
+            "xml" => Some(Lang::Xml),
             "css" => Some(Lang::Css),
             "lua" => Some(Lang::Lua),
             "rb" | "ruby" => Some(Lang::Ruby),
@@ -113,6 +137,27 @@ impl Lang {
             "sql" | "psql" | "mysql" | "plpgsql" => Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" | "clojure" => Some(Lang::Clojure),
             "aql" => Some(Lang::Aql),
+            "cs" | "csharp" | "c#" => Some(Lang::CSharp),
+            "swift" => Some(Lang::Swift),
+            "scala" | "sc" => Some(Lang::Scala),
+            "powershell" | "pwsh" | "ps1" => Some(Lang::PowerShell),
+            "elixir" | "ex" | "exs" => Some(Lang::Elixir),
+            "kotlin" | "kt" | "kts" => Some(Lang::Kotlin),
+            "haskell" | "hs" => Some(Lang::Haskell),
+            "hcl" | "terraform" | "tf" => Some(Lang::Hcl),
+            "nix" => Some(Lang::Nix),
+            "solidity" | "sol" => Some(Lang::Solidity),
+            "zig" => Some(Lang::Zig),
+            "r" => Some(Lang::R),
+            "dart" => Some(Lang::Dart),
+            "ocaml" | "ml" | "mli" => Some(Lang::Ocaml),
+            "objc" | "objective-c" | "objectivec" => Some(Lang::Objc),
+            "proto" | "protobuf" => Some(Lang::Protobuf),
+            "cmake" => Some(Lang::Cmake),
+            "regex" | "regexp" => Some(Lang::Regex),
+            "julia" | "jl" => Some(Lang::Julia),
+            "erlang" | "erl" => Some(Lang::Erlang),
+            "graphql" | "gql" => Some(Lang::Graphql),
             _ => None,
         }
     }
@@ -152,6 +197,28 @@ impl Lang {
             Lang::Sql => "sql",
             Lang::Clojure => "clojure",
             Lang::Aql => "aql",
+            Lang::CSharp => "csharp",
+            Lang::Swift => "swift",
+            Lang::Scala => "scala",
+            Lang::PowerShell => "powershell",
+            Lang::Elixir => "elixir",
+            Lang::Kotlin => "kotlin",
+            Lang::Haskell => "haskell",
+            Lang::Hcl => "hcl",
+            Lang::Nix => "nix",
+            Lang::Solidity => "solidity",
+            Lang::Zig => "zig",
+            Lang::R => "r",
+            Lang::Dart => "dart",
+            Lang::Ocaml => "ocaml",
+            Lang::Objc => "objc",
+            Lang::Protobuf => "protobuf",
+            Lang::Xml => "xml",
+            Lang::Cmake => "cmake",
+            Lang::Regex => "regex",
+            Lang::Julia => "julia",
+            Lang::Erlang => "erlang",
+            Lang::Graphql => "graphql",
         }
     }
 
@@ -192,6 +259,28 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Lang::Clojure => tree_sitter_clojure_orchard::LANGUAGE.into(),
             Lang::Aql => unsafe { Language::new(LanguageFn::from_raw(tree_sitter_aql)) },
+            Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Lang::Swift => tree_sitter_swift::LANGUAGE.into(),
+            Lang::Scala => tree_sitter_scala::LANGUAGE.into(),
+            Lang::PowerShell => tree_sitter_powershell::LANGUAGE.into(),
+            Lang::Elixir => tree_sitter_elixir::LANGUAGE.into(),
+            Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+            Lang::Haskell => tree_sitter_haskell::LANGUAGE.into(),
+            Lang::Hcl => tree_sitter_hcl::LANGUAGE.into(),
+            Lang::Nix => tree_sitter_nix::LANGUAGE.into(),
+            Lang::Solidity => tree_sitter_solidity::LANGUAGE.into(),
+            Lang::Zig => tree_sitter_zig::LANGUAGE.into(),
+            Lang::R => tree_sitter_r::LANGUAGE.into(),
+            Lang::Dart => tree_sitter_dart::LANGUAGE.into(),
+            Lang::Ocaml => tree_sitter_ocaml::LANGUAGE_OCAML.into(),
+            Lang::Objc => tree_sitter_objc::LANGUAGE.into(),
+            Lang::Protobuf => tree_sitter_proto::LANGUAGE.into(),
+            Lang::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
+            Lang::Cmake => tree_sitter_cmake::LANGUAGE.into(),
+            Lang::Regex => tree_sitter_regex::LANGUAGE.into(),
+            Lang::Julia => tree_sitter_julia::LANGUAGE.into(),
+            Lang::Erlang => tree_sitter_erlang::LANGUAGE.into(),
+            Lang::Graphql => tree_sitter_graphql::LANGUAGE.into(),
         }
     }
 }
@@ -251,6 +340,28 @@ impl Lang {
         Lang::Sql,
         Lang::Clojure,
         Lang::Aql,
+        Lang::CSharp,
+        Lang::Swift,
+        Lang::Scala,
+        Lang::PowerShell,
+        Lang::Elixir,
+        Lang::Kotlin,
+        Lang::Haskell,
+        Lang::Hcl,
+        Lang::Nix,
+        Lang::Solidity,
+        Lang::Zig,
+        Lang::R,
+        Lang::Dart,
+        Lang::Ocaml,
+        Lang::Objc,
+        Lang::Protobuf,
+        Lang::Xml,
+        Lang::Cmake,
+        Lang::Regex,
+        Lang::Julia,
+        Lang::Erlang,
+        Lang::Graphql,
     ];
 
     /// The language a person typed — `rust`, `ini`, `fstab` — or `None`.
@@ -294,6 +405,29 @@ impl Lang {
             Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY,
             Lang::Clojure => CLOJURE_HIGHLIGHTS_QUERY.as_str(),
             Lang::Aql => AQL_HIGHLIGHTS_QUERY,
+            Lang::CSharp => tree_sitter_c_sharp::HIGHLIGHTS_QUERY,
+            Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY,
+            Lang::Scala => tree_sitter_scala::HIGHLIGHTS_QUERY,
+            Lang::PowerShell => tree_sitter_powershell::HIGHLIGHTS_QUERY,
+            Lang::Elixir => tree_sitter_elixir::HIGHLIGHTS_QUERY,
+            Lang::Kotlin => KOTLIN_HIGHLIGHTS_QUERY,
+            Lang::Haskell => tree_sitter_haskell::HIGHLIGHTS_QUERY,
+            Lang::Hcl => HCL_HIGHLIGHTS_QUERY,
+            Lang::Nix => tree_sitter_nix::HIGHLIGHTS_QUERY,
+            Lang::Solidity => SOLIDITY_HIGHLIGHTS_QUERY.as_str(),
+            Lang::Zig => tree_sitter_zig::HIGHLIGHTS_QUERY,
+            Lang::R => tree_sitter_r::HIGHLIGHTS_QUERY,
+            Lang::Dart => tree_sitter_dart::HIGHLIGHTS_QUERY,
+            Lang::Ocaml => tree_sitter_ocaml::HIGHLIGHTS_QUERY,
+            Lang::Objc => tree_sitter_objc::HIGHLIGHTS_QUERY,
+            Lang::Protobuf => tree_sitter_proto::HIGHLIGHTS_QUERY,
+            // Singular in the crate: `XML_HIGHLIGHT_QUERY`.
+            Lang::Xml => tree_sitter_xml::XML_HIGHLIGHT_QUERY,
+            Lang::Cmake => tree_sitter_cmake::HIGHLIGHTS_QUERY,
+            Lang::Regex => tree_sitter_regex::HIGHLIGHTS_QUERY,
+            Lang::Julia => JULIA_HIGHLIGHTS_QUERY,
+            Lang::Erlang => tree_sitter_erlang::HIGHLIGHTS_QUERY,
+            Lang::Graphql => GRAPHQL_HIGHLIGHTS_QUERY,
         }
     }
 }
@@ -364,6 +498,31 @@ static CLOJURE_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 /// AQL highlights: the query vendored beside the grammar, read from the file so a
 /// re-vendor carries its query with it.
 const AQL_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/tree-sitter-aql/highlights.scm");
+
+/// Kotlin highlights: the grammar crate ships no query, so nvim-treesitter's is
+/// vendored beside the README naming its source.
+const KOTLIN_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/kotlin.scm");
+
+/// HCL highlights: same, the grammar crate ships no query const.
+const HCL_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/hcl.scm");
+
+/// Solidity highlights: the crate's `HIGHLIGHT_QUERY` with its one unparseable line
+/// dropped (an anchor after a capture inside `struct_expression type: ...`, which
+/// tree-sitter 0.27's query parser rejects); without it the whole query is dead.
+static SOLIDITY_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    tree_sitter_solidity::HIGHLIGHT_QUERY
+        .lines()
+        .filter(|line| !line.starts_with("(struct_expression type:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+});
+/// Julia highlights, vendored from the crate's `queries/highlights.scm`: it ships
+/// the file but exports only `LANGUAGE`. Source and licence in `vendor/queries/`.
+const JULIA_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/julia.scm");
+
+/// GraphQL highlights, written for the grammar: `tree-sitter-graphql` ships no
+/// `queries/` directory at all. See `vendor/queries/README.md`.
+const GRAPHQL_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/graphql.scm");
 
 /// Dockerfile highlights, vendored verbatim from the grammar crate (it
 /// ships the file but exports no const for it).
@@ -720,6 +879,7 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "py" | "pyw" => return Some(Lang::Python),
             "c" | "h" => return Some(Lang::C),
             "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => return Some(Lang::Cpp),
+            "proto" => return Some(Lang::Protobuf),
             "json" => return Some(Lang::Json),
             // .asd is an ASDF system definition, also Common Lisp.
             "lisp" | "cl" | "lsp" | "asd" => return Some(Lang::CommonLisp),
@@ -730,12 +890,15 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "toml" => return Some(Lang::Toml),
             "yaml" | "yml" => return Some(Lang::Yaml),
             "html" | "htm" | "xhtml" => return Some(Lang::Html),
+            "xml" | "xsd" | "xsl" | "xslt" => return Some(Lang::Xml),
             "css" => return Some(Lang::Css),
             "lua" => return Some(Lang::Lua),
             "rb" | "rake" => return Some(Lang::Ruby),
             "php" | "phtml" => return Some(Lang::Php),
             "java" => return Some(Lang::Java),
+            "jl" => return Some(Lang::Julia),
             "mk" => return Some(Lang::Make),
+            "cmake" => return Some(Lang::Cmake),
             "dockerfile" => return Some(Lang::Dockerfile),
             // `.conf` is ours (ambiguous elsewhere — nginx shares it); the
             // systemd/XDG set is linguist's INI list.
@@ -746,10 +909,27 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             }
             "diff" | "patch" => return Some(Lang::Diff),
             "el" => return Some(Lang::Elisp),
+            "erl" | "hrl" => return Some(Lang::Erlang),
             "scm" | "ss" => return Some(Lang::Scheme),
             "sql" => return Some(Lang::Sql),
             "clj" | "cljs" | "cljc" | "edn" => return Some(Lang::Clojure),
             "aql" => return Some(Lang::Aql),
+            "cs" => return Some(Lang::CSharp),
+            "swift" => return Some(Lang::Swift),
+            "scala" | "sc" => return Some(Lang::Scala),
+            "ps1" | "psm1" | "psd1" => return Some(Lang::PowerShell),
+            "ex" | "exs" => return Some(Lang::Elixir),
+            "kt" | "kts" => return Some(Lang::Kotlin),
+            "hs" => return Some(Lang::Haskell),
+            "hcl" | "tf" | "tfvars" => return Some(Lang::Hcl),
+            "nix" => return Some(Lang::Nix),
+            "sol" => return Some(Lang::Solidity),
+            "zig" => return Some(Lang::Zig),
+            "r" => return Some(Lang::R),
+            "dart" => return Some(Lang::Dart),
+            "ml" | "mli" => return Some(Lang::Ocaml),
+            "m" | "mm" => return Some(Lang::Objc),
+            "graphql" | "gql" => return Some(Lang::Graphql),
             _ => {}
         }
         // The long tail of extensions comes from linguist; the match above
@@ -875,6 +1055,9 @@ fn detect_filename(name: Option<&Path>) -> Option<Lang> {
     }
     if file == "dockerfile" || file.starts_with("dockerfile.") {
         return Some(Lang::Dockerfile);
+    }
+    if file == "cmakelists.txt" {
+        return Some(Lang::Cmake);
     }
     if matches!(
         file.as_str(),
@@ -2111,6 +2294,94 @@ mod tests {
             );
         }
         assert_eq!(detect(Some(Path::new("q.aql")), None), Some(Lang::Aql));
+        assert_eq!(detect(Some(Path::new("x.cs")), None), Some(Lang::CSharp));
+        assert_eq!(detect(Some(Path::new("x.swift")), None), Some(Lang::Swift));
+        for ext in ["scala", "sc"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Scala),
+                "{ext}"
+            );
+        }
+        for ext in ["ps1", "psm1", "psd1"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::PowerShell),
+                "{ext}"
+            );
+        }
+        for ext in ["ex", "exs"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Elixir),
+                "{ext}"
+            );
+        }
+        for ext in ["kt", "kts"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Kotlin),
+                "{ext}"
+            );
+        }
+        assert_eq!(detect(Some(Path::new("x.hs")), None), Some(Lang::Haskell));
+        for ext in ["hcl", "tf", "tfvars"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Hcl),
+                "{ext}"
+            );
+        }
+        assert_eq!(detect(Some(Path::new("x.nix")), None), Some(Lang::Nix));
+        assert_eq!(detect(Some(Path::new("x.sol")), None), Some(Lang::Solidity));
+        assert_eq!(detect(Some(Path::new("x.zig")), None), Some(Lang::Zig));
+        assert_eq!(detect(Some(Path::new("x.r")), None), Some(Lang::R));
+        assert_eq!(detect(Some(Path::new("x.dart")), None), Some(Lang::Dart));
+        for ext in ["ml", "mli"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Ocaml),
+                "{ext}"
+            );
+        }
+        for ext in ["m", "mm"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Objc),
+                "{ext}"
+            );
+        }
+        assert_eq!(
+            detect(Some(Path::new("x.proto")), None),
+            Some(Lang::Protobuf)
+        );
+        for ext in ["xml", "xsd", "xsl", "xslt"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Xml),
+                "{ext}"
+            );
+        }
+        assert_eq!(detect(Some(Path::new("x.cmake")), None), Some(Lang::Cmake));
+        assert_eq!(
+            detect(Some(Path::new("CMakeLists.txt")), None),
+            Some(Lang::Cmake)
+        );
+        assert_eq!(detect(Some(Path::new("x.jl")), None), Some(Lang::Julia));
+        for ext in ["erl", "hrl"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Erlang),
+                "{ext}"
+            );
+        }
+        for ext in ["graphql", "gql"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Graphql),
+                "{ext}"
+            );
+        }
         assert_eq!(detect(Some(Path::new("x.json")), None), Some(Lang::Json));
         assert_eq!(
             detect(Some(Path::new("x.lisp")), None),
@@ -3590,6 +3861,67 @@ mod token_tests {
         }
         assert_eq!(Lang::from_token("aql"), Some(Lang::Aql));
         assert_eq!(Lang::from_token("AQL"), Some(Lang::Aql));
+        for token in ["cs", "csharp", "c#", "C#"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::CSharp), "{token:?}");
+        }
+        assert_eq!(Lang::from_token("swift"), Some(Lang::Swift));
+        for token in ["scala", "sc"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Scala), "{token:?}");
+        }
+        for token in ["powershell", "pwsh", "ps1"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::PowerShell), "{token:?}");
+        }
+        for token in ["elixir", "ex", "exs"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Elixir), "{token:?}");
+        }
+        for token in ["kotlin", "kt", "kts"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Kotlin), "{token:?}");
+        }
+        for token in ["haskell", "hs"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Haskell), "{token:?}");
+        }
+        for token in ["hcl", "terraform", "tf"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Hcl), "{token:?}");
+        }
+        assert_eq!(Lang::from_token("nix"), Some(Lang::Nix));
+        for token in ["solidity", "sol"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Solidity), "{token:?}");
+        }
+        for token in ["zig", "ZIG"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Zig), "{token:?}");
+        }
+        for token in ["r", "R"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::R), "{token:?}");
+        }
+        assert_eq!(Lang::from_token("dart"), Some(Lang::Dart));
+        for token in ["ocaml", "ml", "mli"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Ocaml), "{token:?}");
+        }
+        for token in ["objc", "objective-c", "objectivec"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Objc), "{token:?}");
+        }
+        for (token, lang) in [
+            ("proto", Lang::Protobuf),
+            ("protobuf", Lang::Protobuf),
+            ("Proto", Lang::Protobuf),
+            ("xml", Lang::Xml),
+            ("XML", Lang::Xml),
+            ("cmake", Lang::Cmake),
+            ("regex", Lang::Regex),
+            ("regexp", Lang::Regex),
+            ("julia", Lang::Julia),
+            ("jl", Lang::Julia),
+            ("erlang", Lang::Erlang),
+            ("erl", Lang::Erlang),
+            ("graphql", Lang::Graphql),
+            ("gql", Lang::Graphql),
+        ] {
+            assert_eq!(Lang::from_token(token), Some(lang), "{token:?}");
+        }
+        // XML left the HTML arm when its own grammar arrived; the HTML spellings stayed.
+        for token in ["html", "htm", "xhtml", "svg"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Html), "{token:?}");
+        }
         assert_eq!(Lang::from_token("c"), Some(Lang::C));
         assert_eq!(Lang::from_token("diff"), Some(Lang::Diff));
         assert_eq!(Lang::from_token("elisp"), Some(Lang::Elisp));
@@ -3598,7 +3930,7 @@ mod token_tests {
         assert_eq!(Lang::from_token("python title=\"x\""), Some(Lang::Python));
         assert_eq!(Lang::from_token("  yaml  "), Some(Lang::Yaml));
         // A language rano has no grammar for is not guessed at.
-        for miss in ["text", "console", "output", "", "  ", "brainfuck", "nix"] {
+        for miss in ["text", "console", "output", "", "  ", "brainfuck"] {
             assert_eq!(Lang::from_token(miss), None, "{miss:?}");
         }
     }
@@ -3708,6 +4040,28 @@ mod stream_spans_tests {
             ("c", "int"),
             ("cpp", "class"),
             ("aql", "FOR"),
+            ("csharp", "class"),
+            ("swift", "func"),
+            ("scala", "def"),
+            ("powershell", "function"),
+            ("elixir", "defmodule"),
+            ("kotlin", "fun"),
+            ("haskell", "main"),
+            ("hcl", "resource"),
+            ("nix", "let"),
+            ("solidity", "contract"),
+            ("zig", "const"),
+            ("r", "<-"),
+            ("dart", "class"),
+            ("ocaml", "let"),
+            ("objc", "@interface"),
+            ("proto", "message"),
+            ("xml", "xml"),
+            ("cmake", "add_executable"),
+            ("regex", "a"),
+            ("julia", "const"),
+            ("erlang", "module"),
+            ("graphql", "type"),
             ("bash", "echo"),
             ("json", "a"),
             ("yaml", "a"),
@@ -3730,6 +4084,28 @@ mod stream_spans_tests {
                 "c" | "java" => "int main() {}\n",
                 "cpp" => "class A {};\n",
                 "aql" => "FOR x IN coll RETURN x\n",
+                "csharp" => "class A {}\n",
+                "swift" => "func f() {}\n",
+                "scala" => "def f = 1\n",
+                "powershell" => "function f {}\n",
+                "elixir" => "defmodule A do\nend\n",
+                "kotlin" => "fun main() {}\n",
+                "haskell" => "main = putStrLn \"hi\"\n",
+                "hcl" => "resource \"a\" \"b\" {}\n",
+                "nix" => "let a = 1; in a\n",
+                "solidity" => "contract A {}\n",
+                "zig" => "const x = 1;\n",
+                "r" => "x <- 1\n",
+                "dart" => "class A {}\n",
+                "ocaml" => "let x = 1\n",
+                "objc" => "@interface A\n@end\n",
+                "proto" => "message A {}\n",
+                "xml" => "<?xml version=\"1.0\"?>\n<a/>\n",
+                "cmake" => "add_executable(main main.c)\n",
+                "regex" => "[a-z]+\n",
+                "julia" => "const x = 1\n",
+                "erlang" => "-module(demo).\n",
+                "graphql" => "type Query {\n  hello: String\n}\n",
                 "bash" => "echo hi\n",
                 "json" => "{\"a\": 1}\n",
                 "yaml" => "a: 1\n",
@@ -3869,6 +4245,28 @@ mod name_tests {
             Lang::Sql,
             Lang::Clojure,
             Lang::Aql,
+            Lang::CSharp,
+            Lang::Swift,
+            Lang::Scala,
+            Lang::PowerShell,
+            Lang::Elixir,
+            Lang::Kotlin,
+            Lang::Haskell,
+            Lang::Hcl,
+            Lang::Nix,
+            Lang::Solidity,
+            Lang::Zig,
+            Lang::R,
+            Lang::Dart,
+            Lang::Ocaml,
+            Lang::Objc,
+            Lang::Protobuf,
+            Lang::Xml,
+            Lang::Cmake,
+            Lang::Regex,
+            Lang::Julia,
+            Lang::Erlang,
+            Lang::Graphql,
         ] {
             let name = lang.name();
             assert_eq!(

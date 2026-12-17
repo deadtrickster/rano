@@ -866,6 +866,35 @@ mod a_fence_is_coloured_only_if_it_names_a_language {
         assert!(joined(&aql).contains("┌─ aql"), "{aql:?}");
         assert!(has_role(&aql, Role::Keyword), "{aql:?}");
 
+        // The langs4 batch: the label is `Lang::name()`'s spelling (so ```proto
+        // reads protobuf), and the grammar's own query colours the body.
+        for (token, label, body, role) in [
+            ("proto", "protobuf", "message A {}\n", Role::Keyword),
+            (
+                "xml",
+                "xml",
+                "<?xml version=\"1.0\"?>\n<a/>\n",
+                Role::Keyword,
+            ),
+            ("cmake", "cmake", "if(TRUE)\nendif()\n", Role::Keyword),
+            ("regex", "regex", "[a-z]+\n", Role::NumberLit),
+            ("julia", "julia", "const x = 1\n", Role::Keyword),
+            ("erlang", "erlang", "f(X) -> X.\n", Role::StringLit),
+            (
+                "graphql",
+                "graphql",
+                "type Query {\n  hello: String\n}\n",
+                Role::Keyword,
+            ),
+        ] {
+            let out = render(&format!("```{token}\n{body}```\n"), 60);
+            assert!(
+                joined(&out).contains(&format!("┌─ {label}")),
+                "{token}: the label names the language: {out:?}"
+            );
+            assert!(has_role(&out, role), "{token}: no {role:?} role: {out:?}");
+        }
+
         let bare = render("```\nfn main() {}\n```\n", 60);
         let out = joined(&bare);
         assert!(!out.contains("┌─ code"), "invented a label: {out:?}");

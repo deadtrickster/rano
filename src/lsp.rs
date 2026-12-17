@@ -274,6 +274,7 @@ pub(crate) fn command_for(lang: Lang) -> Option<(String, Vec<String>)> {
         Lang::Bash => ("bash-language-server", &["start"]),
         Lang::Python => ("pylsp", &[]),
         Lang::C => ("clangd", &[]),
+        Lang::Cpp => ("clangd", &[]),
         Lang::Json => ("vscode-json-language-server", &["--stdio"]),
         // cl-lsp is the closest thing to a standard Common Lisp server; when
         // absent the spawn fails and the buffer runs without LSP.
@@ -315,6 +316,7 @@ fn language_id(lang: Lang) -> &'static str {
         Lang::Bash => "shellscript",
         Lang::Python => "python",
         Lang::C => "c",
+        Lang::Cpp => "cpp",
         Lang::Json => "json",
         Lang::CommonLisp => "lisp",
         Lang::JavaScript => "javascript",

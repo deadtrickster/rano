@@ -848,6 +848,19 @@ mod a_fence_is_coloured_only_if_it_names_a_language {
         assert!(joined(&named).contains("┌─ rust"));
         assert!(has_role(&named, Role::Keyword), "{named:?}");
 
+        // C++ has a grammar of its own: a ```cpp fence used to render plain text.
+        for token in ["cpp", "c++", "cc", "cxx", "hpp", "hh", "hxx"] {
+            let cpp = render(&format!("```{token}\nclass A {{}};\n```\n"), 60);
+            assert!(
+                joined(&cpp).contains("┌─ cpp"),
+                "{token}: the label names the language: {cpp:?}"
+            );
+            assert!(
+                has_role(&cpp, Role::Keyword),
+                "{token}: no keyword role: {cpp:?}"
+            );
+        }
+
         let bare = render("```\nfn main() {}\n```\n", 60);
         let out = joined(&bare);
         assert!(!out.contains("┌─ code"), "invented a label: {out:?}");

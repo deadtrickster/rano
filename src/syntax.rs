@@ -34,6 +34,7 @@ pub enum Lang {
     Bash,
     Python,
     C,
+    Cpp,
     Json,
     CommonLisp,
     JavaScript,
@@ -83,6 +84,7 @@ impl Lang {
             "py" | "python" | "python2" | "python3" => Some(Lang::Python),
             // Both readings of a bare `c` want the C grammar.
             "c" | "h" => Some(Lang::C),
+            "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(Lang::Cpp),
             "json" => Some(Lang::Json),
             "lisp" | "cl" | "commonlisp" | "common-lisp" => Some(Lang::CommonLisp),
             "elisp" | "emacs-lisp" | "el" => Some(Lang::Elisp),
@@ -119,6 +121,7 @@ impl Lang {
             Lang::Bash => "bash",
             Lang::Python => "python",
             Lang::C => "c",
+            Lang::Cpp => "cpp",
             Lang::Json => "json",
             Lang::CommonLisp => "commonlisp",
             Lang::JavaScript => "javascript",
@@ -153,6 +156,7 @@ impl Lang {
             Lang::Bash => tree_sitter_bash::LANGUAGE.into(),
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
             Lang::C => tree_sitter_c::LANGUAGE.into(),
+            Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
             Lang::Json => tree_sitter_json::LANGUAGE.into(),
             Lang::CommonLisp => tree_sitter_commonlisp::LANGUAGE_COMMONLISP.into(),
             Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
@@ -216,6 +220,7 @@ impl Lang {
         Lang::Bash,
         Lang::Python,
         Lang::C,
+        Lang::Cpp,
         Lang::Json,
         Lang::CommonLisp,
         Lang::JavaScript,
@@ -256,6 +261,7 @@ impl Lang {
             Lang::Bash => tree_sitter_bash::HIGHLIGHT_QUERY,
             Lang::Python => tree_sitter_python::HIGHLIGHTS_QUERY,
             Lang::C => tree_sitter_c::HIGHLIGHT_QUERY,
+            Lang::Cpp => tree_sitter_cpp::HIGHLIGHT_QUERY,
             Lang::Json => tree_sitter_json::HIGHLIGHTS_QUERY,
             Lang::CommonLisp => COMMONLISP_HIGHLIGHTS_QUERY,
             Lang::JavaScript => JS_HIGHLIGHTS_QUERY.as_str(),
@@ -700,6 +706,7 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "sh" | "bash" => return Some(Lang::Bash),
             "py" | "pyw" => return Some(Lang::Python),
             "c" | "h" => return Some(Lang::C),
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => return Some(Lang::Cpp),
             "json" => return Some(Lang::Json),
             // .asd is an ASDF system definition, also Common Lisp.
             "lisp" | "cl" | "lsp" | "asd" => return Some(Lang::CommonLisp),
@@ -2082,6 +2089,13 @@ mod tests {
         assert_eq!(detect(Some(Path::new("x.pyw")), None), Some(Lang::Python));
         assert_eq!(detect(Some(Path::new("x.c")), None), Some(Lang::C));
         assert_eq!(detect(Some(Path::new("x.h")), None), Some(Lang::C));
+        for ext in ["cpp", "cc", "cxx", "hpp", "hh", "hxx"] {
+            assert_eq!(
+                detect(Some(Path::new(&format!("x.{ext}"))), None),
+                Some(Lang::Cpp),
+                "{ext}"
+            );
+        }
         assert_eq!(detect(Some(Path::new("x.json")), None), Some(Lang::Json));
         assert_eq!(
             detect(Some(Path::new("x.lisp")), None),
@@ -3556,6 +3570,10 @@ mod token_tests {
         assert_eq!(Lang::from_token("ts"), Some(Lang::TypeScript));
         assert_eq!(Lang::from_token("sh"), Some(Lang::Bash));
         assert_eq!(Lang::from_token("python3"), Some(Lang::Python));
+        for token in ["cpp", "c++", "C++", "cc", "cxx", "hpp", "hh", "hxx"] {
+            assert_eq!(Lang::from_token(token), Some(Lang::Cpp), "{token:?}");
+        }
+        assert_eq!(Lang::from_token("c"), Some(Lang::C));
         assert_eq!(Lang::from_token("diff"), Some(Lang::Diff));
         assert_eq!(Lang::from_token("elisp"), Some(Lang::Elisp));
         // An info string may carry a title or options after the language.
@@ -3671,6 +3689,7 @@ mod stream_spans_tests {
             ("tsx", "const"),
             ("go", "func"),
             ("c", "int"),
+            ("cpp", "class"),
             ("bash", "echo"),
             ("json", "a"),
             ("yaml", "a"),
@@ -3691,6 +3710,7 @@ mod stream_spans_tests {
                 "javascript" | "typescript" | "tsx" => "const x = 1;\n",
                 "go" => "func main() {}\n",
                 "c" | "java" => "int main() {}\n",
+                "cpp" => "class A {};\n",
                 "bash" => "echo hi\n",
                 "json" => "{\"a\": 1}\n",
                 "yaml" => "a: 1\n",
@@ -3807,6 +3827,7 @@ mod name_tests {
             Lang::Bash,
             Lang::Python,
             Lang::C,
+            Lang::Cpp,
             Lang::Json,
             Lang::CommonLisp,
             Lang::JavaScript,

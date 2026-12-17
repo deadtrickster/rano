@@ -400,7 +400,7 @@ impl Lang {
             Lang::Ini => tree_sitter_ini::HIGHLIGHTS_QUERY,
             Lang::Columns(_) => "",
             Lang::Diff => DIFF_HIGHLIGHTS_QUERY,
-            Lang::Elisp => tree_sitter_elisp::HIGHLIGHTS_QUERY,
+            Lang::Elisp => ELISP_HIGHLIGHTS_QUERY.as_str(),
             Lang::Scheme => tree_sitter_scheme::HIGHLIGHTS_QUERY,
             Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY,
             Lang::Clojure => CLOJURE_HIGHLIGHTS_QUERY.as_str(),
@@ -419,7 +419,7 @@ impl Lang {
             Lang::R => tree_sitter_r::HIGHLIGHTS_QUERY,
             Lang::Dart => tree_sitter_dart::HIGHLIGHTS_QUERY,
             Lang::Ocaml => tree_sitter_ocaml::HIGHLIGHTS_QUERY,
-            Lang::Objc => tree_sitter_objc::HIGHLIGHTS_QUERY,
+            Lang::Objc => OBJC_HIGHLIGHTS_QUERY.as_str(),
             Lang::Protobuf => tree_sitter_proto::HIGHLIGHTS_QUERY,
             // Singular in the crate: `XML_HIGHLIGHT_QUERY`.
             Lang::Xml => tree_sitter_xml::XML_HIGHLIGHT_QUERY,
@@ -484,6 +484,70 @@ static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
   "thread_local" "static_assert" "and" "or" "not" "xor" "bitand" "bitor"
   "compl" "and_eq" "or_eq" "xor_eq" "not_eq"
 ] @keyword
+"##
+    )
+});
+
+/// Objective-C = the C query (which the crate's `; inherits: c` leaves to the
+/// editor, and rano does not apply inheritance) plus the crate's ObjC query and
+/// rano's own supplement. The crate's `(identifier) @property` rule uses the
+/// nvim-only `#has-ancestor?` predicate, which tree-sitter ignores - matching
+/// every identifier - so that rule is dropped. The C query's `@variable` and
+/// `@property` defaults for identifiers and struct fields are dropped too:
+/// plain identifiers need no capture, and `property` draws as a number.
+static OBJC_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    let c = tree_sitter_c::HIGHLIGHT_QUERY
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            line != "(identifier) @variable" && line != "(field_identifier) @property"
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let objc = tree_sitter_objc::HIGHLIGHTS_QUERY
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.contains("#has-ancestor?") && !line.starts_with("((identifier) @property")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{}\n{}\n{}",
+        c,
+        objc,
+        r##"
+; rano's Objective-C supplement on top of the C and crate queries.
+(preproc_def name: (identifier) @constant)
+(preproc_ifdef name: (identifier) @constant)
+(preproc_elifdef name: (identifier) @constant)
+(preproc_params (identifier) @variable)
+((preproc_arg) @number
+ (#match? @number "^[0-9]+$"))
+"##
+    )
+});
+
+/// Emacs Lisp = the crate's query plus rano's own: the dotted-pair dot and
+/// face symbols, which the grammar parses as ordinary symbols.
+static ELISP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        tree_sitter_elisp::HIGHLIGHTS_QUERY,
+        r##"
+; A dotted pair's dot is a `symbol` in this grammar (there is no dot token);
+; match its text, as GitHub colours it a keyword.
+((symbol) @keyword
+ (#any-of? @keyword "."))
+
+; Face variables (`font-lock-keyword-face`, ...) are ordinary symbols too.
+((symbol) @constant
+ (#match? @constant "-face$"))
+
+; `define-...` macros (define-derived-mode, ...) are symbols the grammar
+; does not list as keywords; colour the head of the list as a function.
+((list . (symbol) @function)
+ (#match? @function "^define-"))
 "##
     )
 });
@@ -2685,6 +2749,38 @@ mod tests {
     }
 
     #[test]
+    fn highlights_objc() {
+        // The C rules the crate's `; inherits: c` names are not applied by rano
+        // itself, so keywords, types, strings and numbers were plain; a plain
+        // struct field must stay plain too (the C query's `@property` paints it
+        // as a number).
+        let src = "#define MAX_N 8\n// note\nstruct Point { int x; };\nint add(int n) {\n    NSString *s = @\"text\";\n    return n + MAX_N;\n}\n";
+        let b = buf_named("t.m", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        let on = |text: &str| {
+            let (row, col) = src
+                .lines()
+                .enumerate()
+                .find_map(|(r, l)| l.find(text).map(|c| (r, l[..c].chars().count())))
+                .unwrap_or_else(|| panic!("{text:?} is not in the fixture"));
+            style_at(&hl, row, col)
+        };
+        assert_eq!(on("#define").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(on("MAX_N").map(|s| s.top()), Some(Role::NumberLit));
+        assert_eq!(on("8").map(|s| s.top()), Some(Role::NumberLit));
+        assert_eq!(on("// note").map(|s| s.top()), Some(Role::Comment));
+        assert_eq!(on("struct").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(on("Point").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("x;").map(|s| s.top()), None, "a plain struct field");
+        assert_eq!(on("int").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("add").map(|s| s.top()), Some(Role::FuncName));
+        assert_eq!(on("NSString").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("\"text\"").map(|s| s.top()), Some(Role::StringLit));
+        assert_eq!(on("n + MAX_N").map(|s| s.top()), None, "a plain parameter");
+    }
+
+    #[test]
     fn highlights_c() {
         let b = buf_named("t.c", "int main(void) {\n    return 0;\n}\n");
         let mut hl = Highlighter::new();
@@ -2990,11 +3086,32 @@ mod tests {
 
     #[test]
     fn highlights_elisp() {
-        let b = buf_named("t.el", "(defun foo (x) x)\n");
+        let src = ";; note\n(defun foo (x) 42)\n(setq pair '(a . font-lock-keyword-face))\n(setq label \"hi\")\n(define-derived-mode my-mode fundamental-mode)\n";
+        let b = buf_named("t.el", src);
         let mut hl = Highlighter::new();
         hl.refresh(&b);
-        assert!(style_at(&hl, 0, 1).is_some()); // defun keyword
-        assert!(style_at(&hl, 0, 7).is_some()); // foo function
+        let on = |text: &str| {
+            let (row, col) = src
+                .lines()
+                .enumerate()
+                .find_map(|(r, l)| l.find(text).map(|c| (r, l[..c].chars().count())))
+                .unwrap_or_else(|| panic!("{text:?} is not in the fixture"));
+            style_at(&hl, row, col)
+        };
+        assert_eq!(on(";; note").map(|s| s.top()), Some(Role::Comment));
+        assert_eq!(on("defun").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(on("foo").map(|s| s.top()), Some(Role::FuncName));
+        assert_eq!(on("42").map(|s| s.top()), Some(Role::NumberLit));
+        assert_eq!(on(".").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(
+            on("font-lock-keyword-face").map(|s| s.top()),
+            Some(Role::NumberLit)
+        );
+        assert_eq!(on("\"hi\"").map(|s| s.top()), Some(Role::StringLit));
+        assert_eq!(
+            on("define-derived-mode").map(|s| s.top()),
+            Some(Role::FuncName)
+        );
     }
 
     #[test]

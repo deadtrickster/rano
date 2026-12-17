@@ -384,7 +384,8 @@ impl Lang {
             Lang::Json => tree_sitter_json::HIGHLIGHTS_QUERY,
             Lang::CommonLisp => COMMONLISP_HIGHLIGHTS_QUERY,
             Lang::JavaScript => JS_HIGHLIGHTS_QUERY.as_str(),
-            Lang::TypeScript | Lang::Tsx => TS_HIGHLIGHTS_QUERY.as_str(),
+            Lang::TypeScript => TS_HIGHLIGHTS_QUERY.as_str(),
+            Lang::Tsx => TSX_HIGHLIGHTS_QUERY.as_str(),
             Lang::Markdown => MARKDOWN_HIGHLIGHTS_QUERY,
             Lang::MarkdownInline => MARKDOWN_INLINE_HIGHLIGHTS_QUERY.as_str(),
             Lang::Toml => tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
@@ -395,7 +396,7 @@ impl Lang {
             Lang::Ruby => tree_sitter_ruby::HIGHLIGHTS_QUERY,
             Lang::Php => tree_sitter_php::HIGHLIGHTS_QUERY,
             Lang::Java => tree_sitter_java::HIGHLIGHTS_QUERY,
-            Lang::Make => tree_sitter_make::HIGHLIGHTS_QUERY,
+            Lang::Make => MAKE_HIGHLIGHTS_QUERY.as_str(),
             Lang::Dockerfile => DOCKERFILE_HIGHLIGHTS_QUERY,
             Lang::Ini => tree_sitter_ini::HIGHLIGHTS_QUERY,
             Lang::Columns(_) => "",
@@ -407,7 +408,7 @@ impl Lang {
             Lang::Aql => AQL_HIGHLIGHTS_QUERY,
             Lang::CSharp => tree_sitter_c_sharp::HIGHLIGHTS_QUERY,
             Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY,
-            Lang::Scala => tree_sitter_scala::HIGHLIGHTS_QUERY,
+            Lang::Scala => SCALA_HIGHLIGHTS_QUERY.as_str(),
             Lang::PowerShell => tree_sitter_powershell::HIGHLIGHTS_QUERY,
             Lang::Elixir => tree_sitter_elixir::HIGHLIGHTS_QUERY,
             Lang::Kotlin => KOTLIN_HIGHLIGHTS_QUERY,
@@ -450,7 +451,13 @@ static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 [(true) (false)] @constant
 ((identifier) @constant
  (#match? @constant "^[A-Z][A-Z0-9_]+$"))
+; `NULL` and `nullptr` are both the grammar's `null` node; the crate's rule
+; matches only the `nullptr` spelling.
+(null) @constant
 
+; A member access is a property; put this before the call rules so a method
+; call's field_identifier stays a function.
+(field_expression field: (field_identifier) @property)
 (function_declarator declarator: (identifier) @function)
 (function_declarator declarator: (field_identifier) @function)
 (call_expression function: (identifier) @function)
@@ -458,6 +465,14 @@ static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 
 (type_identifier) @type
 (primitive_type) @type
+; A primitive type the parser saw as an identifier (inside an error recovery,
+; as `V8_EXPORT const char* f` parses `char`).
+((identifier) @type
+ (#any-of? @type "bool" "char" "char8_t" "char16_t" "char32_t"
+  "double" "float" "int" "long" "short" "signed" "unsigned" "void" "wchar_t"))
+(namespace_alias_definition name: (namespace_identifier) @type)
+(qualified_identifier scope: (namespace_identifier) @type)
+(qualified_identifier "::" @operator)
 
 (preproc_include) @include
 (preproc_def name: (identifier) @constant)
@@ -465,6 +480,11 @@ static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 (preproc_ifdef name: (identifier) @constant)
 (preproc_elifdef name: (identifier) @constant)
 (preproc_call directive: (preproc_directive) @preproc)
+; A macro body is one `preproc_arg` token; only a bare number is safe to
+; colour as one.
+((preproc_arg) @number
+ (#match? @number "^[0-9]+$"))
+(preproc_params (identifier) @variable)
 ; A conditional node spans its whole body, so capture the directive tokens; a
 ; node capture paints every uncaptured character of the body as @preproc.
 [
@@ -498,15 +518,62 @@ static JS_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// TypeScript and TSX = the JavaScript query (whose node names the TS/TSX
-/// grammars are supersets of — it supplies the common keywords the
-/// TypeScript crate's query assumes are already applied) plus the
-/// TypeScript query with the TS-specific nodes.
+/// TypeScript = the JavaScript query (whose node names the TS grammar is a
+/// superset of — it supplies the common keywords the TypeScript crate's
+/// query assumes are already applied) plus the TypeScript query with the
+/// TS-specific nodes.
 static TS_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{}\n{}",
         tree_sitter_javascript::HIGHLIGHT_QUERY,
         tree_sitter_typescript::HIGHLIGHTS_QUERY
+    )
+});
+
+/// TSX = the TypeScript query plus the JavaScript crate's JSX addendum. The
+/// JSX node names do not exist in the TypeScript grammar, so including the
+/// addendum in [`TS_HIGHLIGHTS_QUERY`] makes the whole query fail to compile.
+static TSX_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}\n{}",
+        tree_sitter_javascript::HIGHLIGHT_QUERY,
+        tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
+    )
+});
+
+/// Make = the crate's query plus rano's own. Inside a conditional a
+/// tab-indented line is parsed as a recipe line's `shell_text`, so `# ...`
+/// there never reaches the crate's `(comment)` rule; a shell comment is a
+/// make comment too.
+static MAKE_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        tree_sitter_make::HIGHLIGHTS_QUERY,
+        r##"
+((shell_text) @comment
+ (#match? @comment "^\s*#"))
+"##
+    )
+});
+
+/// Scala = the crate's query plus rano's own: the assignment `=` is an
+/// anonymous token the crate leaves uncaptured, and a dotted package or import
+/// path is a flat list of identifiers its field match captures only the first
+/// of.
+static SCALA_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        tree_sitter_scala::HIGHLIGHTS_QUERY,
+        r##"
+"=" @keyword
+
+((package_identifier (identifier) @type)
+ (#match? @type "^[a-z_]"))
+((import_declaration (identifier) @type)
+ (#match? @type "^[a-z_]"))
+(namespace_wildcard) @type
+"##
     )
 });
 
@@ -2685,6 +2752,33 @@ mod tests {
     }
 
     #[test]
+    fn highlights_cpp_members_macros_and_qualified_names() {
+        let src = "#define DEBUG_POS 5\n#define PAIR(name, value) name\nstatic void f(int * p) {\n    int n = p->n_pp;\n    std::setlocale(LC_NUMERIC, \"C\");\n    if (p == NULL) return;\n    p->clear();\n}\nV8_EXPORT const char* g() { return 0; }\n";
+        let b = buf_named("t.cpp", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        let on = |text: &str| {
+            let (row, col) = src
+                .lines()
+                .enumerate()
+                .find_map(|(r, l)| l.find(text).map(|c| (r, l[..c].chars().count())))
+                .unwrap_or_else(|| panic!("{text:?} is not in the fixture"));
+            style_at(&hl, row, col)
+        };
+        assert_eq!(on("5").map(|s| s.top()), Some(Role::NumberLit));
+        assert_eq!(on("NULL").map(|s| s.top()), Some(Role::NumberLit));
+        assert_eq!(on("n_pp").map(|s| s.top()), Some(Role::NumberLit));
+        assert_eq!(on("clear").map(|s| s.top()), Some(Role::FuncName));
+        assert_eq!(on("std").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("::").map(|s| s.top()), Some(Role::Punctuation));
+        assert_eq!(on("char").map(|s| s.top()), Some(Role::TypeName));
+        let grid = hl.classes(src, Lang::Cpp);
+        let line1 = src.lines().nth(1).unwrap();
+        let name = line1.find("name").unwrap();
+        assert_eq!(grid[1][name].as_deref(), Some("variable"));
+    }
+
+    #[test]
     fn highlights_c() {
         let b = buf_named("t.c", "int main(void) {\n    return 0;\n}\n");
         let mut hl = Highlighter::new();
@@ -2759,14 +2853,21 @@ mod tests {
         assert!(style_at(&hl, 0, 9).is_some()); // number builtin type
     }
 
-    // TSX shares the TypeScript query; the grammar is the TSX one.
+    // TSX = the TypeScript query plus the JSX addendum; `/>` on a
+    // self-closing element is captured only by the addendum.
     #[test]
     fn highlights_tsx() {
-        let b = buf_named("t.tsx", "const x: number = 1;\n");
+        let src = "const x: number = 1;\nconst el = <Home />;\nexport default function App() {\n  return <Shell><Home /></Shell>;\n}\n";
+        let b = buf_named("t.tsx", src);
         let mut hl = Highlighter::new();
         hl.refresh(&b);
         assert!(style_at(&hl, 0, 0).is_some()); // const keyword
         assert!(style_at(&hl, 0, 9).is_some()); // number builtin type
+        let grid = hl.classes(src, Lang::Tsx);
+        let line1 = src.lines().nth(1).unwrap();
+        let close = line1.find("/>").unwrap();
+        assert_eq!(grid[1][close].as_deref(), Some("punctuation.bracket"));
+        assert_eq!(grid[1][close + 1].as_deref(), Some("punctuation.bracket"));
     }
 
     // The markdown query is rano's own; assert the capture names.
@@ -2867,6 +2968,42 @@ mod tests {
         hl.refresh(&b);
         assert!(style_at(&hl, 0, 0).is_some()); // all target
         assert!(style_at(&hl, 0, 3).is_some()); // : rule delimiter
+    }
+
+    #[test]
+    fn highlights_make_comments_in_conditionals() {
+        // A tab-indented line inside a conditional parses as a recipe's shell
+        // text, not a comment node; a shell comment there is still a comment.
+        let src = "ifeq ($(X),1)\n\t# a tab comment\n\tX = 1\nendif\n";
+        let b = buf_named("Makefile", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        assert_eq!(style_at(&hl, 0, 0).map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(style_at(&hl, 1, 1).map(|s| s.top()), Some(Role::Comment));
+    }
+
+    #[test]
+    fn highlights_scala() {
+        let src = "package org.example\nimport scala.collection.immutable._\nimport scala.util.Vector\n\nclass A {\n  val n = 1\n}\n";
+        let b = buf_named("t.scala", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        let on = |text: &str| {
+            let (row, col) = src
+                .lines()
+                .enumerate()
+                .find_map(|(r, l)| l.find(text).map(|c| (r, l[..c].chars().count())))
+                .unwrap_or_else(|| panic!("{text:?} is not in the fixture"));
+            style_at(&hl, row, col)
+        };
+        assert_eq!(on("package").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(on("org").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("example").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("collection").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("immutable").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("_").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("Vector").map(|s| s.top()), Some(Role::TypeName));
+        assert_eq!(on("=").map(|s| s.top()), Some(Role::Keyword));
     }
 
     #[test]

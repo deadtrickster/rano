@@ -95,7 +95,7 @@ RANO = {
     "string": "string",
     "escape": "string",
     "number": "number",
-    "constant": "number",
+    "constant": "constant",
     "property": "number",
     "type": "type",
     "constructor": "type",

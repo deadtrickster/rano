@@ -460,15 +460,16 @@ static CPP_HIGHLIGHTS_QUERY: LazyLock<String> = LazyLock::new(|| {
 (primitive_type) @type
 
 (preproc_include) @include
+(preproc_def name: (identifier) @constant)
+(preproc_function_def name: (identifier) @constant)
+(preproc_ifdef name: (identifier) @constant)
+(preproc_elifdef name: (identifier) @constant)
+(preproc_call directive: (preproc_directive) @preproc)
+; A conditional node spans its whole body, so capture the directive tokens; a
+; node capture paints every uncaptured character of the body as @preproc.
 [
-  (preproc_def)
-  (preproc_function_def)
-  (preproc_call)
-  (preproc_if)
-  (preproc_ifdef)
-  (preproc_elif)
-  (preproc_elifdef)
-  (preproc_else)
+  "#define"
+  "#if" "#ifdef" "#ifndef" "#else" "#elif" "#elifdef" "#elifndef" "#endif"
 ] @preproc
 
 [
@@ -2647,6 +2648,40 @@ mod tests {
         assert_eq!(on("\"text\"").map(|s| s.top()), Some(Role::StringLit));
         assert!(on("30906").is_some(), "a number literal");
         assert!(on("setIntroducedIn").is_some(), "a call");
+    }
+
+    #[test]
+    fn highlights_cpp_preproc_conditionals_leave_the_body_plain() {
+        // A conditional node spans the whole #ifdef region; capturing the node
+        // painted every uncaptured identifier of its body as a keyword.
+        let src = "#define FLAG 1\n#ifdef FLAG\nint enabled = 0;\n#else\nint disabled = 0;\n#endif\n#ifndef OTHER\nint plain = 2;\n#endif\n";
+        let b = buf_named("t.cpp", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        let on = |text: &str| {
+            let (row, col) = src
+                .lines()
+                .enumerate()
+                .find_map(|(r, l)| l.find(text).map(|c| (r, l[..c].chars().count())))
+                .unwrap_or_else(|| panic!("{text:?} is not in the fixture"));
+            style_at(&hl, row, col)
+        };
+        assert_eq!(on("#ifdef").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(on("#else").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(on("#endif").map(|s| s.top()), Some(Role::Keyword));
+        assert_eq!(on("#ifndef").map(|s| s.top()), Some(Role::Keyword));
+        assert!(
+            on("enabled").is_none(),
+            "a plain identifier in the #ifdef body"
+        );
+        assert!(
+            on("disabled").is_none(),
+            "a plain identifier in the #else body"
+        );
+        assert!(
+            on("plain").is_none(),
+            "a plain identifier in the #ifndef body"
+        );
     }
 
     #[test]

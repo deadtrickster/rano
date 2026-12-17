@@ -1180,7 +1180,30 @@ fn collect_blocks(
         if let Some(block) = block_of(c, src, spans) {
             blocks.push((c.start, block));
         }
+        // The flat model has no room for a block inside a quote or an item, so an
+        // indented block one holds follows it, as a fence inside one already does.
+        if c.kind != "indented_code_block" {
+            nested_code_blocks(c, src, blocks);
+        }
     }
+}
+
+/// Every indented code block inside a container, in document order.
+fn nested_code_blocks(node: &Node, src: &str, out: &mut Vec<(usize, Block)>) {
+    for c in &node.children {
+        if c.kind == "indented_code_block" {
+            out.push((c.start, code_block(c, src)));
+        } else {
+            nested_code_blocks(c, src, out);
+        }
+    }
+}
+
+/// Whether a container holds an indented code block anywhere inside it.
+fn holds_indented_code(node: &Node) -> bool {
+    node.children
+        .iter()
+        .any(|c| c.kind == "indented_code_block" || holds_indented_code(c))
 }
 
 fn block_of(node: &Node, src: &str, spans: &[Span]) -> Option<Block> {
@@ -1199,6 +1222,11 @@ fn block_of(node: &Node, src: &str, spans: &[Span]) -> Option<Block> {
         "block_quote" => {
             let mut lines = Vec::new();
             subtree_lines(node, src, spans, &mut lines);
+            // A quote holding nothing but an indented code block shows that block on
+            // its own, the way a quoted fence does: an empty quoted line is a lie.
+            if lines.is_empty() && holds_indented_code(node) {
+                return None;
+            }
             if lines.is_empty() {
                 lines.push(Vec::new());
             }
@@ -1285,6 +1313,7 @@ fn subtree_lines(node: &Node, src: &str, spans: &[Span], out: &mut Vec<Vec<Run>>
             // Structure and link targets: not text.
             "block_quote_marker"
             | "block_continuation"
+            | "indented_code_block"
             | "list_marker_minus"
             | "list_marker_plus"
             | "list_marker_star"
@@ -1389,12 +1418,52 @@ fn subtree_lines_one(node: &Node, src: &str, spans: &[Span], out: &mut Vec<Vec<R
 /// A code block from the tree: an indented one, four spaces and no fence.
 /// The only kind that reaches the tree — a fenced block is masked away and
 /// emitted by `collect_blocks` from the scan.
+///
+/// A line whose indent the scanner made a `block_continuation` has it cut with the
+/// container's own prefix (`> `, a list's indent). A line it marked nothing on - the
+/// block's first, and any line after a blank one - carries its four columns as plain
+/// text, so those are cut here: one rule that dents every line alike.
 fn code_block(node: &Node, src: &str) -> Block {
-    let mut lines: Vec<String> = text_without_continuations(node, src)
-        .trim_end_matches('\n')
-        .lines()
-        .map(str::to_string)
+    let text = slice(src, node.start, node.end).unwrap_or("");
+    let conts: Vec<(usize, usize)> = node
+        .children
+        .iter()
+        .filter(|c| c.kind == "block_continuation")
+        .map(|c| {
+            (
+                c.start.saturating_sub(node.start),
+                c.end.saturating_sub(node.start),
+            )
+        })
         .collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut at = 0usize;
+    for raw in text.split('\n') {
+        let (start, end) = (at, at + raw.len());
+        at = end + 1;
+        let touching: Vec<(usize, usize)> = conts
+            .iter()
+            .filter_map(|&(s, e)| {
+                let (s, e) = (s.max(start), e.min(end));
+                (s < e).then_some((s, e))
+            })
+            .collect();
+        if touching.is_empty() {
+            lines.push(without_block_indent(raw).to_string());
+            continue;
+        }
+        let (mut cur, mut out) = (start, String::new());
+        for (s, e) in touching {
+            if cur < s {
+                out.push_str(&text[cur..s]);
+            }
+            cur = cur.max(e);
+        }
+        if cur < end {
+            out.push_str(&text[cur..end]);
+        }
+        lines.push(out);
+    }
     // An indented block has no delimiters, and CommonMark runs it to the end of the input
     // like a fence does at EOF — so it is never "still being written".
     if lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -1405,6 +1474,27 @@ fn code_block(node: &Node, src: &str) -> Block {
         lines,
         closed: true,
     }
+}
+
+/// Up to four columns of leading whitespace: the block indent of an indented code line
+/// that no `block_continuation` covers. A tab is one step here, not a stop.
+fn without_block_indent(line: &str) -> &str {
+    let mut rest = line;
+    let mut cols = 0;
+    while cols < 4 {
+        match rest.as_bytes().first() {
+            Some(b' ') => {
+                rest = &rest[1..];
+                cols += 1;
+            }
+            Some(b'\t') => {
+                rest = &rest[1..];
+                cols = 4;
+            }
+            _ => break,
+        }
+    }
+    rest
 }
 
 /// A node's text with its `block_continuation` children cut out.
@@ -1477,6 +1567,7 @@ fn collect_items(
                     .iter()
                     .filter(|g| {
                         g.kind != "list"
+                            && g.kind != "indented_code_block"
                             && g.kind != "block_continuation"
                             && !g.kind.starts_with("list_marker")
                             && g.kind != "task_list_marker_checked"
@@ -3167,6 +3258,39 @@ mod a_fence_ends_only_at_a_line_of_its_own {
         assert!(*closed);
         // And it is one block, not three lines of prose with the markers showing.
         assert_eq!(b.len(), 1, "{b:#?}");
+    }
+
+    #[test]
+    fn an_indented_block_dedents_every_line_alike() {
+        // The block's indent is the container's, not the code's: the first line (and
+        // any line after a blank one) keeps it as plain text when later lines lose it
+        // to `block_continuation`, so every line has to be cut the same way.
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "para\n\n    a\n        deeper\n\n    after blank\n",
+                &["a", "    deeper", "", "after blank"],
+            ),
+            (
+                "- item\n\n      code line\n      more\n",
+                &["code line", "more"],
+            ),
+            (
+                ">     quoted code\n>     second\n",
+                &["quoted code", "second"],
+            ),
+            ("para\n\n\ttabbed\n\tsecond\n", &["tabbed", "second"]),
+        ];
+        for (src, want) in cases {
+            let b = lex(src);
+            let lines = b.iter().find_map(|blk| match blk {
+                Block::Code { lines, .. } => Some(lines),
+                _ => None,
+            });
+            let Some(lines) = lines else {
+                panic!("{src:?} gave no code block: {b:#?}")
+            };
+            assert_eq!(lines, want, "{src:?} gave {b:#?}");
+        }
     }
 
     #[test]

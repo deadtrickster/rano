@@ -1052,6 +1052,143 @@ mod a_fence_is_outdented_by_its_common_indent {
     }
 }
 
+mod code_blocks_trim_blank_edges {
+    use super::*;
+
+    fn row_text(rows: &[Vec<Span>]) -> Vec<String> {
+        rows.iter()
+            .map(|r| r.iter().map(|s| s.content.as_str()).collect())
+            .collect()
+    }
+
+    fn no_blank_row_inside(out: &[Line], label: &str) {
+        let rows = text(out);
+        for r in rows
+            .iter()
+            .filter(|r| r.starts_with('│'))
+            .take(rows.len().saturating_sub(2))
+        {
+            assert!(
+                !r.trim_start_matches('│').trim().is_empty(),
+                "{label}: blank row inside the frame: {rows:?}"
+            );
+        }
+    }
+
+    /// An indented block whose source has a trailing blank line draws no
+    /// blank row before the bottom of its frame.
+    #[test]
+    fn an_indented_block_draws_no_trailing_blank_row() {
+        let src = "text\n\n    a\n    b\n    \n\nmore\n";
+        let out = render(src, 60);
+        let rows = text(&out);
+        assert!(
+            rows.iter().any(|r| r == "│ a"),
+            "the code rows are drawn: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r == "│ b"),
+            "the code rows are drawn: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.starts_with('│') && r.trim_start_matches('│').trim().is_empty())
+                .count(),
+            0,
+            "a blank row inside the frame: {rows:?}"
+        );
+        no_blank_row_inside(&out, "indented block");
+    }
+
+    /// The two CONTRIBUTING.md blocks the operator reproduced: the gdb command
+    /// and the backtrace command lines.
+    #[test]
+    fn the_contributing_blocks_draw_no_blank_row() {
+        let gdb = lex("    gdb /usr/sbin/arangod /var/tmp/*25216*\n");
+        let out = gdb
+            .iter()
+            .flat_map(|b| render_block(b, 60, &opts()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            text(&out),
+            vec!["┌─", "│ gdb /usr/sbin/arangod /var/tmp/*25216*", "└─"],
+            "{out:?}"
+        );
+        let bt = lex("    backtrace full\n    thread apply all bt\n\n");
+        let out = bt
+            .iter()
+            .flat_map(|b| render_block(b, 60, &opts()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            text(&out),
+            vec!["┌─", "│ backtrace full", "│ thread apply all bt", "└─"],
+            "{out:?}"
+        );
+    }
+
+    /// Fence content that begins or ends with a blank line loses those rows;
+    /// blank lines between content lines stay.
+    #[test]
+    fn a_fence_trims_blank_edges_and_keeps_interior_blanks() {
+        let out = render("```\n\ngdb x\n\n```\n", 60);
+        assert_eq!(
+            text(&out),
+            vec!["┌─", "│ gdb x", "└─"],
+            "leading and trailing blank fence rows are hidden: {out:?}"
+        );
+        let out = render("```\n\na\n\nb\n\n```\n", 60);
+        assert_eq!(
+            text(&out),
+            vec!["┌─", "│ a", "│ ", "│ b", "└─"],
+            "an interior blank stays: {out:?}"
+        );
+    }
+
+    /// A fence whose only lines are blank still draws no content row.
+    #[test]
+    fn a_fence_of_only_blank_lines_draws_no_content_row() {
+        let out = render("```\n\n\n```\n", 60);
+        assert_eq!(text(&out), vec!["┌─", "└─"], "{out:?}");
+    }
+
+    /// A line that is trailing-blank on one feed becomes interior when the
+    /// next line arrives. The streamed result must equal one whole feed.
+    #[test]
+    fn a_trailing_blank_that_later_becomes_interior_matches_a_whole_feed() {
+        let all = vec!["gdb x".to_string(), "".to_string(), "more".to_string()];
+        let mut whole = CodePaint::new("");
+        whole.feed(&all, true);
+        let expected = row_text(&whole.lines());
+        assert_eq!(expected, vec!["gdb x", "", "more"]);
+
+        let mut streamed = CodePaint::new("");
+        streamed.feed(&all[..2], false);
+        assert_eq!(row_text(&streamed.lines()), vec!["gdb x"]);
+        streamed.feed(&all, true);
+        assert_eq!(streamed.lines(), whole.lines());
+        assert_eq!(row_text(&streamed.lines()), expected);
+    }
+
+    /// A leading blank line becomes interior the same way when text before it
+    /// is impossible, but a fence that starts blank and then gets content
+    /// must match the whole feed too.
+    #[test]
+    fn a_leading_blank_that_stays_leading_never_draws() {
+        let all = vec!["".to_string(), "gdb x".to_string(), "".to_string()];
+        let mut whole = CodePaint::new("cpp");
+        whole.feed(&all, true);
+        let expected = row_text(&whole.lines());
+        assert_eq!(expected, vec!["gdb x"]);
+
+        let mut streamed = CodePaint::new("cpp");
+        streamed.feed(&all[..1], false);
+        assert_eq!(row_text(&streamed.lines()), Vec::<String>::new());
+        streamed.feed(&all, true);
+        assert_eq!(streamed.lines(), whole.lines());
+        assert_eq!(row_text(&streamed.lines()), expected);
+    }
+}
+
 mod code_fences_are_coloured_by_rano {
     use super::*;
 

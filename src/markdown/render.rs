@@ -148,7 +148,22 @@ impl CodePaint {
             raw.push('\n');
         }
         self.raw = raw;
-        let src = outdent(&self.raw);
+        let outdented = outdent(&self.raw);
+        // A blank line at either edge of the frame is noise: trim-empty lines at
+        // the top and bottom are dropped, interior ones stay. This runs after the
+        // outdent so both the stream and the drawn rows see the trimmed text; a
+        // trailing blank that a later feed makes interior simply extends the
+        // prefix and the delta below appends it.
+        let lines: Vec<&str> = outdented.split('\n').collect();
+        let first = lines.iter().position(|l| !l.trim().is_empty());
+        let last = lines.iter().rposition(|l| !l.trim().is_empty());
+        let mut src = match (first, last) {
+            (Some(a), Some(b)) => lines[a..=b].join("\n"),
+            _ => String::new(),
+        };
+        if closed {
+            src.push('\n');
+        }
         // The delta is only a delta if what was pushed is still a prefix of
         // the fence; when the parse window has moved a different fence under
         // this block's index — or the common indent shrank — the parse starts

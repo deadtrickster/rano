@@ -1465,10 +1465,15 @@ fn code_block(node: &Node, src: &str) -> Block {
         lines.push(out);
     }
     // An indented block has no delimiters, and CommonMark runs it to the end of the input
-    // like a fence does at EOF — so it is never "still being written".
-    if lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
+    // like a fence does at EOF — so it is never "still being written". Blank lines at
+    // either edge are not part of the block (CommonMark): keeping one drew a blank row
+    // inside the frame.
+    let first = lines.iter().position(|l| !l.trim().is_empty());
+    let last = lines.iter().rposition(|l| !l.trim().is_empty());
+    lines = match (first, last) {
+        (Some(a), Some(b)) => lines[a..=b].to_vec(),
+        _ => Vec::new(),
+    };
     Block::Code {
         lang: String::new(),
         lines,
@@ -3291,6 +3296,24 @@ mod a_fence_ends_only_at_a_line_of_its_own {
             };
             assert_eq!(lines, want, "{src:?} gave {b:#?}");
         }
+    }
+
+    #[test]
+    fn an_indented_block_drops_blank_lines_at_its_edges() {
+        // The trailing four-space line is blank: CommonMark does not make it
+        // part of the block, and keeping it drew an empty row inside the frame.
+        let b = lex("text\n\n    a\n    b\n    \n\nmore\n");
+        let Some(Block::Code { lines, .. }) = b.get(1) else {
+            panic!("{b:#?}")
+        };
+        assert_eq!(lines, &["a", "b"], "{b:#?}");
+        // The operator's backtrace block, whose trailing blank came from the
+        // paragraph break after it.
+        let b = lex("    backtrace full\n    thread apply all bt\n\n");
+        let Some(Block::Code { lines, .. }) = b.first() else {
+            panic!("{b:#?}")
+        };
+        assert_eq!(lines, &["backtrace full", "thread apply all bt"], "{b:#?}");
     }
 
     #[test]

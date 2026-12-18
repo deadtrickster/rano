@@ -199,29 +199,44 @@ impl CodePaint {
                 out.push(plain(chars));
                 continue;
             }
-            let mut painted: Vec<Span> = Vec::new();
-            let mut cursor = 0usize;
-            for s in mine {
-                let (start, end) = (s.start.min(chars.len()), s.end.min(chars.len()));
-                if start < cursor {
-                    // Overlaps a span already drawn; the earlier one won, which
-                    // keeps the ordering rule from having to know what a name
-                    // means. `Highlighter::classes` paints in the same order.
+            // One capture per character, the last covering it winning:
+            // `Highlighter::apply_classes` writes captures in this order over
+            // a grid, and a fence must agree with the editor rather than with
+            // the capture order.
+            let mut owner: Vec<Option<usize>> = vec![None; chars.len()];
+            for (i, s) in mine.iter().enumerate() {
+                let start = s.start.min(chars.len());
+                let end = s.end.min(chars.len());
+                if start >= end {
                     continue;
                 }
-                if cursor < start {
-                    push_span(&mut painted, plain_text(&chars[cursor..start]));
+                for cell in &mut owner[start..end] {
+                    *cell = Some(i);
                 }
-                // Each capture its own span, even beside one of the same
-                // role: a host printing strings writes them as two painted
-                // runs, and those bytes are what its frames are compared by.
-                let text: String = chars[start..end].iter().collect();
-                if !text.is_empty() {
-                    painted.push(span(text, crate::highlight::role_for_capture(&s.name)));
-                }
-                cursor = end;
             }
-            push_span(&mut painted, plain_text(&chars[cursor.min(chars.len())..]));
+            let mut painted: Vec<Span> = Vec::new();
+            let mut start = 0usize;
+            while start < chars.len() {
+                let winner = owner[start];
+                let mut end = start + 1;
+                while end < chars.len() && owner[end] == winner {
+                    end += 1;
+                }
+                match winner {
+                    None => push_span(&mut painted, plain_text(&chars[start..end])),
+                    // Each capture its own span, even beside one of the same
+                    // role: a host printing strings writes them as two painted
+                    // runs, and those bytes are what its frames are compared by.
+                    Some(i) => {
+                        let text: String = chars[start..end].iter().collect();
+                        painted.push(span(
+                            text,
+                            crate::highlight::role_for_capture(&mine[i].name),
+                        ));
+                    }
+                }
+                start = end;
+            }
             out.push(painted);
         }
         out

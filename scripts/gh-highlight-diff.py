@@ -12,6 +12,7 @@ colour the same token differently by design in places (GitHub paints `int` and `
 as keywords, rano as types), so `differs` is counted but not treated as a failure.
 
     scripts/gh-highlight-diff.py <file>:<lang> [<file>:<lang> ...]
+    scripts/gh-highlight-diff.py --self-test
 
 `GH_DIFF_CLASSES` names a prebuilt `highlight_classes` binary; without it the script
 builds and runs the example through cargo, from the repository root.
@@ -70,13 +71,13 @@ class Spans(HTMLParser):
 def gh_cat(cls):
     """GitHub's class as one of the coarse categories, or None for plain text.
 
-    Classes seen in the corpus: `pl-c` comment; `pl-c1` constant; `pl-k`,
-    `pl-kd`, `pl-kn`, `pl-kr`, `pl-kc`, `pl-kt`, `pl-kv`, `pl-ke`, `pl-kos`,
-    `pl-kou`, `pl-kb` keyword; `pl-s`, `pl-s1`, `pl-sr`, `pl-sd`, `pl-se`
-    string; `pl-smi` a name/variable (HCL variable names, scheme identifiers);
-    `pl-en`, `pl-enf`, `pl-enc` function; `pl-v`, `pl-vg`, `pl-vi`, `pl-vp`
-    variable; `pl-mh` a markdown heading; `pl-mi`, `pl-mo`, `pl-mf`, `pl-mi1`,
-    `pl-mdr` number.
+    Per GitHub's Pygments map: `pl-c`/`pl-cm`/`pl-cs`/`pl-cp` comment; `pl-c1`
+    constant (numbers are `pl-c1`); keyword is the explicit `pl-k`, `pl-kd`,
+    `pl-kn`, `pl-kr`, `pl-kc`, `pl-kt`, `pl-kv`, `pl-ke` list, because `pl-kos`
+    is Pygments' punctuation class, not a keyword; string is `pl-s*`, except
+    `pl-smi` (a name) which is checked first as variable; function is `pl-en*`;
+    variable is `pl-v*` and `pl-smi`; markup/meta is `pl-m*`, which stays
+    `other` except `pl-mh` (markup.heading) as keyword.
     """
     if not cls:
         return None
@@ -85,23 +86,51 @@ def gh_cat(cls):
         return "comment"
     if c == "pl-c1":
         return "constant"
-    if c.startswith("pl-k"):
+    if c in ("pl-k", "pl-kd", "pl-kn", "pl-kr", "pl-kc", "pl-kt", "pl-kv",
+             "pl-ke"):
         return "keyword"
     if c == "pl-smi":
         # A name, not a string: check it before the `pl-s` prefix.
         return "variable"
     if c.startswith("pl-s"):
         return "string"
-    if c in ("pl-en", "pl-enf", "pl-enc"):
+    if c.startswith("pl-en"):
         return "function"
-    if c in ("pl-v", "pl-vg", "pl-vi", "pl-vp"):
+    if c.startswith("pl-v"):
         return "variable"
     if c == "pl-mh":
         # A markdown heading: rano paints headings' markers `@keyword`.
         return "keyword"
-    if c.startswith("pl-m"):
-        return "number"
     return "other"
+
+
+SELF_TEST = {
+    "pl-c": "comment",
+    "pl-c1": "constant",
+    "pl-k": "keyword",
+    "pl-kd": "keyword",
+    "pl-kos": "other",
+    "pl-s": "string",
+    "pl-s1": "string",
+    "pl-smi": "variable",
+    "pl-en": "function",
+    "pl-v": "variable",
+    "pl-mh": "keyword",
+    "pl-mi": "other",
+    "pl-mdr": "other",
+    "pl-nonexistent": "other",
+}
+
+
+def self_test():
+    bad = [(cls, want, gh_cat(cls)) for cls, want in SELF_TEST.items()
+           if gh_cat(cls) != want]
+    for cls, want, got in bad:
+        print(f"FAIL {cls}: want {want}, got {got}")
+    if bad:
+        return 1
+    print(f"self-test ok: {len(SELF_TEST)} classes")
+    return 0
 
 
 # rano's capture names as the same categories (src/highlight.rs's table, one level out).
@@ -202,6 +231,8 @@ def compare(exe, path, lang, scratch):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--self-test":
+        sys.exit(self_test())
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     exe = os.environ.get("GH_DIFF_CLASSES")

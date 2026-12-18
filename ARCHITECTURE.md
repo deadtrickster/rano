@@ -293,7 +293,7 @@ state is the `Arc<Mutex<…>>` a worker and the client that spawned it share.
 | LSP reader | `spawn_reader` (`src/lsp.rs:904`) | the server's stdout | notifications on a channel drained by `lsp_poll`; synchronous answers through `Arc<Mutex<HashMap<u64, Sender<Value>>>>` (`src/lsp.rs:88`) |
 | LSP stderr pump | `spawn_stderr` (`src/lsp.rs:548`) | the server's stderr | `Arc<Mutex<ServerLog>>` |
 | LSP handshake | `LspClient::spawn_async` (`src/lsp.rs:1138`) | the new client | `Result<LspClient, String>`, adopted by `lsp_ctrl` |
-| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1508`) | `exit`, `kill`, `wait` | nothing |
+| LSP shutdown reaper | `LspClient::shutdown` (`src/lsp.rs:1512`) | `exit`, `kill`, `wait` | nothing |
 | letibot reader | `Client::on` (`src/letibot.rs:710`), named `rano-letibot` | the daemon socket | `Frame`s drained by `try_frame` (`src/letibot.rs:926`) in `pump` |
 | server accept loop | `Server::start` (`src/server.rs:83`) | the unix socket | `Request`s applied at `src/main.rs:521` |
 | update check | `UpdateCheck::start` (`src/update_ctrl.rs:22`) | one HTTPS request | one value, polled by `update_poll` |

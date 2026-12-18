@@ -1173,13 +1173,17 @@ impl LspClient {
         rx: mpsc::Receiver<Value>,
         timeout: Duration,
     ) -> Result<Value, String> {
-        // A server already known to be gone answers nothing, so waiting out the deadline
-        // for it is a wait for a silence that is already explained.
-        let r = match self.server_gone() {
-            Some(why) => Err(why),
-            None => match rx.recv_timeout(timeout) {
-                Ok(v) => Ok(v),
-                Err(_) => Err(self.no_answer()),
+        // An answer already in hand is the answer: the reader sends it before it records
+        // the death, so a server that stopped right after replying must not turn a reply
+        // that arrived into "stopped". The death explains a silence, not an answer.
+        let r = match rx.try_recv() {
+            Ok(v) => Ok(v),
+            Err(_) => match self.server_gone() {
+                Some(why) => Err(why),
+                None => match rx.recv_timeout(timeout) {
+                    Ok(v) => Ok(v),
+                    Err(_) => Err(self.no_answer()),
+                },
             },
         };
         if let Ok(mut m) = self.pending.lock() {
@@ -2799,6 +2803,25 @@ mod tests {
             took < Duration::from_secs(1),
             "nor was the 20 s deadline spent: {took:?}"
         );
+    }
+
+    /// An answer already in the channel is the answer even when the death is recorded: the
+    /// reader sends the reply before it records the stop, so a server that stopped right
+    /// after answering must not turn a reply that arrived into "stopped".
+    #[test]
+    fn an_answer_in_hand_beats_a_recorded_death() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (_tx, rx) = mpsc::channel();
+        let mut client = test_client(rx, buf);
+        *client.state.dead.lock().unwrap() = Some("LSP: test-server stopped".to_string());
+        let (tx, rx) = mpsc::channel();
+        tx.send(json!({"capabilities": {}})).unwrap();
+        let got = client.wait(1, rx, Duration::from_secs(1));
+        assert!(
+            got.is_ok(),
+            "the answer that had already arrived lost to the death: {got:?}"
+        );
+        assert!(got.unwrap().get("capabilities").is_some());
     }
 
     /// A server that said nothing on its way out is still a server that stopped, and the

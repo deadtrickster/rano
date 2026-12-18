@@ -879,7 +879,9 @@ mod a_fence_is_coloured_only_if_it_names_a_language {
             ("cmake", "cmake", "if(TRUE)\nendif()\n", Role::Keyword),
             ("regex", "regex", "[a-z]+\n", Role::NumberLit),
             ("julia", "julia", "const x = 1\n", Role::Keyword),
-            ("erlang", "erlang", "f(X) -> X.\n", Role::StringLit),
+            // `f` is captured as `string.special.symbol` and then as
+            // `function`: the later capture wins, as it does in `classes`.
+            ("erlang", "erlang", "f(X) -> X.\n", Role::FuncName),
             (
                 "graphql",
                 "graphql",
@@ -937,6 +939,36 @@ mod a_fence_is_coloured_only_if_it_names_a_language {
     fn an_open_fence_says_it_is_still_being_written() {
         let out = joined(&render("```rust\nfn a() {\n", 60));
         assert!(out.ends_with("└─ (still writing…)"), "{out:?}");
+    }
+
+    /// Two captures over the same bytes resolve the way the editor's
+    /// highlighter resolves them: the later one wins. In C++ a member call
+    /// captures the field as `property` and then the call as `function`,
+    /// which is a `Role::FuncName`; keeping the earlier capture painted the
+    /// first call in a fence blue and the second yellow, while the same code
+    /// in a file was blue on both lines.
+    #[test]
+    fn a_later_capture_wins_over_an_earlier_one_on_the_same_bytes() {
+        let out = render(
+            "```cpp\n    .setIntroducedIn(30906)\n    .setIntroducedIn(31002)\n```\n",
+            60,
+        );
+        let roles: Vec<Vec<Role>> = out
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .filter(|s| s.content == "setIntroducedIn")
+                    .map(|s| s.style.top())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|r| !r.is_empty())
+            .collect();
+        assert_eq!(
+            roles,
+            vec![vec![Role::FuncName], vec![Role::FuncName]],
+            "{out:?}"
+        );
     }
 }
 
@@ -1064,11 +1096,19 @@ mod code_fences_are_coloured_by_rano {
             "`println!` is not a function: {out:?}"
         );
 
-        // A Python decorator is a function.
+        // A Python decorator is a function. The `@` and the name are separate
+        // captures, both a function; a host prints them as two runs.
         let out = painted("python", "@decorator\ndef f():\n    pass\n");
+        let row = out
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content.contains("decorator")))
+            .expect("the decorator row");
+        assert_eq!(Line::plain(row), "│ @decorator", "{out:?}");
         assert!(
-            spans(&out)
-                .any(|s| s.style.top() == Role::FuncName && s.content.starts_with("@decorator")),
+            row.spans
+                .iter()
+                .filter(|s| s.content != "│ ")
+                .all(|s| s.style.top() == Role::FuncName),
             "not a function: {out:?}"
         );
     }

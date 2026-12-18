@@ -972,6 +972,86 @@ mod a_fence_is_coloured_only_if_it_names_a_language {
     }
 }
 
+mod a_fence_is_outdented_by_its_common_indent {
+    use super::*;
+
+    fn row_text(rows: &[Vec<Span>]) -> Vec<String> {
+        rows.iter()
+            .map(|r| r.iter().map(|s| s.content.as_str()).collect())
+            .collect()
+    }
+
+    /// Every line of a fence indented alike loses that indent, and the
+    /// keyword colour follows the shift instead of staying at old columns.
+    #[test]
+    fn an_indented_cpp_fence_starts_at_column_zero() {
+        let out = render("```cpp\n    class A {\n        int x;\n    };\n```\n", 60);
+        assert_eq!(
+            text(&out),
+            vec!["┌─ cpp", "│ class A {", "│     int x;", "│ };", "└─"],
+            "{out:?}"
+        );
+        assert!(
+            spans(&out).any(|s| s.content == "class" && s.style.top() == Role::Keyword),
+            "the keyword colour did not follow the shift: {out:?}"
+        );
+    }
+
+    /// A line already at column 0 pins the common indent to 0: nothing moves.
+    #[test]
+    fn a_line_at_column_zero_leaves_the_fence_unchanged() {
+        let out = render("```cpp\nclass A {\n    int x;\n};\n```\n", 60);
+        assert_eq!(
+            text(&out),
+            vec!["┌─ cpp", "│ class A {", "│     int x;", "│ };", "└─"],
+            "{out:?}"
+        );
+    }
+
+    /// Blank and whitespace-only lines do not set the common indent and cannot
+    /// drag it down to zero.
+    #[test]
+    fn blank_lines_do_not_drag_the_common_indent_down() {
+        let out = render(
+            "```cpp\n    class A {\n\n  \n        int x;\n    };\n```\n",
+            60,
+        );
+        let rows = text(&out);
+        assert_eq!(rows.len(), 7, "{rows:?}");
+        assert_eq!(rows[1], "│ class A {");
+        assert_eq!(rows[2].trim_end(), "│", "a blank line: {rows:?}");
+        assert_eq!(rows[3].trim_end(), "│", "a space-only line: {rows:?}");
+        assert_eq!(rows[4], "│     int x;");
+        assert_eq!(rows[5], "│ };");
+    }
+
+    /// A late, less-indented line shrinks the common indent and changes the
+    /// outdented text at its START. The stream rebuilds from zero rather than
+    /// keeping a parse of the old, differently-indented text.
+    #[test]
+    fn a_later_less_indented_line_rebuilds_the_stream() {
+        let all = vec![
+            "        class A {".to_string(),
+            "            int x;".to_string(),
+            "    };".to_string(),
+        ];
+        let mut whole = CodePaint::new("cpp");
+        whole.feed(&all, true);
+        let expected = row_text(&whole.lines());
+        assert_eq!(
+            expected,
+            vec!["    class A {", "        int x;", "};"],
+            "a whole feed outdents by the common indent"
+        );
+
+        let mut streamed = CodePaint::new("cpp");
+        streamed.feed(&all[..2], false);
+        streamed.feed(&all, true);
+        assert_eq!(streamed.lines(), whole.lines());
+        assert_eq!(row_text(&streamed.lines()), expected);
+    }
+}
+
 mod code_fences_are_coloured_by_rano {
     use super::*;
 

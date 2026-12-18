@@ -68,9 +68,11 @@ pub(crate) struct CodePaint {
     /// "```ru", then "```rust" — so the highlighter built on the first frame was
     /// built for the wrong language. See [`CodePaint::is_for`].
     info: String,
-    /// The fence's text as it has been seen, and how much of it has been pushed.
-    /// `text` only ever grows at its end while the fence is open, so the delta
-    /// is the new bytes and nothing else.
+    /// The fence's text as fed, tabs expanded and before the common indent is
+    /// removed. Kept whole so the outdent can be re-derived when a later line
+    /// shrinks the common indent.
+    raw: String,
+    /// The outdented text and how much of it has been pushed to `stream`.
     text: String,
     pushed: usize,
 }
@@ -81,6 +83,7 @@ impl std::fmt::Debug for CodePaint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CodePaint")
             .field("lang", &self.lang.map(Lang::name))
+            .field("raw_len", &self.raw.len())
             .field("text_len", &self.text.len())
             .field("pushed", &self.pushed)
             .finish()
@@ -120,6 +123,7 @@ impl CodePaint {
             stream: resolved.map(Stream::new),
             lang: resolved,
             info: lang.to_string(),
+            raw: String::new(),
             text: String::new(),
             pushed: 0,
         }
@@ -130,23 +134,25 @@ impl CodePaint {
     /// Tabs become spaces here, before anything parses or measures (a raw
     /// tab is expanded at the terminal's stop while the width layer counts
     /// one column), per line, and in this one place so every branch — the
-    /// no-grammar fallback included — gets expanded text. The text only
-    /// grows at its end while the fence is open, so the delta `pushed`
-    /// tracks stays a prefix: expansion of a prefix is a prefix of the
-    /// expansion.
+    /// no-grammar fallback included — gets expanded text. The raw text is
+    /// kept and outdented from scratch each feed: a later, less-indented line
+    /// shrinks the common indent and changes the outdented text at its START,
+    /// which the prefix check below catches by restarting the stream.
     fn feed(&mut self, lines: &[String], closed: bool) {
-        let mut src = lines
+        let mut raw = lines
             .iter()
             .map(|l| crate::diff::expand_tabs(l, TAB_STOP))
             .collect::<Vec<_>>()
             .join("\n");
         if closed {
-            src.push('\n');
+            raw.push('\n');
         }
+        self.raw = raw;
+        let src = outdent(&self.raw);
         // The delta is only a delta if what was pushed is still a prefix of
         // the fence; when the parse window has moved a different fence under
-        // this block's index, the parse starts again rather than appending
-        // one fence to another.
+        // this block's index — or the common indent shrank — the parse starts
+        // again rather than appending one fence to another.
         if !src.starts_with(&self.text[..self.pushed.min(self.text.len())]) {
             self.stream = self.lang.map(Stream::new);
             self.pushed = 0;
@@ -248,6 +254,32 @@ impl CodePaint {
     pub(crate) fn parses(&self) -> u64 {
         self.stream.as_ref().map(|s| s.parse_calls()).unwrap_or(0)
     }
+}
+
+/// Drop each fence's common leading indent so every block starts at column 0.
+///
+/// A deliberate deviation from CommonMark, which keeps fence content verbatim:
+/// the operator chose it because arangodb's CONTRIBUTING.md mixes 2- and
+/// 4-column indented fences with indented blocks already rendered dedented,
+/// and the mix looked ragged. Blank lines do not count towards the common
+/// indent; a line at column 0 pins it to 0 and leaves the text unchanged.
+fn outdent(text: &str) -> String {
+    let common = text
+        .split('\n')
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ').count())
+        .min()
+        .unwrap_or(0);
+    if common == 0 {
+        return text.to_string();
+    }
+    text.split('\n')
+        .map(|l| {
+            let strip = l.bytes().take_while(|&b| b == b' ').count().min(common);
+            &l[strip..]
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn plain_text(chars: &[char]) -> Span {

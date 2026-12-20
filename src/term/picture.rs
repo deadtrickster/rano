@@ -143,7 +143,7 @@ impl Picture {
     /// a file.
     fn upload(&self) -> Vec<u8> {
         match &self.rgb {
-            Some(r) => graphics::image_upload_rgb(self.id, r.width, r.height, &r.data),
+            Some(r) => graphics::image_upload_rgb_z(self.id, r.width, r.height, &r.data),
             None => graphics::image_upload(self.id, &self.png_base64),
         }
     }
@@ -471,8 +471,8 @@ mod tests {
         // The bytes: the raw-RGB upload, then the placement — the PNG's order, its own header.
         let bytes = p.bytes(Proto::Kitty);
         assert_eq!(bytes.len(), 2);
-        assert_eq!(bytes[0], graphics::image_upload_rgb(5, w, h, &rgb));
-        assert!(String::from_utf8_lossy(&bytes[0]).starts_with("\x1b_Ga=t,f=24,i=5,s=64,v=48"));
+        assert_eq!(bytes[0], graphics::image_upload_rgb_z(5, w, h, &rgb));
+        assert!(String::from_utf8_lossy(&bytes[0]).starts_with("\x1b_Ga=t,f=24,i=5,s=64,v=48,o=z"));
         assert_eq!(bytes[1], graphics::image_place(5, p.cells.0, p.cells.1));
         // The rows are the placeholders the terminal fills, as for any picture.
         let rows = p.lines(Proto::Kitty);

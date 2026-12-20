@@ -5285,7 +5285,7 @@ mod tests {
         let out = graphics(&mut ed);
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(
-            out[0].starts_with(&format!("\x1b_Ga=t,f=24,i={id},s=64,v=48,q=2,m=")),
+            out[0].starts_with(&format!("\x1b_Ga=t,f=24,i={id},s=64,v=48,o=z,q=2,m=")),
             "{:?}",
             &out[0][..40.min(out[0].len())]
         );
@@ -5312,12 +5312,14 @@ mod tests {
                 "no palette index for tmux to rewrite"
             );
         }
-        // 64x48 RGB is 12288 base64 characters: three 4096-byte chunks, so three wrappers.
+        // One wrapper per 4096-byte chunk of the deflated upload, never one giant one.
+        let pic = plugin_pic(64, 48);
+        let chunks = crate::term::graphics::image_upload_rgb_z(1, 64, 48, &pic.rgb)
+            .windows(3)
+            .filter(|w| w == b"\x1b_G")
+            .count();
         let dcs = out[0].matches("\x1bPtmux;").count();
-        assert_eq!(
-            dcs, 3,
-            "each 4096-byte chunk in its own DCS, not one giant one"
-        );
+        assert_eq!(dcs, chunks, "each chunk in its own DCS");
         assert!(out[1].contains("a=p,U=1"), "the placement is made: {out:?}");
         let style = ed.char_style_with(Pos { row: 0, col: 0 }, &[]);
         let id = crate::term::graphics::image_id(&format!("plugin:{}", path.display()));

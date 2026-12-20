@@ -13,6 +13,19 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Added
 
+- `rano::media::StlViewer`: an STL model (binary or ASCII) drawn by a software rasteriser on a
+  `term::Canvas`, orbited by drag, panned by right- or shift-drag, zoomed by the wheel, with its
+  bounding box in millimetres on the status line. It draws only when the view changed.
+- `rano::media::video`: a video in a canvas, decoded by ffmpeg on its own thread, paced by the
+  frame clock, with letim's keys. A wake descriptor lets the host's poll wake for frames. Sound
+  through ffplay when asked for.
+- `term::Canvas`: a pixel surface over a box of cells. Each present is one `a=T` under a fixed
+  id, so a new frame replaces the old in place, on placeholders or at a screen position.
+- Raw pixels are sent deflated (`o=z`): a plugin's picture and every canvas frame. A rendered
+  model costs about 3% of its raw bytes, a downscaled video frame about 40%.
+- `graphics::transmit` sends RGB, RGBA or PNG with a chosen placement, and `graphics::cell_reply`
+  reads the cell size from `CSI 16 t` or from the `CSI 14 t` and `CSI 18 t` pair.
+
 - A markdown preview fetches the pictures its document names. A GitHub host or a file beside
   the document needs no word; any other host is asked about once and the answer is kept per
   host in `$XDG_STATE_HOME/rano/image-hosts` (`deny` is an answer like `allow`). Nothing is
@@ -54,6 +67,8 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Fixed
 
+- A DCS reply from the terminal (`XTVERSION`, `DECRQSS`, `XTGETTCAP`) is swallowed like an APC
+  reply instead of arriving as Alt+Shift+P and the reply's text typed.
 - An escape sequence whose read ended right after its `ESC` was decoded as the Esc key, with
   the rest of it typed into the composer: a pty that hands a frozen backlog over in small reads
   is where it showed, and in a host it stopped the model's running command. A read that ends on

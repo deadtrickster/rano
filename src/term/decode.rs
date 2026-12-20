@@ -168,6 +168,13 @@ fn escape(b: &[u8], force: bool) -> Step {
             None if force => esc,
             None => Step::Incomplete,
         },
+        // A DCS reply (XTGETTCAP, DECRQSS, XTVERSION) is swallowed like an APC. Only by its
+        // reply introducer: a bare `ESC P` is Alt+Shift+P.
+        b'P' if dcs_reply(&b[2..]) => match string_end(&b[2..]) {
+            Some((_, used)) => Step::Emit(None, 2 + used),
+            None if force => esc,
+            None => Step::Incomplete,
+        },
         // SS3: the application-cursor-mode arrows, which is what a terminal sends after
         // `smkx`, and F1–F4.
         b'O' => {
@@ -496,6 +503,14 @@ pub fn legacy_bytes(raw: &[u8]) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// Whether a DCS body opens the way a terminal's reply does: `1$r`, `0+r`, `>|`.
+fn dcs_reply(body: &[u8]) -> bool {
+    matches!(
+        body,
+        [b'0' | b'1', b'$' | b'+', b'r', ..] | [b'>', b'|', ..]
+    )
 }
 
 /// Where an OSC/APC string ends: its body's length and the bytes used with the terminator.
@@ -859,6 +874,13 @@ mod tests {
         // A kitty graphics reply (APC) is swallowed whole.
         let (k, _) = decode_prefix(b"\x1b_Gi=1;OK\x1b\\", false);
         assert!(k.is_empty(), "{k:?}");
+        // So is a DCS reply, and a half one is held; a bare `ESC P` is still Alt+Shift+P.
+        let (k, used) = decode_prefix(b"\x1bP>|kitty(0.40)\x1b\\q", false);
+        assert_eq!((k, used), (vec![ch('q')], 18));
+        let (k, used) = decode_prefix(b"\x1bP1$r0m", false);
+        assert!(k.is_empty() && used == 0, "{k:?} {used}");
+        let (k, _) = decode_prefix(b"\x1bP", false);
+        assert_eq!(k, vec![key(KeyCode::Char('P'), Mods::ALT)]);
     }
 
     /// A pane's program reads legacy bytes, whatever spelling the terminal used.

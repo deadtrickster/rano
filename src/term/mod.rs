@@ -1,10 +1,12 @@
 //! The terminal, and nothing about what is drawn on it: raw mode and the row-diffing
 //! painter ([`terminal`]), decoded input ([`mod@decode`], [`event`]), the extras the
-//! terminal speaks ([`features`]), kitty graphics ([`graphics`]) and hyperlinks
+//! terminal speaks ([`features`]), kitty graphics ([`graphics`]), a pixel surface over cells
+//! ([`canvas`]) and hyperlinks
 //! ([`links`]), and the picture protocols ([`proto`], [`picture`]). It knows rows
 //! of text and bytes, nothing about the editor: `crate::render` builds the rows,
 //! this writes them.
 
+pub mod canvas;
 pub mod decode;
 pub mod event;
 pub mod features;
@@ -14,6 +16,7 @@ pub mod picture;
 pub mod proto;
 pub mod terminal;
 
+pub use canvas::Canvas;
 pub use decode::{decode, decode_prefix, legacy_bytes};
 pub use event::{Event, KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
 pub use features::Features;

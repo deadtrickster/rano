@@ -129,6 +129,9 @@ pub use wrapidx::WrapPrefix;
 pub use prompt::expand_tilde;
 mod update_ctrl;
 
+// An STL model to orbit and a video to play, drawn on a `term::Canvas`.
+pub mod media;
+
 #[cfg(test)]
 mod bench;
 #[cfg(test)]

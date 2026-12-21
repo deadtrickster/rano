@@ -34,6 +34,8 @@ pub struct Player<S: Frames> {
     info: VideoInfo,
     audio: Option<Audio>,
     playing: bool,
+    /// A seek while paused: the next frame that arrives is shown, one only.
+    pending: bool,
     speed: f64,
     position: f64,
     next_due: f64,
@@ -50,6 +52,7 @@ impl<S: Frames> Player<S> {
             info,
             audio,
             playing: autoplay,
+            pending: false,
             speed: 1.0,
             position: 0.0,
             next_due: 0.0,
@@ -116,7 +119,20 @@ impl<S: Frames> Player<S> {
     /// and while that leaves the clock more than a frame behind, take and drop the next. Late
     /// picture, right clock - otherwise playback drifts slower than realtime and the sound with it.
     fn advance(&mut self, now: f64, canvas: &mut Canvas) {
-        if !self.playing || now < self.next_due {
+        if !self.playing {
+            // A seek while paused moved the bar: take one frame, when it arrives, to show where
+            // the picture now is. Until then the flag stands.
+            if self.pending
+                && let Some(frame) = self.source.next()
+            {
+                let at = self.source.position();
+                self.show(canvas, frame);
+                self.position = at;
+                self.pending = false;
+            }
+            return;
+        }
+        if now < self.next_due {
             return;
         }
         let interval = 1.0 / (self.info.fps * self.speed);
@@ -272,6 +288,9 @@ impl<S: Frames> Player<S> {
         self.message = None;
         self.position = to;
         self.next_due = now;
+        if !self.playing {
+            self.pending = true;
+        }
     }
 
     /// One frame forward and paused. A no-op if the next frame has not arrived: press again.
@@ -547,6 +566,21 @@ mod tests {
             p.handle(&key(KeyCode::Char('q')), now, &mut c),
             Action::Close
         );
+    }
+
+    /// A seek while paused moves the bar - and shows the frame it landed on when it arrives.
+    #[test]
+    fn a_seek_while_paused_shows_the_frame_it_lands_on() {
+        let (mut p, mut c) = setup(10.0, 20);
+        p.source.decode(3);
+        p.tick(0.0, &mut c);
+        p.handle(&key(KeyCode::Char(' ')), 0.0, &mut c);
+        assert!(!p.playing());
+        p.handle(&key(KeyCode::Right), 0.0, &mut c);
+        assert_eq!(p.source.seeks.last(), Some(&1.9), "held inside the clip");
+        p.source.decode(3);
+        assert!(p.tick(0.0, &mut c), "the frame the seek landed on is drawn");
+        assert_eq!(shown(&c), 19);
     }
 
     #[test]

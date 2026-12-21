@@ -256,6 +256,11 @@ impl Canvas {
 
     /// The frame drawn with the region's top-left at screen cell (`row`, `col`), 0-based: the
     /// cursor is saved, moved, and restored, so the host's painter keeps its own.
+    ///
+    /// Under tmux the move has to travel inside the passthrough: tmux takes a bare `CSI r;cH`
+    /// into its own screen and forwards only the DCS payload, so the picture would otherwise be
+    /// placed at whatever cursor tmux last left the outer terminal at. The whole sequence is
+    /// wrapped once, which is what carries the move to the terminal that executes the image.
     pub fn present_at(&self, proto: Proto, row: u32, col: u32) -> Vec<u8> {
         let Placed {
             cols,
@@ -264,18 +269,19 @@ impl Canvas {
             top,
             ..
         } = self.placed;
-        let frame = self.frame(proto, Show::AtCursor { cols, rows });
-        if frame.is_empty() {
-            return frame;
+        let raw = self.raw_frame(Show::AtCursor { cols, rows });
+        if raw.is_empty() || !matches!(proto, Proto::Kitty | Proto::KittyPassthrough) {
+            return Vec::new();
         }
         let mut out = format!("\x1b7\x1b[{};{}H", row + top + 1, col + left + 1).into_bytes();
-        out.extend(frame);
+        out.extend_from_slice(&raw);
         out.extend_from_slice(b"\x1b8");
-        out
+        proto.wrap_stream(&out)
     }
 
-    fn frame(&self, proto: Proto, show: Show) -> Vec<u8> {
-        if !matches!(proto, Proto::Kitty | Proto::KittyPassthrough) || self.pixels.is_empty() {
+    /// The drawable picture, unwrapped: the caller wraps it for its terminal.
+    fn raw_frame(&self, show: Show) -> Vec<u8> {
+        if self.pixels.is_empty() {
             return Vec::new();
         }
         let frame = Frame {
@@ -287,10 +293,14 @@ impl Canvas {
             compress: self.opts.compress,
             show,
         };
-        match graphics::transmit(&frame) {
-            Ok(bytes) => proto.wrap_stream(&bytes),
-            Err(_) => Vec::new(),
+        graphics::transmit(&frame).unwrap_or_default()
+    }
+
+    fn frame(&self, proto: Proto, show: Show) -> Vec<u8> {
+        if !matches!(proto, Proto::Kitty | Proto::KittyPassthrough) {
+            return Vec::new();
         }
+        proto.wrap_stream(&self.raw_frame(show))
     }
 
     /// The rows a frame draws for the picture: placeholders centred in the region under
@@ -439,10 +449,13 @@ mod tests {
         assert!(c.present(Proto::None).is_empty());
         assert!(c.present(Proto::Iterm).is_empty(), "iTerm2 takes files");
         let at = String::from_utf8(c.present_at(Proto::KittyPassthrough, 3, 5)).unwrap();
-        assert!(at.starts_with("\x1b7\x1b[4;6H\x1bPtmux;"), "{at:?}");
         assert!(
-            at.ends_with("\x1b\\\x1b8"),
-            "the cursor move is not wrapped"
+            at.starts_with("\x1bPtmux;\x1b\x1b7\x1b\x1b[4;6H"),
+            "the cursor move must travel inside the passthrough: {at:?}"
+        );
+        assert!(
+            at.ends_with("\x1b\x1b8\x1b\\"),
+            "the restore is wrapped too: {at:?}"
         );
         assert!(at.contains("C=1"));
         assert_eq!(c.delete(Proto::Kitty), graphics::image_delete(27510));

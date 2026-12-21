@@ -158,6 +158,13 @@ fn three_floats(rest: &str) -> Option<Vec3> {
 /// Bounds, and normals the file got wrong: plenty of exporters write a zero or non-unit one, so
 /// the winding stands in and everything is normalised for the shader to trust.
 fn finish(mut triangles: Vec<Triangle>) -> Mesh {
+    // An STL is arbitrary bytes: a NaN or infinite coordinate is a legal `f32`, and the
+    // rasteriser's screen-bounds clamp turns NaN into the full width and height - so one such
+    // triangle scans the whole canvas. Drop them before they reach it.
+    triangles.retain(|t| {
+        t.v.iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    });
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(-f32::MAX);
     for t in &mut triangles {
@@ -278,5 +285,22 @@ endsolid test
         let text = ASCII.replacen("vertex 0 0 0", "vertex -1.5e-2 0 0", 1);
         let m = parse(text.as_bytes()).unwrap();
         assert!((m.min.x + 0.015).abs() < 1e-6);
+    }
+
+    /// A file is arbitrary bytes: a NaN or infinite coordinate is a legal `f32`, and the
+    /// rasteriser's box clamp would turn it into the whole screen. Such triangles are dropped.
+    #[test]
+    fn a_non_finite_coordinate_is_dropped_rather_than_drawn() {
+        let mut tri = facet(0.0);
+        tri.v = [Vec3::new(f32::NAN, 0.0, 0.0); 3];
+        let bytes = to_binary(&[facet(1.0), tri]);
+        let m = parse(&bytes).unwrap();
+        assert_eq!(m.triangles.len(), 1, "the NaN triangle must be dropped");
+        assert!(
+            m.min.x.is_finite() && m.max.x.is_finite(),
+            "{:?} {:?}",
+            m.min,
+            m.max
+        );
     }
 }

@@ -148,13 +148,29 @@ impl FfmpegSource {
         }
         let (frames_tx, frames_rx) = channel();
         let ready = Arc::new(AtomicUsize::new(0));
-        let wake = self.wake_w.try_clone().map_err(|e| e.to_string())?;
+        let wake = match self.wake_w.try_clone() {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        };
         let reader = {
             let ready = ready.clone();
-            std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("ffmpeg-frames".into())
                 .spawn(move || read_frames(out, err, free_rx, frames_tx, ready, wake))
-                .map_err(|e| e.to_string())?
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    // The child is live and `self.run` stays `None`, so nothing else would
+                    // ever reap it: kill and wait here, as the pipe check above does.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.to_string());
+                }
+            }
         };
         self.run = Some(Run {
             child,

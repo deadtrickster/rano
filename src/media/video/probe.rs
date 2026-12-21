@@ -2,6 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
+/// A frame dimension a video may claim; the canvas allocation is `width * height * 3`.
+const MAX_DIM: u32 = 16384;
+/// A frame rate a video may claim: `1.0 / fps` goes to `Duration::from_secs_f64`, which panics
+/// on a value that overflows, and anything outside this is not a clock.
+const MIN_FPS: f64 = 0.1;
+const MAX_FPS: f64 = 1000.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoInfo {
     pub path: PathBuf,
@@ -45,12 +52,16 @@ pub fn parse(json: &str, path: &Path) -> Result<VideoInfo, String> {
         .find(|s| kind(s) == "video")
         .ok_or("no video stream")?;
     let has_audio = streams.iter().any(|s| kind(s) == "audio");
-    let width = number(&video["width"]).ok_or("no width")? as u32;
-    let height = number(&video["height"]).ok_or("no height")? as u32;
+    // ffprobe's JSON is the file's own claim about itself: a dimension reaches the canvas
+    // allocation (`width * height * 3`) and a rate reaches `Duration::from_secs_f64(1.0 / fps)`,
+    // which panics on a value that overflows. Clamp both to what a video can be.
+    let width = (number(&video["width"]).ok_or("no width")? as u32).clamp(1, MAX_DIM);
+    let height = (number(&video["height"]).ok_or("no height")? as u32).clamp(1, MAX_DIM);
     // The average rate is a better clock than the nominal one, often a guess on variable rates.
     let fps = rate(&video["avg_frame_rate"])
         .or_else(|| rate(&video["r_frame_rate"]))
         .filter(|f| *f > 0.0)
+        .map(|f| f.clamp(MIN_FPS, MAX_FPS))
         .unwrap_or(25.0);
     let duration = number(&video["duration"])
         .filter(|d| *d > 0.0)

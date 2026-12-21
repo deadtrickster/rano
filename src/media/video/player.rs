@@ -122,13 +122,13 @@ impl<S: Frames> Player<S> {
         if !self.playing {
             // A seek while paused moved the bar: take one frame, when it arrives, to show where
             // the picture now is. Until then the flag stands.
-            if self.pending
-                && let Some(frame) = self.source.next()
-            {
+            if self.pending {
                 let at = self.source.position();
-                self.show(canvas, frame);
-                self.position = at;
-                self.pending = false;
+                if let Some(frame) = self.source.next() {
+                    self.show(canvas, frame);
+                    self.position = at;
+                    self.pending = false;
+                }
             }
             return;
         }
@@ -243,6 +243,8 @@ impl<S: Frames> Player<S> {
     pub fn toggle_play(&mut self, now: f64) {
         self.playing = !self.playing;
         if self.playing {
+            // Playing takes its own frames; a pending paused-seek must not draw an extra one.
+            self.pending = false;
             self.next_due = now;
         }
     }
@@ -296,6 +298,7 @@ impl<S: Frames> Player<S> {
     /// One frame forward and paused. A no-op if the next frame has not arrived: press again.
     pub fn step(&mut self, canvas: &mut Canvas) {
         self.playing = false;
+        self.pending = false;
         let at = self.source.position();
         if let Some(frame) = self.source.next() {
             self.show(canvas, frame);

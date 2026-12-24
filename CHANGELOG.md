@@ -13,6 +13,9 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Added
 
+- OpenSCAD: a `.scad` file parses with `tree-sitter-openscad-ng` 0.7.1, and a `scad` or
+  `openscad` fence in a markdown preview paints with the same grammar. Keywords, the builtin
+  modules, `$fn`-style special variables, numbers, strings and comments.
 - `rano::media::StlViewer`: an STL model (binary or ASCII) drawn by a software rasteriser on a
   `term::Canvas`, orbited by drag, panned by right- or shift-drag, zoomed by the wheel, with its
   bounding box in millimetres on the status line. It draws only when the view changed.

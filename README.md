@@ -79,8 +79,8 @@ The rest are in [docs/keys.md](docs/keys.md). The bar and `C-g b` show what is i
 
 Tree-sitter highlighting for Rust, Go, Bash, Python, C, JSON, Common Lisp, JavaScript,
 TypeScript, Markdown, TOML, YAML, HTML, CSS, Lua, Ruby, PHP, Java, Make, Dockerfile, INI,
-diff, Elisp, Scheme, SQL and Clojure, by extension, conventional name or shebang. Syntax
-errors show as diagnostics with no language server.
+diff, Elisp, Scheme, SQL, Clojure and OpenSCAD, by extension, conventional name or shebang;
+`M-h` names one for this buffer. Syntax errors show as diagnostics with no language server.
 
 A language server on `$PATH`, in `~/.local/bin`, `~/.cargo/bin`, mise's shims or `~/go/bin`
 starts in the background: diagnostics, completion, `M-.` definition, `M-?` usages.

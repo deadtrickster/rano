@@ -30,3 +30,17 @@ licence is the crate's `Cargo.toml` `license = "MIT"`.
 Written for this tree against `tree-sitter-graphql` 0.3.0's
 `src/node-types.json` and `grammar.js`: that crate ships no `queries/`
 directory at all, so there was nothing to copy. MIT, like the grammar.
+
+## `openscad.scm`
+
+Copied from `tree-sitter-openscad-ng` 0.7.1, `queries/highlights.scm`
+(the crate ships the file; its `HIGHLIGHTS_QUERY` const sits behind
+`#[cfg(with_highlights_query)]`, which no declared feature turns on, so the
+crate exports no query), MIT, © Ian Boll and Mikhail Katychev.
+
+One line dropped: the file's opening `(identifier) @variable`. In rano a later
+capture paints over an earlier one, so it is harmless for an identifier a later
+rule reaches — but `special_variable` is a node holding an `identifier` child,
+so it repainted the tail of `$fn` plain over the `variable.builtin` the grammar
+had just given it. Nothing else is changed; the `@spell` capture is neovim's and
+rano leaves it uncoloured.

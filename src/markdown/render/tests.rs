@@ -888,6 +888,14 @@ mod a_fence_is_coloured_only_if_it_names_a_language {
                 "type Query {\n  hello: String\n}\n",
                 Role::Keyword,
             ),
+            // The label is `Lang::name()`'s, so a ```scad fence reads `openscad`.
+            ("scad", "openscad", "cube(10);\n", Role::FuncName),
+            (
+                "openscad",
+                "openscad",
+                "module m() { let ($fn = 12) circle(r = 2); }\n",
+                Role::Keyword,
+            ),
         ] {
             let out = render(&format!("```{token}\n{body}```\n"), 60);
             assert!(

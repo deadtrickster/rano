@@ -325,7 +325,8 @@ pub(crate) fn command_for(lang: Lang) -> Option<(String, Vec<String>)> {
         | Lang::Regex
         | Lang::Julia
         | Lang::Erlang
-        | Lang::Graphql => {
+        | Lang::Graphql
+        | Lang::OpenScad => {
             return None;
         }
     };
@@ -393,6 +394,8 @@ fn language_id(lang: Lang) -> &'static str {
         Lang::Julia => "julia",
         Lang::Erlang => "erlang",
         Lang::Graphql => "graphql",
+        // Never spawned: there is no OpenSCAD language server; the id keeps the match total.
+        Lang::OpenScad => "openscad",
     }
 }
 

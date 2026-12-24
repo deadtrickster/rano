@@ -89,6 +89,8 @@ pub enum Lang {
     Julia,
     Erlang,
     Graphql,
+    /// OpenSCAD's `.scad` modelling language.
+    OpenScad,
 }
 
 impl Lang {
@@ -158,6 +160,7 @@ impl Lang {
             "julia" | "jl" => Some(Lang::Julia),
             "erlang" | "erl" => Some(Lang::Erlang),
             "graphql" | "gql" => Some(Lang::Graphql),
+            "openscad" | "scad" => Some(Lang::OpenScad),
             _ => None,
         }
     }
@@ -219,6 +222,7 @@ impl Lang {
             Lang::Julia => "julia",
             Lang::Erlang => "erlang",
             Lang::Graphql => "graphql",
+            Lang::OpenScad => "openscad",
         }
     }
 
@@ -281,6 +285,7 @@ impl Lang {
             Lang::Julia => tree_sitter_julia::LANGUAGE.into(),
             Lang::Erlang => tree_sitter_erlang::LANGUAGE.into(),
             Lang::Graphql => tree_sitter_graphql::LANGUAGE.into(),
+            Lang::OpenScad => tree_sitter_openscad::LANGUAGE.into(),
         }
     }
 }
@@ -362,6 +367,7 @@ impl Lang {
         Lang::Julia,
         Lang::Erlang,
         Lang::Graphql,
+        Lang::OpenScad,
     ];
 
     /// The language a person typed — `rust`, `ini`, `fstab` — or `None`.
@@ -429,6 +435,7 @@ impl Lang {
             Lang::Julia => JULIA_HIGHLIGHTS_QUERY,
             Lang::Erlang => ERLANG_HIGHLIGHTS_QUERY.as_str(),
             Lang::Graphql => GRAPHQL_HIGHLIGHTS_QUERY,
+            Lang::OpenScad => OPENSCAD_HIGHLIGHTS_QUERY,
         }
     }
 }
@@ -724,6 +731,12 @@ const JULIA_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/julia.scm")
 /// GraphQL highlights, written for the grammar: `tree-sitter-graphql` ships no
 /// `queries/` directory at all. See `vendor/queries/README.md`.
 const GRAPHQL_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/graphql.scm");
+
+/// OpenSCAD highlights, vendored from `tree-sitter-openscad-ng` 0.7.1's
+/// `queries/highlights.scm`: the crate ships the file but its `HIGHLIGHTS_QUERY`
+/// const is behind a `cfg` no feature turns on. Source and edits in
+/// `vendor/queries/README.md`.
+const OPENSCAD_HIGHLIGHTS_QUERY: &str = include_str!("../vendor/queries/openscad.scm");
 
 /// Dockerfile highlights, vendored verbatim from the grammar crate (it
 /// ships the file but exports no const for it).
@@ -1134,6 +1147,9 @@ pub fn detect_sample(name: Option<&Path>, sample: &str) -> Option<Lang> {
             "ml" | "mli" => return Some(Lang::Ocaml),
             "m" | "mm" => return Some(Lang::Objc),
             "graphql" | "gql" => return Some(Lang::Graphql),
+            // Linguist files `.scad` under OpenSCAD; the generated table only
+            // carries the languages it was written for, so this one is ours.
+            "scad" => return Some(Lang::OpenScad),
             _ => {}
         }
         // The long tail of extensions comes from linguist; the match above
@@ -2586,6 +2602,10 @@ mod tests {
                 "{ext}"
             );
         }
+        assert_eq!(
+            detect(Some(Path::new("bracket.scad")), None),
+            Some(Lang::OpenScad)
+        );
         assert_eq!(detect(Some(Path::new("x.json")), None), Some(Lang::Json));
         assert_eq!(
             detect(Some(Path::new("x.lisp")), None),
@@ -3286,6 +3306,47 @@ mod tests {
             on("define-derived-mode").map(|s| s.top()),
             Some(Role::FuncName)
         );
+    }
+
+    /// OpenSCAD: the grammar draws module and function definitions apart from
+    /// their calls, and `$fn` is a special variable, not an identifier.
+    #[test]
+    fn highlights_openscad() {
+        let src = "include <shapes.scad>\nuse <MCAD/boxes.scad>\n// A small part\nmodule bracket(w = 5) {\n  color(\"red\") difference() {\n    cube([w, w, 10], center = true);\n    translate([0, 0, 2.5]) sphere(r = 1.25);\n  }\n}\nfunction diag(a, b) = sqrt(a * a + b * b);\nfor (i = [0:2]) {\n  let ($fn = 24) circle(r = i, $fn = $fn);\n}\n";
+        let b = buf_named("t.scad", src);
+        let mut hl = Highlighter::new();
+        hl.refresh(&b);
+        let on = |text: &str| {
+            let (row, col) = src
+                .lines()
+                .enumerate()
+                .find_map(|(r, l)| l.find(text).map(|c| (r, l[..c].chars().count())))
+                .unwrap_or_else(|| panic!("{text:?} is not in the fixture"));
+            style_at(&hl, row, col)
+        };
+        for word in ["include", "use", "module", "function", "for", "let"] {
+            assert_eq!(on(word).map(|s| s.top()), Some(Role::Keyword), "{word}");
+        }
+        assert_eq!(on("// A small part").map(|s| s.top()), Some(Role::Comment));
+        assert_eq!(on("\"red\"").map(|s| s.top()), Some(Role::StringLit));
+        // Definitions and calls are names; the builtins come from the query's list.
+        for word in [
+            "bracket",
+            "diag",
+            "color",
+            "difference",
+            "cube",
+            "translate",
+            "sphere",
+            "circle",
+        ] {
+            assert_eq!(on(word).map(|s| s.top()), Some(Role::FuncName), "{word}");
+        }
+        // A `$` variable is a builtin, which is how rano paints `variable.builtin`.
+        assert_eq!(on("$fn").map(|s| s.top()), Some(Role::Keyword));
+        for num in ["5", "10", "2.5", "1.25", "24"] {
+            assert_eq!(on(num).map(|s| s.top()), Some(Role::NumberLit), "{num}");
+        }
     }
 
     #[test]
@@ -4321,6 +4382,9 @@ mod token_tests {
             ("erl", Lang::Erlang),
             ("graphql", Lang::Graphql),
             ("gql", Lang::Graphql),
+            ("openscad", Lang::OpenScad),
+            ("scad", Lang::OpenScad),
+            ("OpenSCAD", Lang::OpenScad),
         ] {
             assert_eq!(Lang::from_token(token), Some(lang), "{token:?}");
         }
@@ -4468,6 +4532,7 @@ mod stream_spans_tests {
             ("julia", "const"),
             ("erlang", "module"),
             ("graphql", "type"),
+            ("openscad", "cube"),
             ("bash", "echo"),
             ("json", "a"),
             ("yaml", "a"),
@@ -4512,6 +4577,7 @@ mod stream_spans_tests {
                 "julia" => "const x = 1\n",
                 "erlang" => "-module(demo).\n",
                 "graphql" => "type Query {\n  hello: String\n}\n",
+                "openscad" => "cube(10);\n",
                 "bash" => "echo hi\n",
                 "json" => "{\"a\": 1}\n",
                 "yaml" => "a: 1\n",
@@ -4673,6 +4739,7 @@ mod name_tests {
             Lang::Julia,
             Lang::Erlang,
             Lang::Graphql,
+            Lang::OpenScad,
         ] {
             let name = lang.name();
             assert_eq!(

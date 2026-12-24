@@ -96,6 +96,8 @@ tree-sitter-regex = "0.25"
 tree-sitter-julia = "0.23"
 tree-sitter-erlang = "0.23"
 tree-sitter-graphql = "0.3"
+# `ng` is the crate's own suffix; its library target is `tree_sitter_openscad`.
+tree-sitter-openscad-ng = "0.7.1"
 wasmtime = { version = "49.0.3", default-features = false, features = ["std", "runtime", "cranelift"] }
 
 [build-dependencies]

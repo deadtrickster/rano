@@ -15,6 +15,13 @@ categories = ["command-line-utilities", "text-editors"]
 # what `cargo install` uses to say "your rustc is too old" before a 400-error build.
 rust-version = "1.96.0"
 
+# A workspace, so the crates the letibot split extracts (rano-core, rano-syntax, the plugin host)
+# land beside the editor and share its lockfile. Guest plugins and the guest SDK build for wasm32
+# on their own; vendored grammars are sources, not crates.
+[workspace]
+exclude = ["examples", "sdks", "vendor", "worktrees"]
+resolver = "3"
+
 [dependencies]
 # gzip, for reading a release asset. Pure Rust (miniz_oxide): a decompressor that
 # cannot deadlock, which is not true of shelling out to `gzip` and pumping its

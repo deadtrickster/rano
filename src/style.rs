@@ -13,7 +13,8 @@
 //! indistinguishable under half the themes on this box.
 //!
 //! The diff tints ([`Role::Added`], [`Role::Removed`]) are the cube's darkest green and red as a
-//! background only, so the text keeps its foreground and the sign carries the colour.
+//! background only, so the text keeps its foreground and the sign carries the colour. A syntax
+//! foreground therefore has to read on the plain background and on both tints.
 
 /// What a piece of text means. Callers name these; only [`Palette`] knows what they look like.
 ///
@@ -475,9 +476,11 @@ impl Palette {
             // reader skips. Two roles may look alike; one role may not mean two things.
             Role::Comment => Look::attrs(A::DIM),
             Role::TypeName => Look::fg(Slot(6)),
-            Role::FuncName => Look::fg(Slot(4)),
+            // Bright blue: the dark blue vanished on the diff tints and on a black terminal.
+            Role::FuncName => Look::fg(Slot(12)),
             Role::Punctuation => Look::PLAIN,
-            Role::Link => Look::fg(Slot(4)),
+            // The same blue as a name, since links ride the diff tints too.
+            Role::Link => Look::fg(Slot(12)),
             Role::Key => Look::fg(Slot(6)),
             // The editor's reverse video is the terminal's one reverse, legible on any theme.
             Role::Bar | Role::Selected => Look::attrs(A::REVERSE),
@@ -585,6 +588,8 @@ mod tests {
     /// read. The rows from `Punctuation` on are the editor's own roles, which letibot never had.
     /// `Heading` and `Subheading` are one deliberate departure: blue for level 1 and cyan for level
     /// 2, since on a dark theme cyan can sit near the foreground grey while blue stays saturated.
+    /// `FuncName` and `Link` are a second departure, to the bright blue: the dark one vanished on the
+    /// diff tints, which is what `a_name_on_a_changed_line_is_not_the_dark_blue` pins.
     #[test]
     fn the_spelled_sequences_are_letibots_table() {
         let table: [(Role, &str); 34] = [
@@ -611,9 +616,9 @@ mod tests {
             (Role::NumberLit, "\x1b[33m"),
             (Role::Comment, "\x1b[2m"),
             (Role::TypeName, "\x1b[36m"),
-            (Role::FuncName, "\x1b[34m"),
+            (Role::FuncName, "\x1b[94m"),
             (Role::Punctuation, ""),
-            (Role::Link, "\x1b[34m"),
+            (Role::Link, "\x1b[94m"),
             (Role::Key, "\x1b[36m"),
             (Role::Bar, "\x1b[7m"),
             (Role::Selected, "\x1b[7m"),
@@ -873,5 +878,50 @@ mod tests {
         assert_eq!(both.bg, row.bg, "the tint survives the syntax colour");
         assert_eq!(both.fg, kw.fg);
         assert_eq!(both.sgr(), "\x1b[35;48;5;22m");
+    }
+
+    /// A name on a changed line must read on the diff tint: the dark blue did not, in either
+    /// theme, so the name roles are the bright blue on both tints and on plain background.
+    #[test]
+    fn a_name_on_a_changed_line_is_not_the_dark_blue() {
+        for p in [
+            Palette::Colour,
+            Palette::Exact,
+            Palette::Light,
+            Palette::ExactLight,
+        ] {
+            for r in [Role::FuncName, Role::Link] {
+                let name = p.look(r);
+                for (tint, bg) in [
+                    (
+                        Role::Added,
+                        if p.is_light() { "48;5;194" } else { "48;5;22" },
+                    ),
+                    (
+                        Role::Removed,
+                        if p.is_light() { "48;5;224" } else { "48;5;52" },
+                    ),
+                ] {
+                    let on = p.look(tint).patch(name);
+                    assert_eq!(on.bg, p.look(tint).bg, "{p:?} {tint:?} keeps the tint");
+                    assert_ne!(on.fg, Some(Hue::Slot(4)), "{p:?} {r:?} on {tint:?}");
+                    assert_eq!(on.fg, Some(Hue::Slot(12)), "{p:?} {r:?} on {tint:?}");
+                    assert_eq!(
+                        on.sgr(),
+                        format!("\x1b[94;{bg}m"),
+                        "{p:?} {r:?} on {tint:?}"
+                    );
+                }
+                assert_ne!(
+                    name.fg,
+                    Some(Hue::Slot(4)),
+                    "{p:?} {r:?} on a plain background"
+                );
+            }
+        }
+        // The no-colour palette still spells nothing at all.
+        for r in [Role::FuncName, Role::Link] {
+            assert_eq!(Palette::None.look(r), Look::PLAIN, "{r:?}");
+        }
     }
 }

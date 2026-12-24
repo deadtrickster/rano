@@ -126,6 +126,9 @@ Changes since `v0.11.0`, all of them on `master`.
   a wide character in it is unchanged.
 - `wasmtime` 49.0.3 to 49.0.7 and `rustix` 1.1.5 to 1.1.6: thirteen RustSec
   vulnerabilities against wasmtime and one unsound advisory against rustix.
+- `Role::FuncName` and `Role::Link` wear the bright blue (slot 12) rather than the dark one: the
+  dark blue measured 1.2:1 on an added line's green tint and 2.2:1 on a black terminal, so a
+  function name disappeared in a diff. No other role's look moved.
 
 ## [0.11.0] - 2026-11-22
 

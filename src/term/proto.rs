@@ -51,6 +51,12 @@ pub struct Env {
     /// `client_termname`: the terminal tmux is really talking to. `TERM_PROGRAM` does not cross
     /// ssh, so inside tmux this is the only name the client has.
     pub client_term: String,
+    /// `client_termtype`: what that terminal answered to tmux's own XTVERSION, `ghostty 1.4.0`.
+    pub client_type: String,
+    /// tmux's `focus-events`, when it was asked: whether a pane is ever told it lost the focus.
+    pub focus_events: Option<bool>,
+    /// tmux said this pane is not the one in front.
+    pub pane_hidden: bool,
 }
 
 impl Env {
@@ -65,25 +71,47 @@ impl Env {
             kitty_window: !var("KITTY_WINDOW_ID").is_empty(),
             tmux: !var("TMUX").is_empty(),
             passthrough: None,
-            client_term: String::new(),
+            ..Env::default()
         }
     }
 
-    /// Ask tmux, once, for both facts the decision needs: the client's real name and whether
-    /// DCS sequences are forwarded. Both commands are bounded — a hung tmux server must not
+    /// Ask tmux, once, for the facts the decisions need: the client's real name, whether DCS
+    /// sequences are forwarded, and where the focus is. Both commands are bounded — a hung tmux server must not
     /// stall the UI thread, and an unanswered one is simply no answer.
     pub fn ask_tmux(&mut self) {
         if !self.tmux {
             return;
         }
-        self.client_term =
-            tmux_said(&["display-message", "-p", "#{client_termname}"]).unwrap_or_default();
+        if let Some(said) = tmux_said(&["display-message", "-p", TMUX_FACTS]) {
+            self.tmux_facts(&said);
+        }
         self.passthrough = match tmux_said(&["show-options", "-gv", "allow-passthrough"]).as_deref()
         {
             Some("on") | Some("all") => Some(true),
             Some(_) => Some(false),
             None => None,
         };
+    }
+}
+
+/// The client's names and the focus, in one question. A name with a `|` in it is no name.
+const TMUX_FACTS: &str =
+    "#{client_termname}|#{client_termtype}|#{focus-events}|#{pane_active}|#{window_active}";
+
+impl Env {
+    /// The answer to [`TMUX_FACTS`], read.
+    fn tmux_facts(&mut self, said: &str) {
+        let mut f = said.split('|');
+        let mut next = || f.next().unwrap_or_default().trim().to_string();
+        self.client_term = next();
+        self.client_type = next();
+        self.focus_events = match next().as_str() {
+            "1" | "on" => Some(true),
+            "0" | "off" => Some(false),
+            _ => None,
+        };
+        let (pane, window) = (next(), next());
+        self.pane_hidden = pane == "0" || window == "0";
     }
 }
 
@@ -132,6 +160,21 @@ fn kitty_family(env: &Env) -> bool {
         // WezTerm sets both; the lower-case check above already covers it, and this is the
         // spelling its own docs use.
         || prog == "rio"
+}
+
+/// A terminal that may send paste events: Ghostty or kitty by any of its names. The mode is asked
+/// about before it is used, but some terminals print the question, so only these are asked.
+pub(crate) fn paste_family(env: &Env) -> bool {
+    let names = if env.tmux {
+        [&env.client_term, &env.client_type]
+    } else {
+        [&env.term, &env.term_program]
+    };
+    (env.kitty_window && !env.tmux)
+        || names.iter().any(|n| {
+            let n = n.to_ascii_lowercase();
+            n.contains("ghostty") || n.contains("kitty")
+        })
 }
 
 /// iTerm2, by either name it leaves behind.

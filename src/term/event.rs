@@ -161,6 +161,17 @@ pub enum Event {
     Background {
         light: bool,
     },
+    /// A packet of the terminal's clipboard (OSC 5522): a paste event's listing, or the answer to
+    /// [`super::Terminal::read_clipboard`]. Only for a host that set `Options::paste_events`.
+    Clipboard(super::clipboard::ClipPacket),
+    /// The terminal's answer about a private mode (DECRPM). [`super::Terminal`] keeps its own.
+    ModeReport {
+        mode: u16,
+        setting: u8,
+    },
+    /// The terminal is there (`CSI 0 n`): the fence behind a question it may not answer.
+    /// [`super::Terminal`] keeps its own.
+    StatusOk,
 }
 
 impl From<KeyEvent> for Event {

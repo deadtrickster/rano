@@ -4,6 +4,7 @@
 //! Decoding stops at an incomplete tail — half a UTF-8 sequence, a CSI without its final
 //! byte, an unterminated paste — and the caller carries it into the next read.
 
+use super::clipboard::ClipPacket;
 use super::event::{Event, KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
 
 /// Is a bracketed paste open at the end of `b`? The signal to keep reading: its terminator is
@@ -153,7 +154,9 @@ fn escape(b: &[u8], force: bool) -> Step {
         // Two of them: at a 100 ms read they usually share a buffer, and consuming both as
         // one Alt+Esc would eat a deliberate double Esc.
         0x1b => esc,
+        b'[' if respelt_osc(b, force) => clipboard_packet(b, force),
         b'[' => csi(b, force),
+        b']' if b[2..].starts_with(CLIPBOARD) => clipboard_packet(b, force),
         // A string the terminal sent back: OSC for the background colour, APC for a kitty
         // graphics reply. Consumed whole to its terminator and never typed.
         b']' | b'_' => match string_end(&b[2..]) {
@@ -291,9 +294,94 @@ fn csi(b: &[u8], force: bool) -> Step {
         // SGR mouse: every report is decoded, so one nobody acts on never becomes typed
         // punctuation; the app picks the ones it wants.
         b'M' | b'm' if params.first() == Some(&b'<') => sgr_mouse(&params[1..], fin == b'm'),
+        // DECRPM, `CSI ? mode ; setting $ y`, and the status report's one good answer.
+        b'y' if b[params_end..i] == *b"$" => mode_report(params),
+        b'n' if params == b"0" => Some(Event::StatusOk),
         _ => None,
     };
     Step::Emit(e, n)
+}
+
+/// `? mode ; setting` of a DECRPM.
+fn mode_report(params: &[u8]) -> Option<Event> {
+    let text = std::str::from_utf8(params.strip_prefix(b"?")?).ok()?;
+    let (mode, setting) = text.split_once(';')?;
+    Some(Event::ModeReport {
+        mode: mode.parse().ok()?,
+        setting: setting.parse().ok()?,
+    })
+}
+
+/// How an OSC 5522 body begins.
+const CLIPBOARD: &[u8] = b"5522;";
+/// Alt+] and Alt+\ as tmux re-encodes `ESC ]` and `ESC \` for a pane that asked for extended
+/// keys: `extended-keys-format` csi-u, then xterm.
+const RESPELT_OSC: [&[u8]; 2] = [b"\x1b[93;3u", b"\x1b[27;3;93~"];
+const RESPELT_ST: [&[u8]; 2] = [b"\x1b[92;3u", b"\x1b[27;3;92~"];
+
+/// Does `b` end on a re-encoded introducer? What follows says whether it was Alt+], so a read
+/// ending here is worth the same short wait as one ending on ESC.
+pub(crate) fn ends_on_respelt_osc(b: &[u8]) -> bool {
+    RESPELT_OSC.iter().any(|r| b.ends_with(r))
+}
+
+/// Does `b` open a clipboard packet by a re-encoded introducer - or, unless `force`, could it
+/// once the rest arrives? A bare introducer is the key it spells.
+fn respelt_osc(b: &[u8], force: bool) -> bool {
+    RESPELT_OSC.iter().any(|r| {
+        b.strip_prefix(*r).is_some_and(|rest| {
+            rest.starts_with(CLIPBOARD)
+                || (!force && !rest.is_empty() && CLIPBOARD.starts_with(rest))
+        })
+    })
+}
+
+/// One OSC 5522 packet, whichever way its introducer and terminator are spelt.
+fn clipboard_packet(b: &[u8], force: bool) -> Step {
+    let intro = RESPELT_OSC
+        .iter()
+        .find(|r| b.starts_with(r))
+        .map_or(2, |r| r.len());
+    let rest = &b[intro..];
+    let end = (0..rest.len()).find_map(|i| match rest[i] {
+        0x07 => Some((i, 1)),
+        0x1b if rest[i..].starts_with(b"\x1b\\") => Some((i, 2)),
+        0x1b => RESPELT_ST
+            .iter()
+            .find(|st| rest[i..].starts_with(st))
+            .map(|st| (i, st.len())),
+        _ => None,
+    });
+    match end {
+        Some((body, st)) => Step::Emit(
+            ClipPacket::parse(&rest[..body]).map(Event::Clipboard),
+            intro + body + st,
+        ),
+        // Cut off for good: dropped, since base64 is nobody's typing.
+        None if force => Step::Emit(None, b.len()),
+        None => Step::Incomplete,
+    }
+}
+
+/// The length of the terminal's answer at the head of `b` - a clipboard packet, a mode report or
+/// the status report - or `None` when something else is there.
+pub(crate) fn answer_len(b: &[u8]) -> Option<usize> {
+    if b.len() < 2 || b[0] != 0x1b {
+        return None;
+    }
+    if respelt_osc(b, true) || (b[1] == b']' && b[2..].starts_with(CLIPBOARD)) {
+        return match clipboard_packet(b, true) {
+            Step::Emit(_, n) => Some(n),
+            Step::Incomplete => None,
+        };
+    }
+    if b[1] != b'[' {
+        return None;
+    }
+    match csi(b, true) {
+        Step::Emit(Some(Event::ModeReport { .. } | Event::StatusOk), n) => Some(n),
+        _ => None,
+    }
 }
 
 /// `b ; x ; y` of an SGR mouse report. Coordinates are 1-based on the wire, 0-based here.
@@ -543,7 +631,7 @@ fn background_reply(body: &[u8]) -> Option<Event> {
     Some(Event::Background { light: lum > 0.5 })
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }

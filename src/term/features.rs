@@ -1,9 +1,9 @@
-//! What the terminal on the other end can do beyond drawing cells: seven switches decided once
+//! What the terminal on the other end can do beyond drawing cells: eight switches decided once
 //! here, each on only for a terminal known to speak it, since one that does not may print the
 //! sequence as garbage. `RANO_TERM_FEATURES` overrides either way; inside tmux nothing is on
 //! unless it says so.
 
-/// The seven, as switches.
+/// The eight, as switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Features {
     /// Desktop notifications (OSC 9) and focus reporting (`?1004`), which says when to send one.
@@ -20,15 +20,26 @@ pub struct Features {
     pub images: bool,
     /// Asking the terminal its background colour (OSC 11), to choose a light or dark palette.
     pub background: bool,
+    /// Paste events and clipboard reads (`?5522`, OSC 5522), for a host that asks for them
+    /// ([`crate::term::Options::paste_events`]). The terminal is still asked before the mode is on.
+    pub paste: bool,
     /// How a picture is delivered when [`Features::images`] is on — a field, not a second
     /// detection, so the two cannot disagree.
     pub proto: crate::term::Proto,
     /// tmux said `allow-passthrough` is off: the reason a picture cannot be drawn, and what M-p
     /// must tell the operator to change.
     pub tmux_passthrough_off: bool,
+    /// tmux said `focus-events` is off: the one reason paste events are not used in a tmux that
+    /// could carry them, and what to tell the operator to change. A pane never told it lost the
+    /// focus would leave the mode on for every other pane.
+    pub tmux_focus_off: bool,
+    /// There is a tmux in between, so what it does not know goes out wrapped.
+    pub tmux: bool,
+    /// tmux said this pane was not in front when the program started.
+    pub pane_hidden: bool,
 }
 
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 8] = [
     "notify",
     "progress",
     "keys",
@@ -36,6 +47,7 @@ const NAMES: [&str; 7] = [
     "clipboard",
     "images",
     "background",
+    "paste",
 ];
 
 impl Features {
@@ -47,8 +59,12 @@ impl Features {
         clipboard: true,
         images: true,
         background: true,
+        paste: true,
         proto: crate::term::Proto::Kitty,
         tmux_passthrough_off: false,
+        tmux_focus_off: false,
+        tmux: false,
+        pane_hidden: false,
     };
 
     /// What Ghostty gets: everything but `progress`, which it animates for a whole turn.
@@ -60,10 +76,13 @@ impl Features {
     /// From this process's environment, asking tmux only where it can change the answer.
     pub fn detect() -> Features {
         let mut env = crate::term::proto::Env::now();
-        let mut f = Features::of_env(&env, &words());
+        let wanted = words();
+        let mut f = Features::of_env(&env, &wanted);
         if env.tmux {
-            // Both tmux facts, asked once: the client's real name and whether DCS is forwarded.
+            // What only tmux knows, asked once: the client's real name, whether DCS is forwarded
+            // and where the focus is.
             env.ask_tmux();
+            f.paste_in_tmux(&env, &wanted);
         }
         if !f.images {
             // A name promises nothing over ssh; the terminal's own answer does.
@@ -72,6 +91,22 @@ impl Features {
         }
         f.tmux_passthrough_off = env.tmux && env.passthrough == Some(false);
         f
+    }
+
+    /// Paste events behind a tmux that was asked: with a client that speaks them, the passthrough
+    /// that carries them and the focus reports that say when to take the mode back.
+    fn paste_in_tmux(&mut self, env: &crate::term::proto::Env, wanted: &str) {
+        self.tmux = true;
+        self.pane_hidden = env.pane_hidden;
+        let declined = wanted
+            .split(',')
+            .any(|w| matches!(w.trim(), "-paste" | "none"));
+        let carried = crate::term::proto::paste_family(env) && env.passthrough == Some(true);
+        if self.paste || declined || !carried {
+            return;
+        }
+        self.paste = env.focus_events == Some(true);
+        self.tmux_focus_off = env.focus_events == Some(false);
     }
 
     /// The decision from its four inputs, so it can be tested without the environment.
@@ -101,6 +136,7 @@ impl Features {
             Features::default()
         };
         f.images = f.images || crate::term::proto::Proto::of(env, true).speaks();
+        f.paste = !env.tmux && crate::term::proto::paste_family(env);
         let words: Vec<&str> = wanted
             .split(',')
             .map(str::trim)
@@ -148,6 +184,7 @@ impl Features {
             "clipboard" => &mut self.clipboard,
             "images" => &mut self.images,
             "background" => &mut self.background,
+            "paste" => &mut self.paste,
             _ => return None,
         })
     }
@@ -200,7 +237,8 @@ mod tests {
                 "links",
                 "clipboard",
                 "images",
-                "background"
+                "background",
+                "paste"
             ]
         );
         assert_eq!(
@@ -230,8 +268,11 @@ mod tests {
                 "{term} {prog}"
             );
         }
+        assert_eq!(
+            Features::from_env("xterm-kitty", "", false, "").names(),
+            vec!["images", "paste"]
+        );
         for (term, prog) in [
-            ("xterm-kitty", ""),
             ("xterm-256color", "WezTerm"),
             ("xterm-256color", "iTerm.app"),
         ] {
@@ -242,7 +283,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Features::from_env("xterm-kitty", "", false, "-images").names(),
+            Features::from_env("xterm-kitty", "", false, "-images,-paste").names(),
             Vec::<&str>::new()
         );
         let tmux = Features::from_env("xterm-ghostty", "ghostty", true, "");
@@ -337,5 +378,33 @@ mod tests {
             Features::from_env("xterm-256color", "", false, "sparkles"),
             Features::default()
         );
+    }
+
+    /// Behind tmux the mode needs three things at once, and the one the operator can flip in their
+    /// config is named rather than worked around.
+    #[test]
+    fn tmux_carries_paste_events_only_with_passthrough_and_focus_reports() {
+        use crate::term::proto::Env;
+        let asked = |client: &str, pass, focus, wanted: &str| {
+            let env = Env {
+                term: "tmux-256color".into(),
+                tmux: true,
+                client_type: client.into(),
+                passthrough: pass,
+                focus_events: focus,
+                ..Env::default()
+            };
+            let mut f = Features::of_env(&env, wanted);
+            f.paste_in_tmux(&env, wanted);
+            (f.paste, f.tmux_focus_off)
+        };
+        let (on, off) = (Some(true), Some(false));
+        assert_eq!(asked("ghostty 1.4.0", on, on, ""), (true, false));
+        assert_eq!(asked("ghostty 1.4.0", on, off, ""), (false, true));
+        assert_eq!(asked("ghostty 1.4.0", off, on, ""), (false, false));
+        assert_eq!(asked("ghostty 1.4.0", None, None, ""), (false, false));
+        assert_eq!(asked("iTerm2 3.6", on, on, ""), (false, false));
+        assert_eq!(asked("ghostty 1.4.0", on, on, "-paste"), (false, false));
+        assert_eq!(asked("ghostty 1.4.0", on, off, "+paste"), (true, false));
     }
 }

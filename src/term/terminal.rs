@@ -7,7 +7,8 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 
-use super::decode::{decode_prefix, legacy_bytes, paste_open};
+use super::clipboard::{ClipRead, PasteEvents, disarm, without_answers};
+use super::decode::{decode_prefix, ends_on_respelt_osc, legacy_bytes, paste_open};
 use super::event::Event;
 use super::features::Features;
 use crate::render::{Buffer, Palette};
@@ -31,6 +32,11 @@ pub struct Options {
     /// A steady block cursor (`CSI 2 SP q`), given back on exit: a composer's whole affordance
     /// is the caret, and a one-pixel bar is not one.
     pub block_cursor: bool,
+    /// Take a paste as [`Event::Clipboard`] where the terminal can send it, and read the clipboard
+    /// with [`Terminal::read_clipboard`]. Such a paste is a listing and no text, so only for a
+    /// host that reads it. Inside tmux the host also sets its pane's `allow-passthrough all`, or
+    /// tmux drops the mode's end from a pane that has just been hidden.
+    pub paste_events: bool,
 }
 
 impl Default for Options {
@@ -38,6 +44,7 @@ impl Default for Options {
         Options {
             mouse: Mouse::Buttons,
             block_cursor: true,
+            paste_events: false,
         }
     }
 }
@@ -82,6 +89,8 @@ pub struct Terminal {
     options: Options,
     /// The progress state last written (OSC 9;4), so an unchanged tick writes nothing.
     progress: std::cell::Cell<Progress>,
+    /// Paste events, as they follow the focus. See [`super::clipboard`].
+    paste: std::cell::RefCell<PasteEvents>,
 }
 
 /// The tab's progress bar (OSC 9;4), as the head means it.
@@ -187,7 +196,7 @@ fn one_round(
     // A read boundary can fall right after the ESC of a sequence - a frozen pty hands its
     // backlog over in small reads - and `decode_prefix` reads that lone ESC as the Esc key,
     // typing the report behind it into the pane. One bounded wait decides which it was.
-    if pending.last() == Some(&0x1b)
+    if (pending.last() == Some(&0x1b) || ends_on_respelt_osc(pending))
         && wait(ESC_WAIT)
         && let Ok(n) = src.read(&mut buf)
     {
@@ -232,12 +241,20 @@ impl Terminal {
             let _ = out.write_all(b"\x1b]11;?\x1b\\");
             let _ = out.flush();
         }
+        let mut paste = PasteEvents::new(
+            paste_wanted(features, options),
+            features.tmux,
+            !features.pane_hidden,
+        );
+        let _ = out.write_all(&paste.arm());
+        let _ = out.flush();
 
         // Restore before anything is printed, or the panic message is a staircase.
         let saved = original;
         let prev = std::panic::take_hook();
+        let (paste_on, route) = (paste.on_flag(), paste.route());
         std::panic::set_hook(Box::new(move |info| {
-            restore(fd, &saved, features, options);
+            restore(fd, &saved, features, options, &disarm(&paste_on, route));
             prev(info);
         }));
 
@@ -264,6 +281,7 @@ impl Terminal {
             features,
             options,
             progress: std::cell::Cell::new(Progress::Idle),
+            paste: std::cell::RefCell::new(paste),
         })
     }
 
@@ -308,6 +326,38 @@ impl Terminal {
         let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
         let _ = out.flush();
         true
+    }
+
+    /// Ask the terminal for one type off its clipboard. The answer is [`Event::Clipboard`] packets
+    /// under the read's id: `Ok`, `Data` chunks, `Done`, or a refusal in place of the first.
+    pub fn read_clipboard(&self, read: &ClipRead) {
+        let bytes = self.paste.borrow().wrap(&read.sequence());
+        self.write_raw(&bytes);
+    }
+
+    /// The events that are this terminal's own business, taken out: the answers about paste
+    /// events, and the focus the mode follows - which stays an event, since the host has a use for
+    /// it. Returns what to write.
+    fn follow(&self, events: &mut Vec<Event>) -> Vec<u8> {
+        let mut paste = self.paste.borrow_mut();
+        let mut out = Vec::new();
+        events.retain(|e| {
+            match e {
+                Event::ModeReport { mode, setting } => {
+                    out.extend(paste.mode_report(*mode, *setting));
+                    return false;
+                }
+                Event::StatusOk => {
+                    paste.fence();
+                    return false;
+                }
+                Event::FocusGained => out.extend(paste.focus(true)),
+                Event::FocusLost => out.extend(paste.focus(false)),
+                _ => {}
+            }
+            true
+        });
+        out
     }
 
     /// Write bytes that are not part of the frame — an inline image's upload.
@@ -375,7 +425,12 @@ impl Terminal {
         let mut pending = self.pending.borrow_mut();
         // Cleared first: a stale carry would be re-forwarded to the pane on the next read.
         self.last_raw.borrow_mut().clear();
-        let (keys, used) = one_round(&mut std::io::stdin(), &mut pending, &mut |d| self.poll(d));
+        let (mut keys, used) =
+            one_round(&mut std::io::stdin(), &mut pending, &mut |d| self.poll(d));
+        let answer = self.follow(&mut keys);
+        if !answer.is_empty() {
+            self.write_raw(&answer);
+        }
         // What the decoding consumed, before it is dropped. See [`Terminal::raw_input`].
         self.last_raw
             .borrow_mut()
@@ -385,14 +440,19 @@ impl Terminal {
     }
 
     /// The bytes the last [`Terminal::events`] call consumed, verbatim: an [`Event`] is a lossy
-    /// reading, so `ESC [ A` and `ESC O A` would arrive as one key.
+    /// reading, so `ESC [ A` and `ESC O A` would arrive as one key. The terminal's answers to
+    /// this program are left out when paste events are used.
     pub fn raw_input(&self) -> Vec<u8> {
+        let mut raw = self.last_raw.borrow().clone();
+        if paste_wanted(self.features, self.options) {
+            raw = without_answers(&raw);
+        }
         // Under the kitty keyboard the raw stream is in a spelling the pane never asked for,
         // so it is put back into legacy bytes.
         if self.features.keys {
-            legacy_bytes(&self.last_raw.borrow())
+            legacy_bytes(&raw)
         } else {
-            self.last_raw.borrow().clone()
+            raw
         }
     }
 
@@ -528,9 +588,22 @@ impl Terminal {
         // Typeahead after the `^Z` is the shell's, and it is in this process's queue until the
         // terminal is given back: flushed here or the shell never sees it.
         unsafe { libc::tcflush(self.fd, libc::TCIFLUSH) };
-        restore(self.fd, &self.original, self.features, self.options);
+        self.give_back();
         unsafe { libc::raise(libc::SIGTSTP) };
         self.resume();
+    }
+
+    /// Every mode this terminal was put in, taken back.
+    fn give_back(&self) {
+        let paste = self.paste.borrow();
+        let paste_off = disarm(&paste.on_flag(), paste.route());
+        restore(
+            self.fd,
+            &self.original,
+            self.features,
+            self.options,
+            &paste_off,
+        );
     }
 
     /// Back on the alternate screen at whatever size the terminal is now, remembering nothing
@@ -550,6 +623,8 @@ impl Terminal {
     fn resume_into(&self, out: &mut dyn std::io::Write) {
         let _ = set_raw(self.fd, &self.original);
         write_enter(out, self.features, self.options);
+        let _ = out.write_all(&self.paste.borrow_mut().resumed());
+        let _ = out.flush();
         // The teardown popped the title and took the tab's progress bar away, so neither cache may
         // still claim its old value: their setters write only on a change, and the change happened.
         self.title.borrow_mut().clear();
@@ -571,7 +646,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         if self.entered {
-            restore(self.fd, &self.original, self.features, self.options);
+            self.give_back();
         }
         // After the restore, so the line lands on a terminal out of raw mode.
         if let Some(to) = self.stats_to.clone() {
@@ -680,6 +755,7 @@ impl Terminal {
             features: Features::default(),
             options: Options::default(),
             progress: std::cell::Cell::new(Progress::Idle),
+            paste: std::cell::RefCell::new(PasteEvents::new(false, false, true)),
         }
     }
 }
@@ -715,6 +791,16 @@ fn set_raw(fd: i32, original: &libc::termios) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Are paste events to be used: the host reads them and the terminal may speak them.
+fn paste_wanted(features: Features, options: Options) -> bool {
+    features.paste && options.paste_events
+}
+
+/// Does anything here follow the focus: a notification, or the paste mode.
+fn focus_wanted(features: Features, options: Options) -> bool {
+    features.notify || paste_wanted(features, options)
+}
+
 /// Every mode `enter` turns on, in the order it turns them on: alternate screen, cursor hidden
 /// until a frame says where, bracketed paste, title stack (`CSI 22;0 t`), then the extras.
 fn enter_sequence(features: Features, options: Options) -> String {
@@ -730,7 +816,7 @@ fn enter_sequence(features: Features, options: Options) -> String {
     if features.keys {
         s.push_str("\x1b[>1u");
     }
-    if features.notify {
+    if focus_wanted(features, options) {
         s.push_str("\x1b[?1004h");
     }
     s
@@ -744,7 +830,7 @@ fn leave_sequence(features: Features, options: Options) -> String {
     if features.keys {
         s.push_str("\x1b[<u");
     }
-    if features.notify {
+    if focus_wanted(features, options) {
         s.push_str("\x1b[?1004l");
     }
     if features.progress {
@@ -766,9 +852,18 @@ fn leave_sequence(features: Features, options: Options) -> String {
     s
 }
 
-fn restore(fd: i32, original: &libc::termios, features: Features, options: Options) {
+/// The terminal as it was found. `paste_off` is the paste mode's end, which is not in
+/// [`leave_sequence`] because it is on only while focused.
+fn restore(
+    fd: i32,
+    original: &libc::termios,
+    features: Features,
+    options: Options,
+    paste_off: &[u8],
+) {
     unsafe { libc::tcsetattr(fd, libc::TCSANOW, original) };
     let mut out = std::io::stdout();
+    let _ = out.write_all(paste_off);
     let _ = out.write_all(leave_sequence(features, options).as_bytes());
     let _ = out.flush();
 }
@@ -1097,14 +1192,17 @@ mod tests {
             Options {
                 mouse: Mouse::Off,
                 block_cursor: false,
+                paste_events: false,
             },
             Options {
                 mouse: Mouse::Buttons,
                 block_cursor: true,
+                paste_events: true,
             },
             Options {
                 mouse: Mouse::Any,
                 block_cursor: false,
+                paste_events: false,
             },
         ] {
             for features in [Features::default(), Features::ALL] {
@@ -1138,11 +1236,13 @@ mod tests {
         let buttons = Options {
             mouse: Mouse::Buttons,
             block_cursor: false,
+            paste_events: false,
         };
         assert!(leave_sequence(Features::ALL, buttons).contains("\x1b[?1006l\x1b[?1002l"));
         let any = Options {
             mouse: Mouse::Any,
             block_cursor: false,
+            paste_events: false,
         };
         assert!(leave_sequence(Features::ALL, any).contains("\x1b[?1006l\x1b[?1003l"));
     }
@@ -1307,5 +1407,73 @@ mod tests {
         });
         assert_eq!(asked, 0);
         assert_eq!(keys, vec![Event::Key(KeyEvent::char('x'))]);
+    }
+
+    /// The terminal keeps the answers to its own question, follows the focus with the mode, and
+    /// hands the host the focus and the clipboard.
+    #[test]
+    fn the_terminal_follows_the_focus_with_the_paste_mode() {
+        let t = Terminal::headless();
+        *t.paste.borrow_mut() = PasteEvents::new(true, true, true);
+        assert!(!t.paste.borrow_mut().arm().is_empty(), "it asks");
+        let step = |b: &[u8]| {
+            let mut events = super::super::decode(b);
+            let out = t.follow(&mut events);
+            (events, String::from_utf8(out).expect("ascii"))
+        };
+        assert_eq!(
+            step(b"\x1b[?5522;2$y\x1b[0n"),
+            (vec![], "\x1bPtmux;\x1b\x1b[?5522h\x1b\\".into())
+        );
+        assert_eq!(
+            step(b"\x1b[O"),
+            (
+                vec![Event::FocusLost],
+                "\x1bPtmux;\x1b\x1b[?5522l\x1b\\".into()
+            )
+        );
+        let (events, out) = step(b"\x1b[I\x1b]5522;type=read:status=OK\x1b\\");
+        assert_eq!(out, "\x1bPtmux;\x1b\x1b[?5522h\x1b\\");
+        assert!(
+            matches!(events[..], [Event::FocusGained, Event::Clipboard(_)]),
+            "{events:?}"
+        );
+        // A resume writes it again: the teardown took it back.
+        let paste = t.paste.borrow().on_flag();
+        assert!(!disarm(&paste, t.paste.borrow().route()).is_empty());
+        let mut entered = Vec::new();
+        t.resume_into(&mut entered);
+        assert!(
+            String::from_utf8(entered)
+                .expect("ascii")
+                .contains("[?5522h")
+        );
+    }
+
+    /// The focus reports are asked for whenever something follows the focus, a terminal without
+    /// notifications included.
+    #[test]
+    fn paste_events_ask_for_the_focus_reports_they_follow() {
+        let features = Features {
+            paste: true,
+            ..Features::default()
+        };
+        let options = Options {
+            paste_events: true,
+            ..Options::default()
+        };
+        assert!(enter_sequence(features, options).contains("\x1b[?1004h"));
+        assert!(leave_sequence(features, options).contains("\x1b[?1004l"));
+        assert!(!enter_sequence(features, Options::default()).contains("?1004"));
+    }
+
+    /// Alt+] as tmux re-encodes it may be the head of a clipboard packet: a read that ends there
+    /// waits, and the packet's body is not typed.
+    #[test]
+    fn a_packet_split_after_its_re_encoded_introducer_types_nothing() {
+        let mut src = Reads::new(&["\x1b[93;3u", "5522;type=read:status=DONE\x1b\\"]);
+        let mut pending = Vec::new();
+        let (events, _) = one_round(&mut src, &mut pending, &mut |_| true);
+        assert!(matches!(events[..], [Event::Clipboard(_)]), "{events:?}");
     }
 }

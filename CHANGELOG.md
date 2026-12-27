@@ -13,6 +13,11 @@ Changes since `v0.11.0`, all of them on `master`.
 
 ### Added
 
+- `term::Options::paste_events`: a host takes a paste as a listing of types and reads the one it
+  wants off the terminal's own clipboard (kitty's OSC 5522 and mode 5522), over ssh and through
+  tmux. The mode is asked about first and is on only while focused. Ghostty 1.4 and kitty 0.44.1
+  speak it; behind tmux it needs `allow-passthrough` and `focus-events` on. The editor itself does
+  not use it.
 - OpenSCAD: a `.scad` file parses with `tree-sitter-openscad-ng` 0.7.1, and a `scad` or
   `openscad` fence in a markdown preview paints with the same grammar. Keywords, the builtin
   modules, `$fn`-style special variables, numbers, strings and comments.

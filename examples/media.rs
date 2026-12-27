@@ -49,6 +49,7 @@ fn run(path: PathBuf, sound: bool, start: f64) -> Result<(), String> {
     let term = Terminal::enter_with(Options {
         mouse: Mouse::Buttons,
         block_cursor: false,
+        ..Options::default()
     })
     .map_err(|e| e.to_string())?;
     let proto = Proto::detect(&env, true);

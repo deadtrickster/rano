@@ -371,6 +371,7 @@ fn run(
     let terminal = Terminal::enter_with(term::Options {
         mouse: term::Mouse::Buttons,
         block_cursor: false,
+        ..term::Options::default()
     })?;
     // The OSC 11 answer below picks light or dark; the environment says whether the terminal draws
     // exact colours, which is where the severity table gets its orange.
@@ -662,7 +663,12 @@ fn run(
                     ed.background_light = light;
                     dirty = true;
                 }
-                Event::FocusGained | Event::FocusLost => {}
+                // The clipboard's packets and the terminal's reports are for a host that asked.
+                Event::FocusGained
+                | Event::FocusLost
+                | Event::Clipboard(_)
+                | Event::ModeReport { .. }
+                | Event::StatusOk => {}
             }
         }
     }

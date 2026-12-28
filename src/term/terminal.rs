@@ -819,7 +819,25 @@ fn enter_sequence(features: Features, options: Options) -> String {
     if focus_wanted(features, options) {
         s.push_str("\x1b[?1004h");
     }
+    // Last, because its answer is the probe: a terminal that speaks the mode reports the state it
+    // is in the moment it is switched on, and that report is what tells the host whether the
+    // terminal says anything about visibility at all.
+    if features.visibility {
+        s.push_str(&visibility_seq(features, true));
+    }
     s
+}
+
+/// The visibility mode as this terminal must receive it: plainly to one that speaks `?2033`,
+/// inside the DCS passthrough to a tmux that forwards one. ASCII end to end — escapes, digits,
+/// letters — so it rides the String the enter and leave lists are built in.
+fn visibility_seq(features: Features, on: bool) -> String {
+    let bytes = if on {
+        super::visibility::enable(features.tmux)
+    } else {
+        super::visibility::disable(features.tmux)
+    };
+    String::from_utf8(bytes).expect("a mode sequence is ascii")
 }
 
 /// Every mode `enter` turned on, off again in reverse. One list, so the suspend path and the exit
@@ -827,6 +845,9 @@ fn enter_sequence(features: Features, options: Options) -> String {
 fn leave_sequence(features: Features, options: Options) -> String {
     let mut s = String::new();
     // The extras first, each only where `enter` turned it on.
+    if features.visibility {
+        s.push_str(&visibility_seq(features, false));
+    }
     if features.keys {
         s.push_str("\x1b[<u");
     }
@@ -1475,5 +1496,36 @@ mod tests {
         let mut pending = Vec::new();
         let (events, _) = one_round(&mut src, &mut pending, &mut |_| true);
         assert!(matches!(events[..], [Event::Clipboard(_)]), "{events:?}");
+    }
+
+    /// The terminal is asked whether its pixels are on screen when it may say so, and told to stop
+    /// saying so on the way out — a mode left on speaks to whatever runs next. Behind tmux the
+    /// same pair travels inside the passthrough, because bare it is eaten.
+    #[test]
+    fn the_terminal_is_asked_whether_it_is_on_screen() {
+        let features = Features {
+            visibility: true,
+            ..Features::default()
+        };
+        let on = enter_sequence(features, Options::default());
+        let off = leave_sequence(features, Options::default());
+        assert!(on.contains("\x1b[?2033h"), "{on:?}");
+        assert!(off.contains("\x1b[?2033l"), "{off:?}");
+        assert!(
+            !enter_sequence(Features::default(), Options::default()).contains("2033"),
+            "a terminal nobody asked is not asked"
+        );
+        let tmux = enter_sequence(
+            Features {
+                visibility: true,
+                tmux: true,
+                ..Features::default()
+            },
+            Options::default(),
+        );
+        assert!(
+            tmux.contains("\x1bPtmux;\x1b\x1b[?2033h\x1b\\"),
+            "wrapped for the multiplexer: {tmux:?}"
+        );
     }
 }

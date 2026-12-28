@@ -183,6 +183,15 @@ fn iterm_family(env: &Env) -> bool {
     prog == "iterm.app" || env.lc_terminal.to_ascii_lowercase().contains("iterm")
 }
 
+/// A terminal that speaks mode 2033, the visibility reports: Ghostty 1.4 (`src/terminal/
+/// modes.zig`, `report_visibility`) and kitty (`kitty/modes.h`, `VISIBILITY_REPORTS`). The same
+/// two names as [`paste_family`], and checked against each one's source rather than inherited
+/// from it: what the two have in common is that they follow the kitty extensions, not one
+/// function's claim about the other.
+pub(crate) fn visibility_family(env: &Env) -> bool {
+    paste_family(env)
+}
+
 impl Proto {
     /// Does this terminal take a picture at all — the one question a renderer usually has.
     pub fn speaks(self) -> bool {
@@ -288,6 +297,15 @@ impl Proto {
             }
         }
     }
+}
+
+/// A sequence as a tmux client must receive it: inside a DCS wrapper whose own `ESC`s are
+/// doubled, so tmux carries it to the terminal untouched — `allow-passthrough` on, and the pane
+/// visible. Not a picture thing: a sequence tmux does not know itself is otherwise eaten, and
+/// this is the only way past it. The wrapper's `<len>` field is left out, as
+/// [`crate::term::clipboard`] leaves it out: tmux ignores it.
+pub(crate) fn through_tmux(seq: &[u8]) -> Vec<u8> {
+    Proto::KittyPassthrough.wrap(seq)
 }
 
 /// What a capability query came back with: `answered` is the verdict, and `other` is every byte

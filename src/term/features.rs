@@ -1,9 +1,9 @@
-//! What the terminal on the other end can do beyond drawing cells: eight switches decided once
+//! What the terminal on the other end can do beyond drawing cells: nine switches decided once
 //! here, each on only for a terminal known to speak it, since one that does not may print the
 //! sequence as garbage. `RANO_TERM_FEATURES` overrides either way; inside tmux nothing is on
 //! unless it says so.
 
-/// The eight, as switches.
+/// The nine, as switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Features {
     /// Desktop notifications (OSC 9) and focus reporting (`?1004`), which says when to send one.
@@ -23,6 +23,9 @@ pub struct Features {
     /// Paste events and clipboard reads (`?5522`, OSC 5522), for a host that asks for them
     /// ([`crate::term::Options::paste_events`]). The terminal is still asked before the mode is on.
     pub paste: bool,
+    /// Visibility reports (`?2033`): the terminal says when its pixels are on screen, which is
+    /// not what the focus says. See [`super::visibility`].
+    pub visibility: bool,
     /// How a picture is delivered when [`Features::images`] is on — a field, not a second
     /// detection, so the two cannot disagree.
     pub proto: crate::term::Proto,
@@ -39,7 +42,7 @@ pub struct Features {
     pub pane_hidden: bool,
 }
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
     "notify",
     "progress",
     "keys",
@@ -48,6 +51,7 @@ const NAMES: [&str; 8] = [
     "images",
     "background",
     "paste",
+    "visibility",
 ];
 
 impl Features {
@@ -60,6 +64,7 @@ impl Features {
         images: true,
         background: true,
         paste: true,
+        visibility: true,
         proto: crate::term::Proto::Kitty,
         tmux_passthrough_off: false,
         tmux_focus_off: false,
@@ -83,6 +88,7 @@ impl Features {
             // and where the focus is.
             env.ask_tmux();
             f.paste_in_tmux(&env, &wanted);
+            f.visibility_in_tmux(&env, &wanted);
         }
         if !f.images {
             // A name promises nothing over ssh; the terminal's own answer does.
@@ -107,6 +113,22 @@ impl Features {
         }
         self.paste = env.focus_events == Some(true);
         self.tmux_focus_off = env.focus_events == Some(false);
+    }
+
+    /// Visibility reports behind a tmux: the client's terminal speaks the mode, and the DCS
+    /// passthrough can carry the enable. tmux itself never answers for 2033 — measured on 3.6, a
+    /// plain `CSI ? 2033 h` from a pane reaches nothing, and tmux replies to neither `CSI ? 998 n`
+    /// nor DECRQM with a byte — so without the passthrough there is nothing to switch on and no
+    /// report to read, and the host keeps whatever rule it had.
+    fn visibility_in_tmux(&mut self, env: &crate::term::proto::Env, wanted: &str) {
+        let declined = wanted
+            .split(',')
+            .any(|w| matches!(w.trim(), "-visibility" | "none"));
+        if self.visibility || declined {
+            return;
+        }
+        self.visibility =
+            crate::term::proto::visibility_family(env) && env.passthrough == Some(true);
     }
 
     /// The decision from its four inputs, so it can be tested without the environment.
@@ -137,6 +159,7 @@ impl Features {
         };
         f.images = f.images || crate::term::proto::Proto::of(env, true).speaks();
         f.paste = !env.tmux && crate::term::proto::paste_family(env);
+        f.visibility = !env.tmux && crate::term::proto::visibility_family(env);
         let words: Vec<&str> = wanted
             .split(',')
             .map(str::trim)
@@ -185,6 +208,7 @@ impl Features {
             "images" => &mut self.images,
             "background" => &mut self.background,
             "paste" => &mut self.paste,
+            "visibility" => &mut self.visibility,
             _ => return None,
         })
     }
@@ -238,7 +262,8 @@ mod tests {
                 "clipboard",
                 "images",
                 "background",
-                "paste"
+                "paste",
+                "visibility"
             ]
         );
         assert_eq!(
@@ -270,7 +295,7 @@ mod tests {
         }
         assert_eq!(
             Features::from_env("xterm-kitty", "", false, "").names(),
-            vec!["images", "paste"]
+            vec!["images", "paste", "visibility"]
         );
         for (term, prog) in [
             ("xterm-256color", "WezTerm"),
@@ -284,6 +309,11 @@ mod tests {
         }
         assert_eq!(
             Features::from_env("xterm-kitty", "", false, "-images,-paste").names(),
+            vec!["visibility"],
+            "the visibility switch is its own, not a second name for the paste one"
+        );
+        assert_eq!(
+            Features::from_env("xterm-kitty", "", false, "-images,-paste,-visibility").names(),
             Vec::<&str>::new()
         );
         let tmux = Features::from_env("xterm-ghostty", "ghostty", true, "");
@@ -406,5 +436,45 @@ mod tests {
         assert_eq!(asked("iTerm2 3.6", on, on, ""), (false, false));
         assert_eq!(asked("ghostty 1.4.0", on, on, "-paste"), (false, false));
         assert_eq!(asked("ghostty 1.4.0", on, off, "+paste"), (true, false));
+    }
+
+    /// Visibility reports need the client to speak the mode and the passthrough to carry the
+    /// enable — nothing else. tmux answers for 2033 itself not at all, so `focus-events` is not
+    /// one of the conditions here the way it is for paste events: there is no mode to take back
+    /// on a focus report, only one to switch off on the way out.
+    #[test]
+    fn tmux_carries_visibility_reports_with_the_passthrough_alone() {
+        use crate::term::proto::Env;
+        let asked = |client: &str, pass, focus, wanted: &str| {
+            let env = Env {
+                term: "tmux-256color".into(),
+                tmux: true,
+                client_term: client.into(),
+                client_type: client.into(),
+                passthrough: pass,
+                focus_events: focus,
+                ..Env::default()
+            };
+            let mut f = Features::of_env(&env, wanted);
+            f.visibility_in_tmux(&env, wanted);
+            f.visibility
+        };
+        let (on, off) = (Some(true), Some(false));
+        assert!(asked("xterm-ghostty", on, on, ""));
+        assert!(asked("xterm-kitty", on, off, ""));
+        assert!(
+            !asked("xterm-ghostty", off, on, ""),
+            "no passthrough, no way in"
+        );
+        assert!(!asked("xterm-ghostty", None, None, ""), "never asked");
+        assert!(
+            !asked("iTerm2 3.6", on, on, ""),
+            "it does not speak the mode"
+        );
+        assert!(!asked("xterm-ghostty", on, on, "-visibility"));
+        assert!(
+            asked("iTerm2 3.6", on, on, "+visibility"),
+            "the operator's word"
+        );
     }
 }

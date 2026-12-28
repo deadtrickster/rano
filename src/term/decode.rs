@@ -297,6 +297,11 @@ fn csi(b: &[u8], force: bool) -> Step {
         // DECRPM, `CSI ? mode ; setting $ y`, and the status report's one good answer.
         b'y' if b[params_end..i] == *b"$" => mode_report(params),
         b'n' if params == b"0" => Some(Event::StatusOk),
+        // A visibility report (`?2033`): `CSI ? 999 ; 1 n` or `; 2 n`. Every other private
+        // status report stays nobody's event.
+        b'n' if params.first() == Some(&b'?') => {
+            super::visibility::report(&params[1..]).map(|visible| Event::Visibility { visible })
+        }
         _ => None,
     };
     Step::Emit(e, n)

@@ -1,9 +1,83 @@
 //! Mode 2033 — the terminal says when the program's pixels are on screen.
+//!
+//! Focus (`?1004`) says which window holds the keyboard. Mode 2033 says something no focus
+//! report can: whether the surface is drawn at all. Ghostty's word is the surface's occlusion
+//! — a window that is minimised, fully covered, or switched away to another tab reports `not
+//! visible` while still holding the focus (`src/Surface.zig`, `occlusionCallback`). A host
+//! that decides who is waiting on it needs the two facts apart.
+//!
+//! The wire, read from the source of the two terminals that implement it — Ghostty
+//! (`src/terminal/modes.zig` names the mode `report_visibility`, `device_status.zig` writes
+//! the report, `stream_terminal.zig` tests that enabling answers at once) and kitty
+//! (`kitty/modes.h` `VISIBILITY_REPORTS`, `kitty/screen.c` `screen_visibility_changed`) — and
+//! from a byte recording through tmux 3.6 (see `tests/visibility_2033.rs`):
+//!
+//! - `CSI ? 2033 h` turns reports on. **Both terminals answer the enable immediately with the
+//!   state they are in**, so enabling is also the probe: an answer means the terminal speaks
+//!   the mode, and a silence means the host keeps the rule it had.
+//! - `CSI ? 2033 l` turns them off, and neither sends anything for it.
+//! - `CSI ? 998 n` asks the current state once, without touching the mode.
+//! - `CSI ? 2033 $ p` (DECRQM) is answered `CSI ? 2033 ; 1 $ y` when set and `; 2 $ y` when
+//!   known and unset; rano already decodes that as [`crate::term::Event::ModeReport`].
+//! - the report itself is `CSI ? 999 ; 1 n` (potentially visible) or `CSI ? 999 ; 2 n`
+//!   (not visible).
+//!
+//! tmux 3.6 knows nothing of 2033: a pane's plain `CSI ? 2033 h` never reaches the terminal on
+//! the other side of it, and tmux answers neither `CSI ? 998 n` nor DECRQM with anything at
+//! all. The DCS passthrough carries the enable ([`enable`] wraps itself when there is a tmux
+//! in between), and the report — asked for by that pane or by nothing — comes back to **the
+//! pane that is in front**. So behind tmux the fact is the surface's, delivered to whoever can
+//! see it: a pane that is not active is told nothing, and only `focus-events` says anything to
+//! it about the focus.
+
+use crate::term::proto;
+
+/// The mode's number, as both terminals name it.
+pub const MODE: u16 = 2033;
+
+/// Reports on. A terminal that speaks the mode answers at once, which is what makes this the
+/// probe as well as the switch.
+pub fn enable(in_tmux: bool) -> Vec<u8> {
+    send(b"\x1b[?2033h", in_tmux)
+}
+
+/// Reports off. Written on the way out: a mode left switched on speaks to whatever runs next
+/// in this terminal, or in this tmux pane.
+pub fn disable(in_tmux: bool) -> Vec<u8> {
+    send(b"\x1b[?2033l", in_tmux)
+}
+
+/// The current state, once, leaving the mode as it was. Useful after a resume, when the
+/// program missed whatever the surface did while it was stopped.
+pub fn query(in_tmux: bool) -> Vec<u8> {
+    send(b"\x1b[?998n", in_tmux)
+}
+
+/// `seq` as this terminal must receive it: plainly to a terminal that speaks the mode, inside
+/// the DCS passthrough to a tmux that forwards one.
+fn send(seq: &[u8], in_tmux: bool) -> Vec<u8> {
+    if in_tmux {
+        proto::through_tmux(seq)
+    } else {
+        seq.to_vec()
+    }
+}
+
+/// What a `CSI ? … n` says about visibility: `Some(true)` for `999;1`, `Some(false)` for
+/// `999;2`, and `None` for every other device status report. `params` is the CSI's parameter
+/// bytes with the `?` already taken off.
+pub fn report(params: &[u8]) -> Option<bool> {
+    match params {
+        b"999;1" => Some(true),
+        b"999;2" => Some(false),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{disable, enable, query, report, MODE};
-    use crate::term::{decode, decode_prefix, Event};
+    use super::{MODE, disable, enable, query, report};
+    use crate::term::{Event, decode, decode_prefix};
 
     /// `?999;1` is potentially visible and `?999;2` is not, exactly as Ghostty
     /// (`src/terminal/device_status.zig`, `encodeVisibilityReport`) and kitty

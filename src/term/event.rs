@@ -172,6 +172,12 @@ pub enum Event {
     /// The terminal is there (`CSI 0 n`): the fence behind a question it may not answer.
     /// [`super::Terminal`] keeps its own.
     StatusOk,
+    /// The terminal's word on whether its pixels are on screen (`?2033`, `CSI ? 999 ; Ps n`; see
+    /// [`super::visibility`]). Not the focus: a window that is minimised, covered or switched
+    /// away to another tab says `false` while it still holds the keyboard.
+    Visibility {
+        visible: bool,
+    },
 }
 
 impl From<KeyEvent> for Event {

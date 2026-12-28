@@ -668,7 +668,7 @@ fn run(
                 | Event::FocusLost
                 | Event::Clipboard(_)
                 | Event::ModeReport { .. }
-                | Event::StatusOk => {}
+                | Event::StatusOk | Event::Visibility { .. } => {}
             }
         }
     }

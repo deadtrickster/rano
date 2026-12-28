@@ -1,7 +1,7 @@
 //! What the terminal on the other end can do beyond drawing cells: nine switches decided once
 //! here, each on only for a terminal known to speak it, since one that does not may print the
-//! sequence as garbage. `RANO_TERM_FEATURES` overrides either way; inside tmux nothing is on
-//! unless it says so.
+//! sequence as garbage. `RANO_TERM_FEATURES` overrides either way; inside tmux only what tmux
+//! forwards itself is on — the clipboard, and the theme report from tmux 3.6.
 
 /// The nine, as switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -18,7 +18,8 @@ pub struct Features {
     pub clipboard: bool,
     /// Inline images; which protocol carries them is [`Features::proto`].
     pub images: bool,
-    /// Asking the terminal its background colour (OSC 11), to choose a light or dark palette.
+    /// Asking the terminal its background colour (OSC 11) to choose a light or dark palette, and
+    /// following a flip while we run: mode 2031 makes the terminal push `CSI ?997;1n` / `;2n`.
     pub background: bool,
     /// Paste events and clipboard reads (`?5522`, OSC 5522), for a host that asks for them
     /// ([`crate::term::Options::paste_events`]). The terminal is still asked before the mode is on.
@@ -149,9 +150,13 @@ impl Features {
         let mut f = if ghostty && !env.tmux {
             Features::GHOSTTY
         } else if env.tmux {
-            // OSC 52 is the one sequence tmux passes along, so `copy` must not decline it.
+            // OSC 52 is the one sequence tmux passes along, so `copy` must not decline it. The
+            // theme is on because tmux 3.6 answers a pane's `OSC 11;?` with the OUTER terminal's
+            // background and forwards its `?997` report to the panes that set 2031 (measured on
+            // 3.6). An older tmux ignores both, which reads as "not told yet", never as garbage.
             Features {
                 clipboard: true,
+                background: true,
                 ..Features::default()
             }
         } else {
@@ -317,20 +322,26 @@ mod tests {
             Vec::<&str>::new()
         );
         let tmux = Features::from_env("xterm-ghostty", "ghostty", true, "");
-        assert_eq!(tmux.names(), vec!["clipboard"]);
+        assert_eq!(tmux.names(), vec!["clipboard", "background"]);
         assert_eq!(
             tmux,
             Features {
                 clipboard: true,
+                background: true,
                 ..Features::default()
             }
         );
         assert_eq!(
             Features::from_env("screen-256color", "", false, "").names(),
-            vec!["clipboard"]
+            vec!["clipboard", "background"]
         );
         assert_eq!(
             Features::from_env("tmux-256color", "", true, "").names(),
+            vec!["clipboard", "background"]
+        );
+        // …and the operator can still take it back where a tmux is older than 3.6.
+        assert_eq!(
+            Features::from_env("tmux-256color", "", true, "-background").names(),
             vec!["clipboard"]
         );
     }

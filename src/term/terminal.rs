@@ -828,6 +828,11 @@ fn enter_sequence(features: Features, options: Options) -> String {
     if focus_wanted(features, options) {
         s.push_str("\x1b[?1004h");
     }
+    // The palette-change notification (DEC mode 2031): the OSC 11 query in `enter` is a one-shot,
+    // this is what makes the palette follow a dark/light flip made while the program runs.
+    if features.background {
+        s.push_str("\x1b[?2031h");
+    }
     // Last, because its answer is the probe: a terminal that speaks the mode reports the state it
     // is in the moment it is switched on, and that report is what tells the host whether the
     // terminal says anything about visibility at all.
@@ -853,9 +858,12 @@ fn visibility_seq(features: Features, on: bool) -> String {
 /// path cannot drift: `every_mode_enter_turns_on_is_turned_off` pairs the two.
 fn leave_sequence(features: Features, options: Options) -> String {
     let mut s = String::new();
-    // The extras first, each only where `enter` turned it on.
+    // The extras first, each only where `enter` turned it on, in the reverse of that order.
     if features.visibility {
         s.push_str(&visibility_seq(features, false));
+    }
+    if features.background {
+        s.push_str("\x1b[?2031l");
     }
     if features.keys {
         s.push_str("\x1b[<u");
@@ -1256,6 +1264,9 @@ mod tests {
                 // The two modes that are not `?N`: the kitty keyboard and the cursor shape.
                 assert_eq!(on.contains("\x1b[>1u"), features.keys);
                 assert_eq!(off.contains("\x1b[<u"), features.keys);
+                // The theme notification goes on and off with the background query's switch.
+                assert_eq!(on.contains("\x1b[?2031h"), features.background);
+                assert_eq!(off.contains("\x1b[?2031l"), features.background);
                 assert_eq!(on.contains("\x1b[2 q"), options.block_cursor);
                 assert_eq!(off.contains("\x1b[0 q"), options.block_cursor);
                 // And the title stack: pushed on the way in, popped on the way out.

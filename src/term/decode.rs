@@ -297,6 +297,11 @@ fn csi(b: &[u8], force: bool) -> Step {
         // DECRPM, `CSI ? mode ; setting $ y`, and the status report's one good answer.
         b'y' if b[params_end..i] == *b"$" => mode_report(params),
         b'n' if params == b"0" => Some(Event::StatusOk),
+        // The theme report (mode 2031): the palette just went dark or light, the same event as the
+        // OSC 11 answer, so a host re-picks exactly as it did at start-up. Read before the
+        // private-`?` arm below, which claims every other `?` report and answers None for this one.
+        b'n' if params == b"?997;1" => Some(Event::Background { light: false }),
+        b'n' if params == b"?997;2" => Some(Event::Background { light: true }),
         // A visibility report (`?2033`): `CSI ? 999 ; 1 n` or `; 2 n`. Every other private
         // status report stays nobody's event.
         b'n' if params.first() == Some(&b'?') => {
@@ -967,6 +972,23 @@ mod tests {
         // Half a reply is held, not typed.
         let (k, used) = decode_prefix(b"\x1b]11;rgb:ff", false);
         assert!(k.is_empty() && used == 0, "{k:?} {used}");
+        // The mode-2031 report: Ghostty, kitty, contour and tmux >= 3.6 push `CSI ?997;1n` /
+        // `;2n` when the palette flips, and it is a background change, not typed text.
+        assert_eq!(
+            decode(b"\x1b[?997;2n"),
+            vec![Event::Background { light: true }]
+        );
+        assert_eq!(
+            decode(b"\x1b[?997;1n"),
+            vec![Event::Background { light: false }]
+        );
+        assert_eq!(
+            decode(b"\x1b[?997;1nx"),
+            vec![Event::Background { light: false }, ch('x')]
+        );
+        // A DSR that is not the theme report stays swallowed, never typed.
+        assert!(decode(b"\x1b[?997;3n").is_empty());
+        assert!(decode(b"\x1b[5n").is_empty());
         // A kitty graphics reply (APC) is swallowed whole.
         let (k, _) = decode_prefix(b"\x1b_Gi=1;OK\x1b\\", false);
         assert!(k.is_empty(), "{k:?}");

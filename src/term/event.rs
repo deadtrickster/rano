@@ -157,7 +157,8 @@ pub enum Event {
     Mouse(MouseEvent),
     FocusGained,
     FocusLost,
-    /// The OSC 11 answer; a light background chooses `Palette::Light`.
+    /// The background is light or dark: the OSC 11 answer at start-up, or the `CSI ?997;1n` / `;2n`
+    /// report a terminal pushes after mode 2031 when the user flips it. Chooses `Palette::Light`.
     Background {
         light: bool,
     },

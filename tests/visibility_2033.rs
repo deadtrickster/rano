@@ -1,13 +1,24 @@
 //! Mode 2033 through tmux, as bytes: a private tmux server with a recorded client, and a pane
-//! that sends the library's own wrapped enable and dumps whatever it is handed back.
+//! that writes a probe to its tty and dumps whatever it is handed back.
+//!
+//! The recording is the CLIENT stream — everything tmux puts on the terminal — and the pane's own
+//! bytes are NOT in it: tmux parses what a pane writes and redraws the screen, so a control
+//! sequence a pane sends appears here only if tmux itself puts it there. That is what makes these
+//! three cases a measurement and not an echo, and it is why every pane also writes some printable
+//! bytes: a marker that does arrive is the proof that a sequence which does not was stopped, not
+//! never sent.
 //!
 //! tmux knows nothing of 2033 (measured on 3.6, and grep its source for the number: no hit), so
-//! this test is the evidence for what does cross it. Skipped when tmux or `script` is missing.
+//! this file is the evidence for what does cross it. Skipped when tmux or `script` is missing.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Printable bytes the pane writes before its probe. They reach the terminal in every case, so
+/// their presence in the recording is the control that says the pane ran and its output crossed.
+const MARKER: &[u8] = b"PANNERAN";
 
 fn have(prog: &str, arg: &str) -> bool {
     Command::new(prog)
@@ -73,26 +84,28 @@ fn has(hay: &[u8], needle: &[u8]) -> bool {
     count(hay, needle) > 0
 }
 
-/// One run: a private server with `conf`, one pane that writes `probe` to its tty and then
-/// dumps everything it receives into `recv`, and the client's stream recorded to `raw`.
+/// One run: a private server with `conf`, one pane that writes [`MARKER`] and then `probe` to its
+/// tty and dumps everything it receives into `recv`, and the client's stream recorded to `raw`.
 ///
 /// Returns the recorded client stream and what the pane received.
-fn run(dir: &Path, sock: &str, conf: &str) -> (Vec<u8>, Vec<u8>) {
+fn run(dir: &Path, sock: &str, conf: &str, probe: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let conf_path = dir.join(format!("{sock}.conf"));
     std::fs::write(&conf_path, conf).expect("a conf");
-    let probe = dir.join(format!("{sock}.probe"));
+    let probe_path = dir.join(format!("{sock}.probe"));
     let recv = dir.join(format!("{sock}.recv"));
     let raw = dir.join(format!("{sock}.raw"));
     let _ = std::fs::remove_file(&recv);
     let _ = std::fs::remove_file(&raw);
     // The pane sends the library's own bytes, so the wrapper this test checks is the one
     // `Terminal::enter` writes.
-    std::fs::write(&probe, rano::term::visibility::enable(true)).expect("a probe");
+    std::fs::write(&probe_path, probe).expect("a probe");
     // `min 0 time 20`: a read returns as soon as anything arrives, or after two seconds with
     // nothing, so the pane is listening long after this test has written its report.
     let pane = format!(
-        "stty raw -echo min 0 time 20; cat {} > /dev/tty; i=0; while [ $i -lt 60 ]; do dd if=/dev/tty bs=64 count=1 2>/dev/null >> {}; i=$((i+1)); done",
-        probe.display(),
+        "stty raw -echo min 0 time 20; printf {} > /dev/tty; cat {} > /dev/tty; i=0; \
+         while [ $i -lt 60 ]; do dd if=/dev/tty bs=64 count=1 2>/dev/null >> {}; i=$((i+1)); done",
+        std::str::from_utf8(MARKER).expect("ascii"),
+        probe_path.display(),
         recv.display()
     );
     // The terminfo recipe from `tests/tmux_images.rs`: tmux checks `TERM` against terminfo when
@@ -183,8 +196,20 @@ fn dir_for(sock: &str) -> PathBuf {
     dir
 }
 
-/// The enable reaches the terminal — unwrapped, because tmux has no 2033 of its own to switch —
-/// and the terminal's report reaches the pane and decodes as one event.
+/// Whether the pane ran and tmux drew what it wrote. Every case asserts this before it asserts
+/// that a sequence is missing, so a missing sequence means STOPPED and never "never sent".
+fn assert_the_pane_was_drawn(recorded: &[u8]) {
+    assert!(
+        has(recorded, MARKER),
+        "the pane's printable bytes never reached the terminal, so the recording proves nothing \
+         about the sequences: {} bytes",
+        recorded.len()
+    );
+}
+
+/// The enable reaches the terminal — and it arrives UNWRAPPED: tmux takes the DCS off rather
+/// than passing it on, so the terminal is handed a sequence it parses instead of a tmux wrapper
+/// it has never heard of. The terminal's report then reaches the pane and decodes as one event.
 #[test]
 fn tmux_carries_the_visibility_enable_and_the_report_back() {
     if !have("tmux", "-V") || !have("script", "--version") {
@@ -193,20 +218,26 @@ fn tmux_carries_the_visibility_enable_and_the_report_back() {
     }
     let sock = "rano-v-on".to_string();
     let dir = dir_for(&sock);
-    let (recorded, got) = run(&dir, &sock, "set -g allow-passthrough on\n");
-    // The pane wrote the wrapped form once. The terminal saw it twice: once as the pane wrote it
-    // (the recording sees the pane's own bytes, wrapper and all) and once as tmux forwarded the
-    // unwrapped sequence. The second is the whole claim — and it is only distinguishable because
-    // the wrapper's `ESC ESC` marks the first.
-    assert!(
-        count(&recorded, b"\x1bPtmux;") >= 1,
-        "the pane's wrapped enable never reached the recording: {} bytes",
-        recorded.len()
+    let (recorded, got) = run(
+        &dir,
+        &sock,
+        "set -g allow-passthrough on\n",
+        &rano::term::visibility::enable(true),
     );
-    assert!(
-        count(&recorded, b"\x1b[?2033h") >= 2,
-        "tmux forwarded nothing: the enable appears {} time(s) in {} recorded bytes, and once is \
-         only the pane's own write inside its wrapper",
+    assert_the_pane_was_drawn(&recorded);
+    assert_eq!(
+        count(&recorded, b"\x1bPtmux;"),
+        0,
+        "the wrapper is tmux's, not the terminal's: {} copies of it survived to the terminal \
+         wire, and a terminal that speaks no tmux DCS would have to parse them",
+        count(&recorded, b"\x1bPtmux;")
+    );
+    assert_eq!(
+        count(&recorded, b"\x1b[?2033h"),
+        1,
+        "tmux forwarded the enable exactly once — the pane's own write is not echoed to its \
+         client, so anything but one is tmux putting it there twice or not at all ({} in {} \
+         recorded bytes)",
         count(&recorded, b"\x1b[?2033h"),
         recorded.len()
     );
@@ -228,9 +259,11 @@ fn tmux_carries_the_visibility_enable_and_the_report_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same bytes with `allow-passthrough off` — the default — and the enable stops at tmux.
-/// This is the control for the test above: it says the second occurrence there was tmux
-/// forwarding and not the recording showing one write twice.
+/// The same wrapped bytes with `allow-passthrough off` — the default — and the enable stops at
+/// tmux: the marker still arrives, the sequence does not. This is the control for the case above,
+/// and it says the copy that got through there was tmux forwarding and not an artefact of the
+/// recording. It is also why `Features::visibility` requires the passthrough: behind an off one
+/// there is nothing to switch on, and the host keeps the rule it had.
 #[test]
 fn tmux_eats_the_visibility_enable_when_it_forwards_nothing() {
     if !have("tmux", "-V") || !have("script", "--version") {
@@ -239,17 +272,53 @@ fn tmux_eats_the_visibility_enable_when_it_forwards_nothing() {
     }
     let sock = "rano-v-off".to_string();
     let dir = dir_for(&sock);
-    let (recorded, _got) = run(&dir, &sock, "set -g allow-passthrough off\n");
-    assert!(
-        count(&recorded, b"\x1bPtmux;") >= 1,
-        "the pane's write never reached the recording: {} bytes",
-        recorded.len()
+    let (recorded, _got) = run(
+        &dir,
+        &sock,
+        "set -g allow-passthrough off\n",
+        &rano::term::visibility::enable(true),
     );
+    assert_the_pane_was_drawn(&recorded);
     assert_eq!(
         count(&recorded, b"\x1b[?2033h"),
-        1,
-        "with the passthrough off the enable appears only inside the pane's own wrapper, and \
-         every extra copy is tmux putting it on the terminal anyway"
+        0,
+        "with the passthrough off nothing reaches the terminal, and {} copy(ies) of the enable \
+         did anyway",
+        count(&recorded, b"\x1b[?2033h")
+    );
+    assert_eq!(
+        count(&recorded, b"\x1bPtmux;"),
+        0,
+        "and neither does the wrapper: tmux swallows the whole DCS, it does not relay it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The plain enable, with the passthrough ON: nothing crosses. So the DCS wrapper is what does the
+/// work — `enable(in_tmux)` is not decoration over a sequence tmux would forward anyway, and a
+/// host that wrote `CSI ? 2033 h` into a pane would sit there never answered, on a terminal that
+/// speaks the mode perfectly well.
+#[test]
+fn a_plain_enable_never_crosses_a_tmux() {
+    if !have("tmux", "-V") || !have("script", "--version") {
+        eprintln!("skipped: tmux or script is not installed");
+        return;
+    }
+    let sock = "rano-v-plain".to_string();
+    let dir = dir_for(&sock);
+    let (recorded, _got) = run(
+        &dir,
+        &sock,
+        "set -g allow-passthrough on\n",
+        &rano::term::visibility::enable(false),
+    );
+    assert_the_pane_was_drawn(&recorded);
+    assert_eq!(
+        count(&recorded, b"\x1b[?2033h"),
+        0,
+        "tmux knows no mode 2033 and forwards a plain one not at all — that is the whole reason \
+         `enable` wraps itself behind tmux ({} copy(ies) got through)",
+        count(&recorded, b"\x1b[?2033h")
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

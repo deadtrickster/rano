@@ -17,6 +17,7 @@ pub mod links;
 pub mod picture;
 pub mod proto;
 pub mod terminal;
+pub mod visibility;
 
 pub use canvas::Canvas;
 pub use clipboard::{ClipPacket, ClipRead, ClipStatus};

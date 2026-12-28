@@ -171,7 +171,7 @@ a frame, or names a colour (`src/agent/mod.rs:1`).
 
 | Module | Owns | Must not reach into |
 |---|---|---|
-| `src/main.rs` | arguments, the terminal, the loop, `layout` (`src/main.rs:1026`), `draw_frame` (`src/main.rs:1106`), the panel's socket (`pump` `src/main.rs:788`), the host key map (`host_map` `src/main.rs:1274`) | the conversation and the buffer: they are the editor's |
+| `src/main.rs` | arguments, the terminal, the loop, `layout` (`src/main.rs:1027`), `draw_frame` (`src/main.rs:1107`), the panel's socket (`pump` `src/main.rs:789`), the host key map (`host_map` `src/main.rs:1275`) | the conversation and the buffer: they are the editor's |
 | `src/host.rs` | `tick`, `next_wakeup`, and `key`, the routing the binary and an embedder agree on (`src/host.rs:150`) | policy; it is the door, not the decision |
 | `src/bottomterm.rs` | a tab as a pty plus a `vt100::Parser`, drained on a 256 KiB `FEED_BUDGET` per tick (`src/bottomterm.rs:16`), and the FIFO a shell's `rano` writes | the plugin ABI; this is native code by design |
 | `src/server.rs` | the opt-in `--server` socket and its client; the wire is `path:line:col` | the editor; a `Request` comes back on a channel |
@@ -185,10 +185,10 @@ One pass of `run`'s loop (`loop` at `src/main.rs:490`), in order:
 ```
  ┌─────────────────────────────────────────────────────────────────────────┐
  │ 1  terminal.size(); resize the frame, dirty                 main.rs:489-498
- │ 2  pump: outbox, marks, frames in, acts out                main.rs:503  (788)
+ │ 2  pump: outbox, marks, frames in, acts out                main.rs:503  (789)
  │ 3  layout(w, h, ed, panel_width) → editor/border/panel/bottom/foot
- │                                                            main.rs:504  (1026)
- │ 4  sync_bottom_size: every pty gets the drawn rectangle    main.rs:505  (1093)
+ │                                                            main.rs:504  (1027)
+ │ 4  sync_bottom_size: every pty gets the drawn rectangle    main.rs:505  (1094)
  │ 5  ed.set_area(…); ed.text_h = rows - chrome - strip       main.rs:506-513
  │ 6  ed.tick(now): the pollers, the refreshes, the scroll     host.rs:20
  │ 7  the --server requests, as any other event               main.rs:520
@@ -197,7 +197,7 @@ One pass of `run`'s loop (`loop` at `src/main.rs:490`), in order:
  │ 10 SIGHUP/SIGTERM: recovery writes, stop jobs, restore     main.rs:605-621
  │ 11 ed.wants_quit() → break                                 main.rs:622
  │ 12 poll_inputs: the tty fd + every pty master, ms = next_wakeup
- │            the one blocking call in the pass               main.rs:630  (707)
+ │            the one blocking call in the pass               main.rs:630  (708)
  │ 13 events → host::key · paste_text · mouse · Background    main.rs:638-659
  └─────────────────────────── back to 1 ───────────────────────────────────┘
 ```
@@ -221,7 +221,7 @@ The wakeup deadline is `Editor::next_wakeup` (`src/host.rs:127`) and nothing els
 while the loader is saturated, 8 ms while a file arrives or is counted (`src/host.rs:15`), 200 ms
 idle (`src/host.rs:11`), clamped to a pending prefix card's due moment plus one millisecond
 (`src/host.rs:138-143`). `poll_inputs` applies it with `libc::poll` over the tty's raw fd plus
-`ed.bottom.master_fds()` (`src/main.rs:713-719`).
+`ed.bottom.master_fds()` (`src/main.rs:714-720`).
 
 Drawing happens once per pass and only when something dirtied it. The picture bytes go out first,
 because a placeholder row is only filled from a terminal that already holds the image
@@ -236,11 +236,11 @@ the file's basename, the folder's own name for a folder, `untitled` for a scratc
 per frame and some terminals redraw the tab bar for one.
 
 The panel's socket is serviced at step 2, before the layout, because a frame may have changed the
-session and an act may have opened or closed a socket. `pump` (`src/main.rs:788`) drains the outbox
+session and an act may have opened or closed a socket. `pump` (`src/main.rs:789`) drains the outbox
 the `on_ask` and `on_send` callbacks write, lands the mark outcomes and mark sets on the buffers
 that hold those files, reads frames with `Client::try_frame()` into `Panel::apply`
-(`src/main.rs:824-829`), and turns `Panel::take_acts()` into wire calls: connect, start a daemon,
-attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:832-887`).
+(`src/main.rs:825-830`), and turns `Panel::take_acts()` into wire calls: connect, start a daemon,
+attach, new session, prompt, prompt in the queue lane, interrupt (`src/main.rs:833-888`).
 
 ## One keystroke, down and back
 
@@ -317,7 +317,7 @@ the conversation panel. With `cargo build --no-default-features` the editor alon
   inert: `open` stays false, `take_acts` is empty, no socket is opened.
 - Every `src/agent` widget is cfg'd out except `agent::keys` (`src/agent/mod.rs:47`), the key table
   both programs bind from.
-- `main.rs` lays out and draws no panel column (`src/main.rs:1043`, `src/main.rs:1154`).
+- `main.rs` lays out and draws no panel column (`src/main.rs:1044`, `src/main.rs:1155`).
 - `M-i` and the panel's own commands flash "this build has no letibot panel" rather than opening an
   empty column (`src/panel_stub.rs:121`), and `C-]` still trades the keyboard between the text and
   the terminal, which is not the panel's to take away (`src/panel_stub.rs:131`).

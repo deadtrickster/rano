@@ -85,9 +85,9 @@ name table (`scripts/linguist-table.py`, not hand-edited).
 ### The terminal
 
 `src/term/terminal.rs` is raw mode, the alternate screen, the size, the row-diffing painter
-(`draw_buffer` `src/term/terminal.rs:483`) and the ~100 ms input read (`Terminal::events` `src/term/terminal.rs:424`).
+(`draw_buffer` `src/term/terminal.rs:484`) and the ~100 ms input read (`Terminal::events` `src/term/terminal.rs:424`).
 `src/term/decode.rs` reads bytes as events and stops at an incomplete tail; `src/term/event.rs` is
-what was pressed, not what it is bound to; `src/term/features.rs` decides the seven optional
+what was pressed, not what it is bound to; `src/term/features.rs` decides the nine optional
 switches once, with `RANO_TERM_FEATURES` overriding either way; `src/term/proto.rs` decides which
 picture protocol the terminal speaks and what the multiplexer in front of it needs;
 `src/term/graphics.rs` is the kitty placeholders and virtual placement; `src/term/picture.rs` is a

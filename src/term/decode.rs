@@ -368,8 +368,8 @@ fn clipboard_packet(b: &[u8], force: bool) -> Step {
     }
 }
 
-/// The length of the terminal's answer at the head of `b` - a clipboard packet, a mode report or
-/// the status report - or `None` when something else is there.
+/// The length of the terminal's answer at the head of `b` - a clipboard packet, a mode report, a
+/// visibility report or the status report - or `None` when something else is there.
 pub(crate) fn answer_len(b: &[u8]) -> Option<usize> {
     if b.len() < 2 || b[0] != 0x1b {
         return None;
@@ -384,7 +384,10 @@ pub(crate) fn answer_len(b: &[u8]) -> Option<usize> {
         return None;
     }
     match csi(b, true) {
-        Step::Emit(Some(Event::ModeReport { .. } | Event::StatusOk), n) => Some(n),
+        Step::Emit(
+            Some(Event::ModeReport { .. } | Event::StatusOk | Event::Visibility { .. }),
+            n,
+        ) => Some(n),
         _ => None,
     }
 }

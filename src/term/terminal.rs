@@ -440,11 +440,12 @@ impl Terminal {
     }
 
     /// The bytes the last [`Terminal::events`] call consumed, verbatim: an [`Event`] is a lossy
-    /// reading, so `ESC [ A` and `ESC O A` would arrive as one key. The terminal's answers to
-    /// this program are left out when paste events are used.
+    /// reading, so `ESC [ A` and `ESC O A` would arrive as one key. What the terminal said about
+    /// itself is left out whenever this program switched on something that answers unprompted,
+    /// because a pane fed these bytes is reading what the person typed.
     pub fn raw_input(&self) -> Vec<u8> {
         let mut raw = self.last_raw.borrow().clone();
-        if paste_wanted(self.features, self.options) {
+        if strips_answers(self.features, self.options) {
             raw = without_answers(&raw);
         }
         // Under the kitty keyboard the raw stream is in a spelling the pane never asked for,
@@ -794,6 +795,14 @@ fn set_raw(fd: i32, original: &libc::termios) -> std::io::Result<()> {
 /// Are paste events to be used: the host reads them and the terminal may speak them.
 fn paste_wanted(features: Features, options: Options) -> bool {
     features.paste && options.paste_events
+}
+
+/// Does the raw stream carry bytes the terminal sent because this program switched a mode on,
+/// rather than bytes the person typed? Paste events strip them, and so does mode 2033: its report
+/// arrives on a focus or a tab switch with nothing asking just then, and a pane reading the raw
+/// stream would read it as typed digits.
+fn strips_answers(features: Features, options: Options) -> bool {
+    paste_wanted(features, options) || features.visibility
 }
 
 /// Does anything here follow the focus: a notification, or the paste mode.
@@ -1527,5 +1536,26 @@ mod tests {
             tmux.contains("\x1bPtmux;\x1b\x1b[?2033h\x1b\\"),
             "wrapped for the multiplexer: {tmux:?}"
         );
+    }
+
+    /// A pane fed [`Terminal::raw_input`] gets the keystrokes and not the glass's report of
+    /// itself. Mode 2033 is on by default for Ghostty and kitty with no paste mode, and its report
+    /// lands on a focus or a tab switch: left in, it types `ESC [ ? 999 ; 2 n` into whatever reads
+    /// the pane.
+    #[test]
+    fn a_visibility_report_between_two_keys_leaves_only_the_keys_for_a_pane() {
+        let typed = b"a\x1b[?999;2nb";
+        let mut t = Terminal::headless();
+        t.features.visibility = true;
+        t.last_raw.borrow_mut().extend_from_slice(typed);
+        assert_eq!(
+            t.raw_input(),
+            b"ab",
+            "the report is the terminal talking about itself, not the person typing"
+        );
+        // A terminal that was never asked leaves the stream byte for byte as it came.
+        let mut plain = Terminal::headless();
+        plain.last_raw.borrow_mut().extend_from_slice(typed);
+        assert_eq!(plain.raw_input(), typed.to_vec());
     }
 }

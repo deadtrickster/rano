@@ -183,11 +183,9 @@ fn iterm_family(env: &Env) -> bool {
     prog == "iterm.app" || env.lc_terminal.to_ascii_lowercase().contains("iterm")
 }
 
-/// A terminal that speaks mode 2033, the visibility reports: Ghostty 1.4 (`src/terminal/
-/// modes.zig`, `report_visibility`) and kitty (`kitty/modes.h`, `VISIBILITY_REPORTS`). The same
-/// two names as [`paste_family`], and checked against each one's source rather than inherited
-/// from it: what the two have in common is that they follow the kitty extensions, not one
-/// function's claim about the other.
+/// A terminal that speaks mode 2033, the visibility reports: Ghostty and kitty. The same two
+/// names as [`paste_family`], and stated twice rather than inherited from it: what the two share
+/// is the kitty extensions, not one function's claim about the other.
 pub(crate) fn visibility_family(env: &Env) -> bool {
     paste_family(env)
 }

@@ -1,16 +1,12 @@
 //! Mode 2033 — the terminal says when the program's pixels are on screen.
 //!
 //! Focus (`?1004`) says which window holds the keyboard. Mode 2033 says something no focus
-//! report can: whether the surface is drawn at all. Ghostty's word is the surface's occlusion
-//! — a window that is minimised, fully covered, or switched away to another tab reports `not
-//! visible` while still holding the focus (`src/Surface.zig`, `occlusionCallback`). A host
-//! that decides who is waiting on it needs the two facts apart.
+//! report can: whether the surface is drawn at all. Ghostty's word is the surface's occlusion —
+//! a window that is minimised, fully covered, or switched away to another tab says `not visible`
+//! while still holding the focus. A host that decides who is waiting on it needs the two apart.
 //!
-//! The wire, read from the source of the two terminals that implement it — Ghostty
-//! (`src/terminal/modes.zig` names the mode `report_visibility`, `device_status.zig` writes
-//! the report, `stream_terminal.zig` tests that enabling answers at once) and kitty
-//! (`kitty/modes.h` `VISIBILITY_REPORTS`, `kitty/screen.c` `screen_visibility_changed`) — and
-//! from a byte recording through tmux 3.6 (see `tests/visibility_2033.rs`):
+//! The wire, as the two terminals that implement it speak it and as `tests/visibility_2033.rs`
+//! measured it through tmux 3.6:
 //!
 //! - `CSI ? 2033 h` turns reports on. **Both terminals answer the enable immediately with the
 //!   state they are in**, so enabling is also the probe: an answer means the terminal speaks
@@ -79,9 +75,7 @@ mod tests {
     use super::{MODE, disable, enable, query, report};
     use crate::term::{Event, decode, decode_prefix};
 
-    /// `?999;1` is potentially visible and `?999;2` is not, exactly as Ghostty
-    /// (`src/terminal/device_status.zig`, `encodeVisibilityReport`) and kitty
-    /// (`kitty/screen.c`, `send_visibility_report`) write them.
+    /// `?999;1` is potentially visible and `?999;2` is not.
     #[test]
     fn a_report_says_visible_or_not() {
         assert_eq!(report(b"999;1"), Some(true));
@@ -104,10 +98,8 @@ mod tests {
         }
     }
 
-    /// The enable is what a terminal that speaks the mode answers at once — Ghostty
-    /// (`stream_terminal.zig`: "Enabling always sends an immediate report, even when already
-    /// enabled") and kitty (`screen.c`: `case VISIBILITY_REPORTS: ... if (val)
-    /// send_visibility_report`) both do — so it doubles as the probe.
+    /// A terminal that speaks the mode answers the enable at once, even one it is already in, so
+    /// the enable doubles as the probe.
     #[test]
     fn the_enable_is_plain_to_a_terminal_and_wrapped_for_a_tmux_client() {
         assert_eq!(enable(false), b"\x1b[?2033h");

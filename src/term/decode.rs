@@ -374,7 +374,8 @@ fn clipboard_packet(b: &[u8], force: bool) -> Step {
 }
 
 /// The length of the terminal's answer at the head of `b` - a clipboard packet, a mode report, a
-/// visibility report or the status report - or `None` when something else is there.
+/// visibility report, the status report or the theme report it pushes - or `None` when something
+/// else is there.
 pub(crate) fn answer_len(b: &[u8]) -> Option<usize> {
     if b.len() < 2 || b[0] != 0x1b {
         return None;
@@ -389,8 +390,15 @@ pub(crate) fn answer_len(b: &[u8]) -> Option<usize> {
         return None;
     }
     match csi(b, true) {
+        // The theme report is an answer although nothing asked it: mode 2031 makes the terminal
+        // push one on every flip, and a pane reading the raw stream would take it for typing.
         Step::Emit(
-            Some(Event::ModeReport { .. } | Event::StatusOk | Event::Visibility { .. }),
+            Some(
+                Event::ModeReport { .. }
+                | Event::StatusOk
+                | Event::Visibility { .. }
+                | Event::Background { .. },
+            ),
             n,
         ) => Some(n),
         _ => None,
@@ -999,6 +1007,22 @@ mod tests {
         assert!(k.is_empty() && used == 0, "{k:?} {used}");
         let (k, _) = decode_prefix(b"\x1bP", false);
         assert_eq!(k, vec![key(KeyCode::Char('P'), Mods::ALT)]);
+    }
+
+    /// `answer_len` is what `without_answers` cuts with, and this is the answer that arrives with
+    /// nothing asked: a flip during a pane's typing would otherwise reach the pane as typing.
+    #[test]
+    fn the_theme_report_is_measured_as_an_answer() {
+        assert_eq!(answer_len(b"\x1b[?997;2n"), Some(9));
+        assert_eq!(
+            answer_len(b"\x1b[?997;1nx"),
+            Some(9),
+            "the key is not part of it"
+        );
+        // Only the CSI form. The OSC 11 reply answers the question `enter` asked, before any pane
+        // had the keyboard, and is a different case.
+        assert_eq!(answer_len(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\"), None);
+        assert_eq!(answer_len(b"\x1b[A"), None);
     }
 
     /// A pane's program reads legacy bytes, whatever spelling the terminal used.

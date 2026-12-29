@@ -798,11 +798,10 @@ fn paste_wanted(features: Features, options: Options) -> bool {
 }
 
 /// Does the raw stream carry bytes the terminal sent because this program switched a mode on,
-/// rather than bytes the person typed? Paste events strip them, and so does mode 2033: its report
-/// arrives on a focus or a tab switch with nothing asking just then, and a pane reading the raw
-/// stream would read it as typed digits.
+/// rather than bytes the person typed? Paste events strip them, and so do the modes that answer
+/// unprompted: 2033's report arrives on a focus or a tab switch, 2031's on a dark/light flip.
 fn strips_answers(features: Features, options: Options) -> bool {
-    paste_wanted(features, options) || features.visibility
+    paste_wanted(features, options) || features.visibility || features.background
 }
 
 /// Does anything here follow the focus: a notification, or the paste mode.
@@ -1286,6 +1285,21 @@ mod tests {
             paste_events: false,
         };
         assert!(leave_sequence(Features::ALL, any).contains("\x1b[?1006l\x1b[?1003l"));
+    }
+
+    /// A dark/light flip pushes `CSI ?997;2n` into the read while the person is typing. The pane
+    /// gets the keys: `background` is on wherever the terminal follows the theme, so this is the
+    /// common case rather than a corner.
+    #[test]
+    fn a_theme_report_between_two_keys_leaves_only_the_keys() {
+        let mut t = Terminal::headless();
+        t.features.background = true;
+        *t.last_raw.borrow_mut() = b"ls\x1b[?997;2n\r".to_vec();
+        assert_eq!(t.raw_input(), b"ls\r");
+        // Nothing asked for, nothing pushed, nothing stripped.
+        let plain = Terminal::headless();
+        *plain.last_raw.borrow_mut() = b"ls\x1b[?997;2n\r".to_vec();
+        assert_eq!(plain.raw_input(), b"ls\x1b[?997;2n\r");
     }
 
     /// A resume enters the alternate screen again and claims nothing about the glass, so the next

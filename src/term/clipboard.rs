@@ -497,5 +497,10 @@ mod tests {
         assert_eq!(without_answers(&raw), b"ls\x1b[A\r");
         let pasted = b"\x1b[200~\x1b[0n\x1b[201~";
         assert_eq!(without_answers(pasted), pasted);
+        // A dark/light flip in the middle of typing: mode 2031 pushes the report unasked, and the
+        // pane is reading the same stream. It is an answer, so it is cut.
+        let mut flip = b"a".to_vec();
+        flip.extend_from_slice(b"\x1b[?997;2nb");
+        assert_eq!(without_answers(&flip), b"ab");
     }
 }

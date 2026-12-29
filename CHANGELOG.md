@@ -17,6 +17,8 @@ Changes since `v0.11.0`, all of them on `master`.
   2031 where the `background` feature is on, and the terminal's `CSI ?997;1n` / `;2n` report arrives
   as `Event::Background`. Ghostty, kitty, contour and tmux >= 3.6 speak it, and tmux now answers a
   pane's `OSC 11;?` with the outer terminal's own background, so `background` is on inside tmux.
+  The pushed report counts as an answer to this program, so `raw_input` takes it out of the stream a
+  pane is handed and a flip types nothing into a shell.
 - `term::Options::paste_events`: a host takes a paste as a listing of types and reads the one it
   wants off the terminal's own clipboard (kitty's OSC 5522 and mode 5522), over ssh and through
   tmux. The mode is asked about first and is on only while focused. Ghostty 1.4 and kitty 0.44.1

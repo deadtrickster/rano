@@ -663,10 +663,12 @@ fn run(
                     ed.background_light = light;
                     dirty = true;
                 }
-                // The clipboard's packets and the terminal's reports are for a host that asked.
+                // The clipboard's packets, the notice answers and the terminal's reports are for
+                // a host that asked.
                 Event::FocusGained
                 | Event::FocusLost
                 | Event::Clipboard(_)
+                | Event::Notice { .. }
                 | Event::ModeReport { .. }
                 | Event::StatusOk
                 | Event::Visibility { .. } => {}

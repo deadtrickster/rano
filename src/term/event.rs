@@ -179,6 +179,25 @@ pub enum Event {
     Visibility {
         visible: bool,
     },
+    /// The answer about one of the desktop notices this program sent (OSC 99): which one, and
+    /// what the person did to it. The id is always one the program sent — an answer naming no id
+    /// is dropped rather than matched to whatever is asking now.
+    Notice {
+        id: String,
+        kind: NoticeKind,
+    },
+}
+
+/// What the terminal says happened to a notice it was shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoticeKind {
+    /// The notice as a whole was activated, no button of it.
+    Activated,
+    /// Its nth button, counted from 1, in the order the buttons were sent.
+    Button(u32),
+    /// It went away. `untracked` is the terminal saying the OS never tells it when, so the close
+    /// is a standing fact about the platform rather than something the person just did.
+    Closed { untracked: bool },
 }
 
 impl From<KeyEvent> for Event {

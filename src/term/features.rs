@@ -1,9 +1,11 @@
-//! What the terminal on the other end can do beyond drawing cells: nine switches decided once
+//! What the terminal on the other end can do beyond drawing cells: eleven switches decided once
 //! here, each on only for a terminal known to speak it, since one that does not may print the
 //! sequence as garbage. `RANO_TERM_FEATURES` overrides either way; inside tmux only what tmux
-//! forwards itself is on — the clipboard, and the theme report from tmux 3.6.
+//! forwards itself is on — the clipboard, and the theme report from tmux 3.6 — plus the
+//! notification, which travels inside the multiplexer's wrapper and is therefore on whenever a
+//! DCS gets through.
 
-/// The nine, as switches.
+/// The eleven, as switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Features {
     /// Desktop notifications (OSC 9) and focus reporting (`?1004`), which says when to send one.
@@ -27,6 +29,12 @@ pub struct Features {
     /// Visibility reports (`?2033`): the terminal says when its pixels are on screen, which is
     /// not what the focus says. See [`super::visibility`].
     pub visibility: bool,
+    /// OSC 99: the notification's id, its buttons, and the click reported back to the program.
+    /// On only for the terminal known to *act* on it: one that parses 99 and shows nothing loses
+    /// the notification entirely, which is worse than the OSC 9 it would otherwise have had.
+    pub notify99: bool,
+    /// OSC 777 rather than OSC 9: a title and a body, urxvt and the family that copied it.
+    pub notify777: bool,
     /// How a picture is delivered when [`Features::images`] is on — a field, not a second
     /// detection, so the two cannot disagree.
     pub proto: crate::term::Proto,
@@ -43,7 +51,7 @@ pub struct Features {
     pub pane_hidden: bool,
 }
 
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 11] = [
     "notify",
     "progress",
     "keys",
@@ -53,6 +61,8 @@ const NAMES: [&str; 9] = [
     "background",
     "paste",
     "visibility",
+    "notify99",
+    "notify777",
 ];
 
 impl Features {
@@ -66,6 +76,8 @@ impl Features {
         background: true,
         paste: true,
         visibility: true,
+        notify99: true,
+        notify777: true,
         proto: crate::term::Proto::Kitty,
         tmux_passthrough_off: false,
         tmux_focus_off: false,
@@ -73,9 +85,13 @@ impl Features {
         pane_hidden: false,
     };
 
-    /// What Ghostty gets: everything but `progress`, which it animates for a whole turn.
+    /// What Ghostty gets: everything but the progress bar, which it animates for a whole turn,
+    /// and but the two spellings it does not act on. OSC 99 it parses and does nothing with, so
+    /// the notification would simply never appear, where OSC 9 does; OSC 777 is urxvt's.
     pub const GHOSTTY: Features = Features {
         progress: false,
+        notify99: false,
+        notify777: false,
         ..Features::ALL
     };
 
@@ -90,6 +106,7 @@ impl Features {
             env.ask_tmux();
             f.paste_in_tmux(&env, &wanted);
             f.visibility_in_tmux(&env, &wanted);
+            f.notify_in_tmux(&env, &wanted);
         }
         if !f.images {
             // A name promises nothing over ssh; the terminal's own answer does.
@@ -132,6 +149,25 @@ impl Features {
             crate::term::proto::visibility_family(env) && env.passthrough == Some(true);
     }
 
+    /// The notification behind a tmux. A bare OSC never reaches the terminal — the multiplexer
+    /// eats it — while a wrapped one either arrives or is dropped by the same option that
+    /// dropped the picture, so a notification is worth wrapping whenever tmux was not heard to
+    /// refuse it.
+    fn notify_in_tmux(&mut self, env: &crate::term::proto::Env, wanted: &str) {
+        self.tmux = true;
+        // An override that named the notification decided it already, either way.
+        if wanted
+            .split(',')
+            .map(str::trim)
+            .any(|w| w == "none" || w.trim_start_matches(['+', '-']).starts_with("notify"))
+        {
+            return;
+        }
+        self.notify = env.passthrough != Some(false);
+        self.notify99 =
+            self.notify && env.passthrough == Some(true) && crate::term::notify::acts_on_99(env);
+    }
+
     /// The decision from its four inputs, so it can be tested without the environment.
     pub fn from_env(term: &str, term_program: &str, in_tmux: bool, wanted: &str) -> Features {
         let env = crate::term::proto::Env {
@@ -165,6 +201,13 @@ impl Features {
         f.images = f.images || crate::term::proto::Proto::of(env, true).speaks();
         f.paste = !env.tmux && crate::term::proto::paste_family(env);
         f.visibility = !env.tmux && crate::term::proto::visibility_family(env);
+        // The notification's spelling, from the names the terminal goes by. A terminal that is
+        // not in either family still gets OSC 9 wherever `notify` is on.
+        if !env.tmux {
+            f.notify99 = crate::term::notify::acts_on_99(env);
+            f.notify777 = !f.notify99 && crate::term::notify::acts_on_777(env);
+            f.notify = f.notify99 || f.notify777 || f.notify;
+        }
         let words: Vec<&str> = wanted
             .split(',')
             .map(str::trim)
@@ -184,6 +227,15 @@ impl Features {
                     }
                 }
             }
+        }
+        // A spelling on IS a notification: `+notify99` alone must not leave `notify` off, where
+        // [`Features::notify_via`] answers `None` and no byte goes out. `-notify` is the switch
+        // that turns the whole thing off, spellings with it, and it wins over a spelling.
+        if words.contains(&"-notify") {
+            f.notify99 = false;
+            f.notify777 = false;
+        } else if f.notify99 || f.notify777 {
+            f.notify = true;
         }
         // Protocol last, after the override: naming `images` where nothing was detected asserts
         // kitty, the one placeholder protocol.
@@ -214,6 +266,8 @@ impl Features {
             "background" => &mut self.background,
             "paste" => &mut self.paste,
             "visibility" => &mut self.visibility,
+            "notify99" => &mut self.notify99,
+            "notify777" => &mut self.notify777,
             _ => return None,
         })
     }
@@ -269,7 +323,8 @@ mod tests {
                 "background",
                 "paste",
                 "visibility"
-            ]
+            ],
+            "Ghostty is told about OSC 9, the one it shows; 99 parses and shows nothing"
         );
         assert_eq!(
             Features::from_env("xterm-256color", "ghostty", false, ""),
@@ -277,11 +332,21 @@ mod tests {
         );
         assert_eq!(
             Features::from_env("xterm-ghostty", "", false, "+progress"),
-            Features::ALL
+            // Ghostty with the progress bar on is a full-featured Ghostty except for the two
+            // spellings it does not act on.
+            Features {
+                notify99: false,
+                notify777: false,
+                ..Features::ALL
+            }
         );
         assert_eq!(
             Features::from_env("xterm-ghostty", "", false, "progress"),
-            Features::ALL
+            Features {
+                notify99: false,
+                notify777: false,
+                ..Features::ALL
+            }
         );
         assert_eq!(
             Features::from_env("xterm-ghostty", "", false, "all"),
@@ -300,7 +365,14 @@ mod tests {
         }
         assert_eq!(
             Features::from_env("xterm-kitty", "", false, "").names(),
-            vec!["images", "paste", "visibility"]
+            // In the order `NAMES` declares the switches, which is what `names` walks.
+            vec!["notify", "images", "paste", "visibility", "notify99"],
+            "kitty is the one terminal that acts on a notification with buttons"
+        );
+        assert_eq!(
+            Features::from_env("rxvt-unicode-256color", "", false, "").names(),
+            vec!["notify", "notify777"],
+            "urxvt spells a notification OSC 777"
         );
         for (term, prog) in [
             ("xterm-256color", "WezTerm"),
@@ -314,12 +386,17 @@ mod tests {
         }
         assert_eq!(
             Features::from_env("xterm-kitty", "", false, "-images,-paste").names(),
-            vec!["visibility"],
+            vec!["notify", "visibility", "notify99"],
             "the visibility switch is its own, not a second name for the paste one"
         );
         assert_eq!(
             Features::from_env("xterm-kitty", "", false, "-images,-paste,-visibility").names(),
-            Vec::<&str>::new()
+            vec!["notify", "notify99"]
+        );
+        assert_eq!(
+            Features::from_env("xterm-kitty", "", false, "-images,-paste,-notify99").names(),
+            vec!["notify", "visibility"],
+            "99 turned off is still a notification, spelled OSC 9"
         );
         let tmux = Features::from_env("xterm-ghostty", "ghostty", true, "");
         assert_eq!(tmux.names(), vec!["clipboard", "background"]);
@@ -486,6 +563,70 @@ mod tests {
         assert!(
             asked("iTerm2 3.6", on, on, "+visibility"),
             "the operator's word"
+        );
+    }
+
+    /// Behind tmux the notification is the one thing worth wrapping: a bare OSC is swallowed
+    /// either way, so a wrapper can only help. 99 needs more than that — the client has to be
+    /// kitty, and the DCS has to be forwarded.
+    #[test]
+    fn tmux_carries_the_notification_wrapped_and_99_only_with_a_kitty_client() {
+        use crate::term::proto::Env;
+        let asked = |client: &str, pass, wanted: &str| {
+            let env = Env {
+                term: "tmux-256color".into(),
+                tmux: true,
+                client_term: client.into(),
+                client_type: client.into(),
+                passthrough: pass,
+                ..Env::default()
+            };
+            let mut f = Features::of_env(&env, wanted);
+            f.notify_in_tmux(&env, wanted);
+            (f.notify, f.notify99)
+        };
+        let (on, off) = (Some(true), Some(false));
+        assert_eq!(asked("xterm-ghostty", on, ""), (true, false));
+        assert_eq!(asked("xterm-kitty", on, ""), (true, true));
+        assert_eq!(
+            asked("xterm-kitty", off, ""),
+            (false, false),
+            "a wrapper tmux will not carry is a notification that never arrives"
+        );
+        assert_eq!(asked("xterm-256color", None, ""), (true, false));
+        // An override that named the notification decided it, either way.
+        assert_eq!(asked("xterm-kitty", on, "-notify"), (false, false));
+        assert_eq!(asked("xterm-ghostty", on, "+notify99"), (true, true));
+        assert_eq!(asked("xterm-kitty", on, "none"), (false, false));
+    }
+
+    /// The spelling and `notify` are one decision, whichever way the override comes at them:
+    /// `+notify99` alone has to put bytes on the wire, `-notify` alone has to put none.
+    #[test]
+    fn an_override_cannot_leave_a_spelling_with_no_notification_to_spell() {
+        use crate::term::NotifyVia;
+        let via =
+            |term: &str, wanted: &str| Features::from_env(term, "", false, wanted).notify_via();
+        assert_eq!(
+            via("xterm-ghostty", "+notify99"),
+            NotifyVia::Osc99,
+            "the override that turns 99 on turns the notification on with it"
+        );
+        assert_eq!(
+            via("rxvt-unicode-256color", "+notify99"),
+            NotifyVia::Osc99,
+            "an override outranks the name that says 777"
+        );
+        assert_eq!(via("xterm-kitty", "-notify"), NotifyVia::None);
+        assert_eq!(
+            via("xterm-kitty", "-notify99"),
+            NotifyVia::Osc9,
+            "99 off is still a notification, spelled OSC 9"
+        );
+        assert_eq!(
+            via("xterm-ghostty", "-notify777"),
+            NotifyVia::Osc9,
+            "the same on the other spelling"
         );
     }
 }

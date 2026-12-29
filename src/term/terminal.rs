@@ -304,6 +304,9 @@ impl Terminal {
 
     /// A desktop notification (OSC 9), where spoken. Control characters are stripped: it
     /// carries a session's words, and an escape in it would be executed.
+    ///
+    /// The one-line spelling. A notice with a title, buttons, or a click to be answered is
+    /// [`Terminal::notify_about`], which picks the richest spelling this terminal acts on.
     pub fn notify(&self, text: &str) {
         if !self.features.notify {
             return;
@@ -312,9 +315,42 @@ impl Terminal {
         if clean.is_empty() {
             return;
         }
+        self.write_sequences(vec![format!("\x1b]9;{clean}\x07").into_bytes()]);
+    }
+
+    /// A desktop notice, spelled the way this terminal is known to act on it — OSC 99 where the
+    /// terminal answers a click, OSC 777 for urxvt and Konsole, OSC 9 everywhere else — and
+    /// wrapped for the multiplexer when there is one. True when anything was written.
+    pub fn notify_about(&self, n: &crate::term::notify::Notice) -> bool {
+        self.write_sequences(n.frames(self.features.notify_via()))
+    }
+
+    /// Take a notice the terminal still shows off the screen: the ask was settled here, so the
+    /// toast has nothing left to ask. Only OSC 99 can do this — the one-line spellings carry no
+    /// id, and a program cannot point at a notification it never named.
+    pub fn dismiss_notice(&self, id: &str) -> bool {
+        self.write_sequences(crate::term::notify::Notice::close_frames(
+            id,
+            self.features.notify_via(),
+        ))
+    }
+
+    /// Write whole escape sequences, each in its own wrapper when a tmux has to carry them.
+    fn write_sequences(&self, frames: Vec<Vec<u8>>) -> bool {
+        if frames.is_empty() {
+            return false;
+        }
+        let wrap = self.features.tmux && !self.features.tmux_passthrough_off;
         let mut out = std::io::stdout();
-        let _ = write!(out, "\x1b]9;{clean}\x07");
+        for f in &frames {
+            if wrap {
+                let _ = out.write_all(&crate::term::proto::wrap_tmux(f));
+            } else {
+                let _ = out.write_all(f);
+            }
+        }
         let _ = out.flush();
+        true
     }
 
     /// Put text on the system clipboard (OSC 52), where spoken.

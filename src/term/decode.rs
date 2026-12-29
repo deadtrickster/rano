@@ -5,7 +5,9 @@
 //! byte, an unterminated paste — and the caller carries it into the next read.
 
 use super::clipboard::ClipPacket;
-use super::event::{Event, KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
+use super::event::{
+    Event, KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind, NoticeKind,
+};
 
 /// Is a bracketed paste open at the end of `b`? The signal to keep reading: its terminator is
 /// the only precise evidence that more bytes are coming.
@@ -154,9 +156,11 @@ fn escape(b: &[u8], force: bool) -> Step {
         // Two of them: at a 100 ms read they usually share a buffer, and consuming both as
         // one Alt+Esc would eat a deliberate double Esc.
         0x1b => esc,
-        b'[' if respelt_osc(b, force) => clipboard_packet(b, force),
+        b'[' if respelt_osc(b, force, CLIPBOARD) => clipboard_packet(b, force),
+        b'[' if respelt_osc(b, force, NOTICE) => notice_packet(b, force),
         b'[' => csi(b, force),
         b']' if b[2..].starts_with(CLIPBOARD) => clipboard_packet(b, force),
+        b']' if b[2..].starts_with(NOTICE) => notice_packet(b, force),
         // A string the terminal sent back: OSC for the background colour, APC for a kitty
         // graphics reply. Consumed whole to its terminator and never typed.
         b']' | b'_' => match string_end(&b[2..]) {
@@ -324,6 +328,8 @@ fn mode_report(params: &[u8]) -> Option<Event> {
 
 /// How an OSC 5522 body begins.
 const CLIPBOARD: &[u8] = b"5522;";
+/// How the answer to one of our desktop notices begins (`OSC 99`).
+const NOTICE: &[u8] = b"99;";
 /// Alt+] and Alt+\ as tmux re-encodes `ESC ]` and `ESC \` for a pane that asked for extended
 /// keys: `extended-keys-format` csi-u, then xterm.
 const RESPELT_OSC: [&[u8]; 2] = [b"\x1b[93;3u", b"\x1b[27;3;93~"];
@@ -335,19 +341,66 @@ pub(crate) fn ends_on_respelt_osc(b: &[u8]) -> bool {
     RESPELT_OSC.iter().any(|r| b.ends_with(r))
 }
 
-/// Does `b` open a clipboard packet by a re-encoded introducer - or, unless `force`, could it
-/// once the rest arrives? A bare introducer is the key it spells.
-fn respelt_osc(b: &[u8], force: bool) -> bool {
+/// Does `b` open a packet with this body prefix by a re-encoded introducer - or, unless `force`,
+/// could it once the rest arrives? A bare introducer is the key it spells.
+fn respelt_osc(b: &[u8], force: bool, prefix: &[u8]) -> bool {
     RESPELT_OSC.iter().any(|r| {
         b.strip_prefix(*r).is_some_and(|rest| {
-            rest.starts_with(CLIPBOARD)
-                || (!force && !rest.is_empty() && CLIPBOARD.starts_with(rest))
+            rest.starts_with(prefix) || (!force && !rest.is_empty() && prefix.starts_with(rest))
         })
     })
 }
 
 /// One OSC 5522 packet, whichever way its introducer and terminator are spelt.
 fn clipboard_packet(b: &[u8], force: bool) -> Step {
+    osc_packet(b, force, |body| {
+        ClipPacket::parse(body).map(Event::Clipboard)
+    })
+}
+
+/// The answer about one of our notices: which one, and what was done to it.
+fn notice_packet(b: &[u8], force: bool) -> Step {
+    osc_packet(b, force, notice_reply)
+}
+
+/// `99;i=<id>;` — activated, `99;i=<id>;2` — its second button, `99;i=<id>:p=close;` — closed.
+/// Anything else about a notice (an `alive` list, a `p=?` capability answer) is not this head's
+/// business and is dropped, as is an answer with no id: `i=0` names no notice anyone sent.
+fn notice_reply(body: &[u8]) -> Option<Event> {
+    let text = std::str::from_utf8(body).ok()?;
+    let rest = text.strip_prefix("99;")?;
+    let (meta, payload) = rest.split_once(';')?;
+    let id = meta.split(':').find_map(|kv| kv.strip_prefix("i="))?;
+    let id = crate::term::notify::clean_id(id)?;
+    // A close event says so in the metadata; the payload of one is `untracked` where the OS
+    // never tells the terminal that the toast went away.
+    if meta.split(':').any(|kv| kv == "p=close") {
+        return Some(Event::Notice {
+            id: id.to_string(),
+            kind: NoticeKind::Closed {
+                untracked: payload.trim() == "untracked",
+            },
+        });
+    }
+    if meta.split(':').any(|kv| kv == "p=alive" || kv == "p=?") {
+        return None;
+    }
+    let kind = match payload.trim() {
+        "" => NoticeKind::Activated,
+        n if n.bytes().all(|b| b.is_ascii_digit()) => {
+            NoticeKind::Button(n.parse().ok().filter(|n: &u32| *n > 0)?)
+        }
+        _ => return None,
+    };
+    Some(Event::Notice {
+        id: id.to_string(),
+        kind,
+    })
+}
+
+/// One OSC packet, whichever way its introducer and terminator are spelt, parsed by `parse`.
+/// The caller picked it out by its body prefix, so the parse sees the whole body.
+fn osc_packet(b: &[u8], force: bool, parse: impl Fn(&[u8]) -> Option<Event>) -> Step {
     let intro = RESPELT_OSC
         .iter()
         .find(|r| b.starts_with(r))
@@ -363,25 +416,28 @@ fn clipboard_packet(b: &[u8], force: bool) -> Step {
         _ => None,
     });
     match end {
-        Some((body, st)) => Step::Emit(
-            ClipPacket::parse(&rest[..body]).map(Event::Clipboard),
-            intro + body + st,
-        ),
-        // Cut off for good: dropped, since base64 is nobody's typing.
+        Some((body, st)) => Step::Emit(parse(&rest[..body]), intro + body + st),
+        // Cut off for good: dropped, since a half answer is nobody's typing.
         None if force => Step::Emit(None, b.len()),
         None => Step::Incomplete,
     }
 }
 
-/// The length of the terminal's answer at the head of `b` - a clipboard packet, a mode report, a
-/// visibility report, the status report or the theme report it pushes - or `None` when something
-/// else is there.
+/// The length of the terminal's answer at the head of `b` - a clipboard packet, a notice answer,
+/// a mode report, a visibility report, the status report or the theme report it pushes - or
+/// `None` when something else is there.
 pub(crate) fn answer_len(b: &[u8]) -> Option<usize> {
     if b.len() < 2 || b[0] != 0x1b {
         return None;
     }
-    if respelt_osc(b, true) || (b[1] == b']' && b[2..].starts_with(CLIPBOARD)) {
+    if respelt_osc(b, true, CLIPBOARD) || (b[1] == b']' && b[2..].starts_with(CLIPBOARD)) {
         return match clipboard_packet(b, true) {
+            Step::Emit(_, n) => Some(n),
+            Step::Incomplete => None,
+        };
+    }
+    if respelt_osc(b, true, NOTICE) || (b[1] == b']' && b[2..].starts_with(NOTICE)) {
+        return match notice_packet(b, true) {
             Step::Emit(_, n) => Some(n),
             Step::Incomplete => None,
         };
@@ -1050,5 +1106,81 @@ mod tests {
         // `0x1c` cannot be part of a character or the final byte of a CSI, so a raw scan for
         // it is exact and not a guess about where a sequence ends.
         assert!(!(0x40..=0x7e).contains(&0x1c));
+    }
+
+    /// The answer to a desktop notice this program sent (OSC 99): which one, and what the
+    /// person did to it.
+    #[test]
+    fn a_notice_answer_is_which_notice_and_what_was_done_to_it() {
+        let notice = |id: &str, kind: NoticeKind| Event::Notice {
+            id: id.to_string(),
+            kind,
+        };
+        assert_eq!(
+            decode(b"\x1b]99;i=lb-7;\x1b\\"),
+            vec![notice("lb-7", NoticeKind::Activated)]
+        );
+        assert_eq!(
+            decode(b"\x1b]99;i=lb-7;2\x1b\\"),
+            vec![notice("lb-7", NoticeKind::Button(2))]
+        );
+        // BEL terminates an OSC as well, and the close event says so in its metadata.
+        assert_eq!(
+            decode(b"\x1b]99;i=lb-7;1\x07"),
+            vec![notice("lb-7", NoticeKind::Button(1))]
+        );
+        assert_eq!(
+            decode(b"\x1b]99;i=lb-7:p=close;\x1b\\"),
+            vec![notice("lb-7", NoticeKind::Closed { untracked: false })]
+        );
+        assert_eq!(
+            decode(b"\x1b]99;i=lb-7:p=close;untracked\x1b\\"),
+            vec![notice("lb-7", NoticeKind::Closed { untracked: true })]
+        );
+    }
+
+    /// An answer that names no notice of ours is dropped rather than matched to whatever is
+    /// asking now, and never typed: base64 and ids are nobody's punctuation.
+    #[test]
+    fn a_notice_answer_that_names_no_notice_of_ours_is_dropped() {
+        for bytes in [
+            b"\x1b]99;i=0;1\x1b\\".to_vec(),
+            b"\x1b]99;;1\x1b\\".to_vec(),
+            b"\x1b]99;i=lb-7;p=alive;lb-1,lb-2\x1b\\".to_vec(),
+            b"\x1b]99;i=lb-7;p=?;a=report\x1b\\".to_vec(),
+            b"\x1b]99;i=lb-7;not-a-button\x1b\\".to_vec(),
+        ] {
+            assert_eq!(decode(&bytes), Vec::<Event>::new(), "{:?}", bytes);
+        }
+    }
+
+    /// tmux re-encodes the introducer and the terminator for a pane that asked for extended
+    /// keys, and the answer still has to read as one answer.
+    #[test]
+    fn a_notice_answer_arrives_respelt_by_the_multiplexer() {
+        for b in [
+            b"\x1b[93;3u99;i=lb-7;2\x1b[92;3u".as_slice(),
+            b"\x1b[27;3;93~99;i=lb-7;2\x1b[27;3;92~".as_slice(),
+        ] {
+            let (events, used) = decode_prefix(b, true);
+            assert_eq!(
+                events,
+                vec![Event::Notice {
+                    id: "lb-7".into(),
+                    kind: NoticeKind::Button(2)
+                }],
+                "{b:?}"
+            );
+            assert_eq!(used, b.len(), "the whole answer, not a key at a time");
+        }
+    }
+
+    /// Half an answer is held for the rest of it rather than read as an Esc and a body typed
+    /// into the composer.
+    #[test]
+    fn half_a_notice_answer_is_held() {
+        let (events, used) = decode_prefix(b"\x1b]99;i=lb-7", false);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(used, 0, "the whole thing is still to come");
     }
 }

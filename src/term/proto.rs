@@ -281,18 +281,7 @@ impl Proto {
         match self {
             Proto::None => Vec::new(),
             Proto::Kitty | Proto::Iterm => seq.to_vec(),
-            Proto::KittyPassthrough => {
-                let mut out = Vec::with_capacity(seq.len() + 16);
-                out.extend_from_slice(b"\x1bPtmux;");
-                for b in seq {
-                    if *b == 0x1b {
-                        out.push(0x1b);
-                    }
-                    out.push(*b);
-                }
-                out.extend_from_slice(b"\x1b\\");
-                out
-            }
+            Proto::KittyPassthrough => wrap_tmux(seq),
         }
     }
 }
@@ -304,6 +293,26 @@ impl Proto {
 /// [`crate::term::clipboard`] leaves it out: tmux ignores it.
 pub(crate) fn through_tmux(seq: &[u8]) -> Vec<u8> {
     Proto::KittyPassthrough.wrap(seq)
+}
+
+/// tmux's DCS passthrough wrapper: `ESC P tmux ; … ESC \`, with every `ESC` of the wrapped
+/// sequence doubled so the sequence cannot end the wrapper early.
+///
+/// This is the whole of what a program can send through a multiplexer that forwards DCS, and it
+/// is not only for pictures — a notification (see [`super::notify`]) is swallowed bare by tmux
+/// just the same. One wrapper per sequence: a multiplexer's input buffer is smaller than a
+/// terminal's, and a wrapper that overruns it loses the notification in the middle.
+pub fn wrap_tmux(seq: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len() + 16);
+    out.extend_from_slice(b"\x1bPtmux;");
+    for b in seq {
+        if *b == 0x1b {
+            out.push(0x1b);
+        }
+        out.push(*b);
+    }
+    out.extend_from_slice(b"\x1b\\");
+    out
 }
 
 /// What a capability query came back with: `answered` is the verdict, and `other` is every byte

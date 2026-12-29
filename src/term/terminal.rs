@@ -1554,7 +1554,7 @@ mod tests {
             "the report is the terminal talking about itself, not the person typing"
         );
         // A terminal that was never asked leaves the stream byte for byte as it came.
-        let mut plain = Terminal::headless();
+        let plain = Terminal::headless();
         plain.last_raw.borrow_mut().extend_from_slice(typed);
         assert_eq!(plain.raw_input(), typed.to_vec());
     }

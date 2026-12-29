@@ -834,10 +834,16 @@ fn paste_wanted(features: Features, options: Options) -> bool {
 }
 
 /// Does the raw stream carry bytes the terminal sent because this program switched a mode on,
-/// rather than bytes the person typed? Paste events strip them, and so do the modes that answer
-/// unprompted: 2033's report arrives on a focus or a tab switch, 2031's on a dark/light flip.
+/// rather than bytes the person typed? Paste events strip them, and so do the things that answer
+/// unprompted: 2033's report arrives on a focus or a tab switch, 2031's on a dark/light flip, and
+/// a notice's answer arrives when the person clicks the toast.
 fn strips_answers(features: Features, options: Options) -> bool {
-    paste_wanted(features, options) || features.visibility || features.background
+    paste_wanted(features, options)
+        || features.visibility
+        || features.background
+        // The same unasked arrival, and `notify99` is the switch that sent the notice asking for
+        // it — the one-line spellings answer nothing, so they give the pane nothing to strip.
+        || features.notify99
 }
 
 /// Does anything here follow the focus: a notification, or the paste mode.
@@ -1336,6 +1342,25 @@ mod tests {
         let plain = Terminal::headless();
         *plain.last_raw.borrow_mut() = b"ls\x1b[?997;2n\r".to_vec();
         assert_eq!(plain.raw_input(), b"ls\x1b[?997;2n\r");
+    }
+
+    /// A click on a notice this program sent answers `OSC 99;i=<id>;…` in the middle of the
+    /// person's typing, unasked, exactly like a pushed theme report. `visibility` is the switch
+    /// that usually carries the strip and it is off wherever tmux has not been heard forwarding a
+    /// DCS — which is where a wrapped notice is sent — so the notice's own switch has to count.
+    #[test]
+    fn a_notice_reply_between_two_keys_leaves_only_the_keys() {
+        let mut t = Terminal::headless();
+        t.features.notify = true;
+        t.features.notify99 = true;
+        *t.last_raw.borrow_mut() = b"ls\x1b]99;i=lb-7;1\x1b\\\r".to_vec();
+        assert_eq!(t.raw_input(), b"ls\r");
+        // No 99 spoken, no reason to strip one: a byte the program never asked about is the
+        // pane's.
+        let mut plain = Terminal::headless();
+        plain.features.notify = true;
+        *plain.last_raw.borrow_mut() = b"ls\x1b]99;i=lb-7;1\x1b\\\r".to_vec();
+        assert_eq!(plain.raw_input(), b"ls\x1b]99;i=lb-7;1\x1b\\\r");
     }
 
     /// A resume enters the alternate screen again and claims nothing about the glass, so the next

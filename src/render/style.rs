@@ -156,7 +156,10 @@ impl Style {
         l.attrs = l.attrs | self.attrs;
         // A diff band is an absolute colour, so whatever is drawn on it must be one that can be
         // measured against it: the band's own ink, never a theme slot or a dim.
-        match self.roles().find(|r| matches!(r, Role::Added | Role::Removed)) {
+        match self
+            .roles()
+            .find(|r| matches!(r, Role::Added | Role::Removed))
+        {
             Some(band) => p.on_band(l, band),
             None => l,
         }
@@ -181,7 +184,11 @@ mod tests {
         assert_eq!(both.top(), Role::Keyword);
         let l = both.look(Palette::Colour);
         assert_eq!(l.bg, Palette::Colour.look(Role::Added).bg);
-        assert_eq!(l.fg, Some(crate::style::Hue::Cube(225)), "keyword ink on the band");
+        assert_eq!(
+            l.fg,
+            Some(crate::style::Hue::Cube(225)),
+            "keyword ink on the band"
+        );
         assert_eq!(row.patch(&Style::new()), row);
     }
 
@@ -198,10 +205,16 @@ mod tests {
             Palette::ExactLight,
         ] {
             for band in [Role::Added, Role::Removed] {
-                let ground = p.look(band).bg.and_then(|h| h.rgb()).expect("a band is absolute");
+                let ground = p
+                    .look(band)
+                    .bg
+                    .and_then(|h| h.rgb())
+                    .expect("a band is absolute");
                 for r in Role::ALL {
                     let l = Style::of(band).role(r).look(p);
-                    if l.bg.and_then(|h| h.rgb()) != Some(ground) || l.attrs.contains(Attrs::REVERSE) {
+                    if l.bg.and_then(|h| h.rgb()) != Some(ground)
+                        || l.attrs.contains(Attrs::REVERSE)
+                    {
                         continue;
                     }
                     match l.fg {
@@ -221,7 +234,11 @@ mod tests {
                 }
             }
         }
-        assert!(bad.is_empty(), "inks under 4.5:1 on a band:\n{}", bad.join("\n"));
+        assert!(
+            bad.is_empty(),
+            "inks under 4.5:1 on a band:\n{}",
+            bad.join("\n")
+        );
     }
 
     #[test]

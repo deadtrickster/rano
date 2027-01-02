@@ -304,11 +304,11 @@ mod tests {
         b.set_style(b.area(), &Style::of(Role::Added));
         assert_eq!(
             b.emit(Palette::Colour)[0],
-            "\x1b[35;48;5;22mfn\x1b[39m x\x1b[0m"
+            "\x1b[38;5;225;48;5;22mfn\x1b[39m x\x1b[0m"
         );
         assert_eq!(
             b.emit(Palette::Light)[0],
-            "\x1b[35;48;5;194mfn\x1b[39m x\x1b[0m"
+            "\x1b[38;5;90;48;5;194mfn\x1b[39m x\x1b[0m"
         );
     }
 

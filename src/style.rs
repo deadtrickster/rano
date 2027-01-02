@@ -579,10 +579,7 @@ impl Palette {
         let mut out = l;
         out.fg = match l.fg {
             Some(Hue::Slot(n)) => band_ink(n % 8, light).map(Hue::Cube),
-            Some(h) => h
-                .rgb()
-                .filter(|&fg| contrast(fg, bg) >= 4.5)
-                .map(|_| h),
+            Some(h) => h.rgb().filter(|&fg| contrast(fg, bg) >= 4.5).map(|_| h),
             None if l.attrs.contains(Attrs::DIM) => Some(Hue::Cube(if light { 239 } else { 252 })),
             None => None,
         };

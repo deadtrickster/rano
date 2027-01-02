@@ -157,6 +157,29 @@ pub enum Hue {
 }
 
 impl Hue {
+    /// The colour itself, where it is absolute: a cube index or an exact colour. A theme slot is
+    /// the terminal's to say, so it has none.
+    pub fn rgb(self) -> Option<[u8; 3]> {
+        const STEP: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        match self {
+            Hue::Slot(_) => None,
+            Hue::Cube(n @ 16..=231) => {
+                let i = n - 16;
+                Some([
+                    STEP[usize::from(i / 36)],
+                    STEP[usize::from(i / 6 % 6)],
+                    STEP[usize::from(i % 6)],
+                ])
+            }
+            Hue::Cube(n @ 232..=255) => {
+                let v = 8 + (n - 232) * 10;
+                Some([v, v, v])
+            }
+            Hue::Cube(_) => None,
+            Hue::Rgb(r, g, b) => Some([r, g, b]),
+        }
+    }
+
     /// SGR parameters for this as a foreground (`bg == false`) or background.
     pub(crate) fn sgr(self, bg: bool, out: &mut String) {
         use std::fmt::Write;
@@ -175,6 +198,45 @@ impl Hue {
             }
         }
     }
+}
+
+/// The ink for a slot hue (`0`-`7`) on a diff band: one cube colour per hue, chosen to clear 4.5:1
+/// on both the added and the removed band of its theme. Black and white keep the terminal's
+/// foreground, which the bands were picked under.
+fn band_ink(hue: u8, light: bool) -> Option<u8> {
+    let ink = match (hue, light) {
+        (1, false) => 224,
+        (2, false) => 157,
+        (3, false) => 229,
+        (4, false) => 153,
+        (5, false) => 225,
+        (6, false) => 159,
+        (1, true) => 88,
+        (2, true) => 22,
+        (3, true) => 58,
+        (4, true) => 25,
+        (5, true) => 90,
+        (6, true) => 23,
+        _ => return None,
+    };
+    Some(ink)
+}
+
+/// WCAG contrast ratio of two sRGB colours.
+pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+    fn lum(c: [u8; 3]) -> f64 {
+        let ch = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
+    }
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 /// Text attributes, as a set.
@@ -500,6 +562,32 @@ impl Palette {
             Role::DiagWarning => Look::fg(Slot(3)),
             Role::DiagNote => Look::fg(Slot(4)),
         }
+    }
+
+    /// `l`, composed over the diff band `band`, redrawn in ink that clears 4.5:1 on that band. A
+    /// theme slot is unknowable here and a dim halves the contrast, so a slot foreground takes the
+    /// band ink of its hue and a dim one the band's grey; an exact foreground stays when it measures
+    /// 4.5:1 and falls back to the terminal's foreground when it does not.
+    pub fn on_band(self, l: Look, band: Role) -> Look {
+        let Some(bg) = l.bg.and_then(Hue::rgb) else {
+            return l;
+        };
+        if bg != self.look(band).bg.and_then(Hue::rgb).unwrap_or([0; 3]) {
+            return l;
+        }
+        let light = self.is_light();
+        let mut out = l;
+        out.fg = match l.fg {
+            Some(Hue::Slot(n)) => band_ink(n % 8, light).map(Hue::Cube),
+            Some(h) => h
+                .rgb()
+                .filter(|&fg| contrast(fg, bg) >= 4.5)
+                .map(|_| h),
+            None if l.attrs.contains(Attrs::DIM) => Some(Hue::Cube(if light { 239 } else { 252 })),
+            None => None,
+        };
+        out.attrs = out.attrs.without(Attrs::DIM);
+        out
     }
 
     /// Whether this palette draws colour at all: everything but [`Palette::None`].

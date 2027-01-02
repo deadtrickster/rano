@@ -361,7 +361,10 @@ impl ToolRow {
             out.extend(rows.into_iter().take(keep).map(|l| indent(l, 2)));
             if hidden > 0 {
                 out.push(one(
-                    format!("  … +{hidden} diff rows · /t unfolds it"),
+                    format!(
+                        "  … +{hidden} diff {} · /t unfolds it",
+                        if hidden == 1 { "row" } else { "rows" }
+                    ),
                     Role::Faint,
                 ));
             }

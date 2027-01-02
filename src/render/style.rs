@@ -154,7 +154,12 @@ impl Style {
             l = l.patch(p.look(r));
         }
         l.attrs = l.attrs | self.attrs;
-        l
+        // A diff band is an absolute colour, so whatever is drawn on it must be one that can be
+        // measured against it: the band's own ink, never a theme slot or a dim.
+        match self.roles().find(|r| matches!(r, Role::Added | Role::Removed)) {
+            Some(band) => p.on_band(l, band),
+            None => l,
+        }
     }
 }
 
@@ -176,8 +181,47 @@ mod tests {
         assert_eq!(both.top(), Role::Keyword);
         let l = both.look(Palette::Colour);
         assert_eq!(l.bg, Palette::Colour.look(Role::Added).bg);
-        assert_eq!(l.fg, Palette::Colour.look(Role::Keyword).fg);
+        assert_eq!(l.fg, Some(crate::style::Hue::Cube(225)), "keyword ink on the band");
         assert_eq!(row.patch(&Style::new()), row);
+    }
+
+    /// Every role drawn over a diff band, in every colour palette: its foreground is one that can
+    /// be measured and clears 4.5:1 on the band, or the terminal's own foreground undimmed.
+    #[test]
+    fn every_ink_on_a_diff_band_clears_four_and_a_half_to_one() {
+        use crate::style::{Attrs, contrast};
+        let mut bad = Vec::new();
+        for p in [
+            Palette::Colour,
+            Palette::Light,
+            Palette::Exact,
+            Palette::ExactLight,
+        ] {
+            for band in [Role::Added, Role::Removed] {
+                let ground = p.look(band).bg.and_then(|h| h.rgb()).expect("a band is absolute");
+                for r in Role::ALL {
+                    let l = Style::of(band).role(r).look(p);
+                    if l.bg.and_then(|h| h.rgb()) != Some(ground) || l.attrs.contains(Attrs::REVERSE) {
+                        continue;
+                    }
+                    match l.fg {
+                        Some(h) => match h.rgb() {
+                            Some(fg) if contrast(fg, ground) >= 4.5 => {}
+                            Some(fg) => bad.push(format!(
+                                "{p:?} {band:?} {r:?}: {:.2}:1",
+                                contrast(fg, ground)
+                            )),
+                            None => bad.push(format!("{p:?} {band:?} {r:?}: theme slot {h:?}")),
+                        },
+                        None if l.attrs.contains(Attrs::DIM) => {
+                            bad.push(format!("{p:?} {band:?} {r:?}: dim foreground"))
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "inks under 4.5:1 on a band:\n{}", bad.join("\n"));
     }
 
     #[test]
